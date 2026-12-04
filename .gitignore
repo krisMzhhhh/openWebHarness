@@ -33,6 +33,22 @@ offline-bundle/
 *.tar
 *.tar.gz
 
+# Node / local plugin debugging & Verdaccio dependency staging
+node_modules/
+.pnpm-store/
+*.log
+
+# Verdaccio local offline registry storage (ships in offline bundle, not Git)
+deploy/verdaccio/storage/
+
+# Nginx self-signed TLS certs & private keys (never commit private keys)
+deploy/nginx/certs/*.key
+deploy/nginx/certs/*.pem
+deploy/nginx/certs/*.crt
+
+# Optional local upstream reference clones
+upstream/
+
 # OS / IDE
 .DS_Store
 Thumbs.db
