@@ -25,7 +25,7 @@ updated: 2026-12-04
 
 ## 1. 事件循环零阻塞铁律（`asyncio.to_thread`）
 - **Docker SDK 全量进线程池**：`docker-py` 为同步阻塞库，所有 `containers.run/get/list/start/stop/remove/logs` 与 `volumes.create` 调用**必须全部封装在 `asyncio.to_thread()` 中**，并配默认上限 `4` `[规划配置值]` 的并发信号量防压垮磁盘 I/O。
-- **密码哈希进线程池**：`scrypt`（默认 `[规划配置值]`）或 `argon2id`（若离线打包可行 `[待实测]`）均为 CPU 密集型计算，登录校验必须通过 `asyncio.to_thread()` 执行，严禁在主事件循环直接计算。
+- **密码哈希进线程池**：`argon2id`（`argon2-cffi` Python 3.12 预编译 wheel 实测可用，单次约 `60.6 ms` `[实测值]`）与标准库零依赖 `scrypt`（单次约 `112.9 ms` `[实测值]`）均为 CPU 密集型计算，登录校验必须通过 `asyncio.to_thread()` 执行，严禁在主事件循环直接计算。
 - **单 Worker 状态一致**：一期固定 `1` 个 Uvicorn Worker，避免多进程下内存级活跃时钟、并发创建锁与握手缓存分裂；同时通过 `StateStore` 抽象为二期多副本/Redis 留口。
 
 ## 2. 上传请求体三层上限对齐（防误报 413）

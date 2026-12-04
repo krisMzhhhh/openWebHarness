@@ -31,7 +31,7 @@ updated: 2026-12-04
 - **文件**：`gateway/app/runtime/{base.py, token_extractor.py, docker_backend.py}`、`gateway/tests/{test_token_extractor.py, test_docker_backend.py}`（二期留空桩 `k8s_backend.py`）。
 - **核心要点**：
   - `base.py` 先定义全异步 `RuntimeBackend` 与 `StateStore` 抽象；
-  - `docker_backend.py`：全量 `docker-py` 调用走 `asyncio.to_thread()` + 并发信号量 `4` `[规划配置值]` + 按用户创建锁防重入；单容器硬配额 `2g` / `2` 核 / `256` PIDs `[规划配置值]`（`MAX_RUNNING_CONTAINERS` 按 `可用内存×0.7÷单容器峰值内存` `[预估]` 由前置实测标定）；容器打标 `managed-by=openharness`；探活走 `GET /favicon.svg`；支持 `host_port`（Windows 开发）与 `docker_network`（Ubuntu 生产）双模式；
+  - `docker_backend.py`：全量 `docker-py` 调用走 `asyncio.to_thread()` + 并发信号量 `4` `[规划配置值]` + 按用户创建锁防重入；单容器硬配额 `2g` / `2` 核 / `256` PIDs `[规划配置值]`；当前测试阶段目标同时在线 `5` 人，`MAX_RUNNING_CONTAINERS` 默认设为 `5` `[规划配置值]`（2026-12-04 实测单容器活跃峰值内存 `623.7 MiB`，`15.5 GiB` 宿主机按 `0.7` 系数上限约 `17` 台 `[实测值]`，详见 [[capacity_and_security]]）；容器打标 `managed-by=openharness`；探活走 `GET /favicon.svg`；支持 `host_port`（Windows 开发）与 `docker_network`（Ubuntu 生产）双模式；
   - `token_extractor.py`：纯函数扫描尾部 `2000` 行日志 `[上游默认配置]` 取最后一条 `?token=`。
 
 ## 第 5 层：高保真前缀透明代理层（⭐⭐⭐⭐ 高难攻坚 · 约 3.5~4 天 `[预估区间]`）
@@ -46,7 +46,7 @@ updated: 2026-12-04
 
 ## 第 6 层：必选接入层 Nginx 与主程序装配（⭐⭐ 中等 · 约 1~1.5 天 `[预估区间]`）
 - **文件**：`gateway/app/main.py`（依赖注入工厂 `create_app()`）、`deploy/nginx/dsh-portal.conf`、`deploy/docker-compose.dev.yml`。
-- **必配项**：内网 HTTPS、`client_max_body_size 300m`（与网关 `MAX_BODY_MB=300` 对齐）、WS `proxy_read_timeout 3600s` `[规划配置值]`、SSE `proxy_buffering off`、`/login` `30` 次/分限流 `[规划配置值]`、透传 `X-Forwarded-Proto` 与 `Host`。
+- **必配项**：启用内网自签 HTTPS `[规划配置值]`（网关配 `COOKIE_SECURE=true`）、`client_max_body_size 300m`（与网关 `MAX_BODY_MB=300` 对齐）、WS `proxy_read_timeout 3600s` `[规划配置值]`、SSE `proxy_buffering off`、`/login` `30` 次/分限流 `[规划配置值]`、透传 `X-Forwarded-Proto` 与 `Host`。
 - **过关标准**：经 Nginx HTTPS 原生 DSH 全功能无 `403`/`404`；`> 32 MiB` 文件上传通过；容器高速刷屏强关页面内存平稳回落且槽位归零。
 
 ## 关联笔记

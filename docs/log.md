@@ -20,3 +20,11 @@ updated: 2026-12-04
 ## 2026-12-04 — 规范瘦身：AGENTS.md 与 SKILL.md 去重收口及 .gitignore 白名单化
 - **动作**：将 `AGENTS.md` 瘦身为 30 行协作宪章（仅留冷启动 3 文件、5 条编码红线、防断链铁律与 Skill 指针），将全部知识库读写/Frontmatter/体检细则收口至 `.agents/skills/openharness-kb/SKILL.md` 作为唯一真源，并明确 `docs/raw/` 新增文档不自动编译。
 - **收尾**：将 `.gitignore` 改为 Obsidian 白名单策略（仅跟踪 `docs/.obsidian/app.json`），并在 [[index]] 补充 [[log]] 引用消除孤立页。
+
+## 2026-12-04 — 前提拍板：确认一期测试规模、模型受限子 Key、自签 HTTPS 与 30 天审计留存
+- **决策落盘**：确认测试阶段目标同时在线 `5` 人（`MAX_RUNNING_CONTAINERS=5` `[规划配置值]`）、局域网模型网关采用**受限专用子 Key** `[规划配置值]`、**启用内网自签 HTTPS** `[规划配置值]`、`AuditLog` 留存周期 `30` 天 `[规划配置值]`。
+- **同步范围**：已更新 [[status]]、[[安全边界与个人卷红线]]、[[04-06-调度代理与Nginx接入层]] 与 [[07-08-回收治理与离线交付层]]。
+
+## 2026-12-04 — 完成第 0 步：锁定构建 DSH v0.2.2-rc.5 测试镜像并全绿跑通十项契约实测
+- **交付与实测**：落盘 `docker/dsh/{versions.env, entrypoint.sh, Dockerfile}` 与零依赖复验脚本 `scripts/verify_dsh_contract.py`，在 Docker `29.8.2`（WSL2 Linux `6.18.58.1`）全 10 项 `PASS`，产出实测报告 [[capacity_and_security]] 并新增 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]。
+- **关键收口**：锁定 `cordis.patch.yml` 精确字段、`DSH_BUNDLED_SKILL_DIR` 只读挂载、`docker-socket-proxy` 最小集（`/exec/<id>/start` 返 `403`）、冷启动 `2.8~3.6s` 与峰值内存 `623.7 MiB` `[实测值]`；同步刷新 [[00-编码前十项实测清单]]、[[DSH协议与代理契约]]、[[ADR-003-容器即边界与零改源码审批]] 及 [[status]]，并执行 `kb.py lint` 零断链体检通过。

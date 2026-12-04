@@ -39,7 +39,7 @@ updated: 2026-12-04
 
 ## 4. SSE 保活与防误杀忙闲探测
 - **SSE 流式保活**：读超时设 `read=None`；对无 `Content-Length` 的 `text/event-stream` 走上限 `64` 块 `[上游锁定值]` 的有界队列，每 `15` 秒 `[上游锁定值]` 补发 `: keepalive\n\n` 注释帧。
-- **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`（超时 `5` 秒 `[上游默认配置]`；注意 `_request` 不可省略 `[待实测]`）。返回 `running: true` 或探测异常/格式未知时一律按“忙”跳过（Fail-Closed）。
+- **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`（超时 `5` 秒 `[上游默认配置]`；2026-12-04 实测确认省略 `_request` 仍返 HTTP `200`，但包络内 `result.ok: false` 报 `gateway/arguments-invalid: missing "_request"` `[实测值]`，详见 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]）。返回 `running: true` 或 `result.ok !== true` / 探测异常 / 格式未知时一律按“忙”跳过（Fail-Closed）。
 
 ## 关联笔记
 - [[单Worker防阻塞与背压铁律]]
