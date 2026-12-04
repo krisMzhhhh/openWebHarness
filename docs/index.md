@@ -5,7 +5,7 @@ updated: 2026-12-04
 
 # OpenWebHarness 知识库总地图（L0 导航页，`docs/index.md`）
 
-> **冷启动入口 & L0 封顶约束（永久 <= 100 行）**：先看 [[status]] 确认当前进度，再从下方挑出强相关的 **1~3 篇**核心骨架笔记；海量 `pitfalls/` 与细粒度笔记**严禁逐条堆入本页**，一律通过 **Obsidian CLI**（`scripts/kb.py search` / `obsidian search`）按 `layer`、`tags`、`error_sig` 精准召回。并行分支禁止修改本文件，合入 `main` 时单写者统一刷新。
+> **冷启动入口 & L0 封顶约束（永久 <= 100 行）**：先看 [[status]] 确认当前进度（变更记录见 [[log]]），再从下方挑出强相关的 **1~3 篇**核心骨架笔记；海量 `pitfalls/` 与细粒度笔记**严禁逐条堆入本页**，一律通过 **Obsidian CLI**（`scripts/kb.py search` / `obsidian search`）按 `layer`、`tags`、`error_sig` 精准召回。并行分支禁止修改本文件，合入 `main` 时单写者统一刷新。
 
 ## 一、核心契约与铁律（`wiki/contracts/`）
 - [[DSH协议与代理契约]] — DSH `:3080`、`/favicon.svg` 探活、`?token=` 抓取、原始 `??` Query、HTTP/WS 双 Authority 握手、SSE 保活与 `session/list` 防误杀契约。`gateway/app/proxy/`, `gateway/app/runtime/`

@@ -1,7 +1,6 @@
-# Obsidian noisy local state (keep shared vault config, ignore per-window state)
-docs/.obsidian/workspace.json
-docs/.obsidian/workspace-mobile.json
-docs/.obsidian/cache
+# Obsidian: ignore all personal UI/cache state, keep only shared link/attachment config
+docs/.obsidian/*
+!docs/.obsidian/app.json
 
 # Python
 __pycache__/
