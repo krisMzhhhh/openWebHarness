@@ -1,0 +1,45 @@
+---
+type: contract
+layer: cross-cutting
+status: active
+sources:
+  - docs/raw/openWebHarness-v1.md#4.1
+  - docs/raw/openWebHarness-v1.md#4.2
+  - docs/raw/openWebHarness-v1.md#4.3
+  - docs/raw/openWebHarness-v1.md#4.5
+  - docs/raw/openWebHarness-v1.md#4.6
+tags: [contract, python, uvloop, to_thread, backpressure, upload-limit]
+code_paths:
+  - gateway/app/config.py
+  - gateway/app/auth/local_db.py
+  - gateway/app/runtime/docker_backend.py
+  - gateway/app/proxy/http_proxy.py
+  - gateway/app/proxy/ws_proxy.py
+  - deploy/nginx/dsh-portal.conf
+updated: 2026-12-04
+---
+
+# 单 Worker 防阻塞与背压铁律
+
+> 本项目采用 Python 3.12 + `uvloop` 单 Worker 异步网关（性能依据见 [[ADR-001-技术栈选Python与Nginx必选]]）。真正的性能风险不在转发吞吐，而在**事件循环阻塞**与**慢客户端背压失控**。
+
+## 1. 事件循环零阻塞铁律（`asyncio.to_thread`）
+- **Docker SDK 全量进线程池**：`docker-py` 为同步阻塞库，所有 `containers.run/get/list/start/stop/remove/logs` 与 `volumes.create` 调用**必须全部封装在 `asyncio.to_thread()` 中**，并配默认上限 `4` `[规划配置值]` 的并发信号量防压垮磁盘 I/O。
+- **密码哈希进线程池**：`scrypt`（默认 `[规划配置值]`）或 `argon2id`（若离线打包可行 `[待实测]`）均为 CPU 密集型计算，登录校验必须通过 `asyncio.to_thread()` 执行，严禁在主事件循环直接计算。
+- **单 Worker 状态一致**：一期固定 `1` 个 Uvicorn Worker，避免多进程下内存级活跃时钟、并发创建锁与握手缓存分裂；同时通过 `StateStore` 抽象为二期多副本/Redis 留口。
+
+## 2. 上传请求体三层上限对齐（防误报 413）
+- 上游示例网关默认 `MAX_BODY_MB=32` `[上游锁定值]`，而 DSH 默认上限为 `300 MiB` `[上游官方上限]`。
+- **必须三层对齐**：Nginx `client_max_body_size 300m` → 网关 `.env` / `config.py` 中 `MAX_BODY_MB=300` → DSH 上限 `300 MiB`。否则大上传会被网关先于 Nginx 截断返回 `413`（见 [[PIT-001-上游已知高危暗坑汇总]]）。
+
+## 3. WebSocket 与流式响应背压规范
+- **有界限制**：WS 单帧上限 `16 MiB` `[上游默认上限]`；单用户并发在途请求上限 `32` `[上游默认上限]`（超限 HTTP 返 `503 + Retry-After`，WS 关闭 `1011`）。
+- **断连即时清理**：WS 双向转发用 `asyncio.wait(..., return_when=FIRST_COMPLETED)`，任一端断开立刻取消对端任务并关闭上游连接。
+- **无 `await` 原子释放槽位**：`finally` 块中扣减 `in_flight` 计数器必须为纯内存同步操作（不 `await` 锁），防止 `CancelledError` 中断导致槽位永久泄漏、容器永远无法被回收。
+- **客户端静默断连**：读请求体阶段客户端断开返回 `499`，不刷错误堆栈；关闭 Uvicorn 访问日志（`--no-access-log` `[上游实践]`）。
+
+## 关联笔记
+- [[DSH协议与代理契约]]
+- [[ADR-001-技术栈选Python与Nginx必选]]
+- [[04-06-调度代理与Nginx接入层]]
+- [[07-08-回收治理与离线交付层]]
