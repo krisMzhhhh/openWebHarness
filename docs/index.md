@@ -3,9 +3,9 @@ type: index
 updated: 2026-12-04
 ---
 
-# OpenWebHarness 知识库总地图（`docs/index.md`）
+# OpenWebHarness 知识库总地图（L0 导航页，`docs/index.md`）
 
-> 新 Agent 冷启动入口：先看 [[status]] 确认当前进度，再从下方挑出与当前任务相关的 **2~4 篇**原子笔记阅读，勿通读 `docs/raw/`。并行分支禁止修改本文件，合入 `main` 时单写者统一刷新。
+> **冷启动入口 & L0 封顶约束（永久 <= 100 行）**：先看 [[status]] 确认当前进度，再从下方挑出强相关的 **1~3 篇**核心骨架笔记；海量 `pitfalls/` 与细粒度笔记**严禁逐条堆入本页**，一律通过 **Obsidian CLI**（`scripts/kb.py search` / `obsidian search`）按 `layer`、`tags`、`error_sig` 精准召回。并行分支禁止修改本文件，合入 `main` 时单写者统一刷新。
 
 ## 一、核心契约与铁律（`wiki/contracts/`）
 - [[DSH协议与代理契约]] — DSH `:3080`、`/favicon.svg` 探活、`?token=` 抓取、原始 `??` Query、HTTP/WS 双 Authority 握手、SSE 保活与 `session/list` 防误杀契约。`gateway/app/proxy/`, `gateway/app/runtime/`
@@ -24,8 +24,12 @@ updated: 2026-12-04
 - [[07-08-回收治理与离线交付层]] — 难度 ⭐⭐⭐ | 第 7 层防误杀 `Reaper` 与最小只读运维视图、第 8 层离线全量镜像、防火墙与断网整包交付。`gateway/app/runtime/{activity,reaper}.py`, `docker/`, `deploy/`, `scripts/`
 - [[99-二期演进扩展槽]] — 二期独立扩展清单（企业 SSO、`/t/<role>/` 模板台、老用户卷插件补装、LRU/预热池、gVisor、`auth_request`/K8s），防一期范围蔓延。
 
-## 四、实测踩坑库（`wiki/pitfalls/`）
-- [[PIT-001-上游已知高危暗坑汇总]] — 6 个已从上游源码/文档确认的真实高危暗坑速查表（`0.0.0.0` 拒绑、`??` 404、WS 401、32MiB 413、HTTPS 403、`NO_PROXY` CIDR）+ 新坑记录模板。
+## 四、实测踩坑库入口（`wiki/pitfalls/` — 千篇级按需 CLI 召回）
+- [[PIT-001-上游已知高危暗坑汇总]] — 6+1 个已核实高危暗坑速查表（`0.0.0.0` 拒绑、`??` 404、WS 401、32MiB 413、HTTPS 403、`NO_PROXY` CIDR）+ 新坑模板。
+- **后续海量 `PIT-00X-*.md` 不再逐条列于本页**，统一按需走 Obsidian CLI 检索：
+  - 按层与报错查坑：`python scripts/kb.py search "path:wiki/pitfalls [layer:05-proxy] 403" --context --limit 10`
+  - 查契约反向影响：`python scripts/kb.py backlinks "wiki/contracts/DSH协议与代理契约.md" --counts`
+  - 全库图谱体检：`python scripts/kb.py lint`
 
 ## 五、只读原始基线（`raw/`，仅追溯使用，Agent 勿修改）
 - [[openWebHarness-v1]] — 完整项目技术方案书（立项基线原文）
