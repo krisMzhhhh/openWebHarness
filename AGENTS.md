@@ -5,7 +5,7 @@
 ---
 
 ## 一、冷启动必读（仅读 3 个文件，< 1,500 Token）
-
+0. 只在自己分支commit，不merge到main、不rebase别人的分支
 1. 本文件 `AGENTS.md`（协作底线与红线）
 2. `docs/status.md`（当前进度与下一步精确接手入口）
 3. `docs/index.md`（L0 总导航页，永久封顶 <= 100 行）
