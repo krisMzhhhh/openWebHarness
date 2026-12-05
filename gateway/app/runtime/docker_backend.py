@@ -1,0 +1,600 @@
+"""``DockerBackend`` — the phase-1 ``RuntimeBackend`` on docker-py.
+
+Red line 3: every docker-py call runs in ``asyncio.to_thread`` behind a
+semaphore, and each call opens a client with its own timeout. asyncio can stop
+waiting for a thread but cannot stop the thread, so the client-side timeout is
+what bounds it. The semaphore slot is held until the call really ends, even
+when the awaiting request was cancelled meanwhile.
+
+Lifecycle of one user's container, all under that user's lock:
+- absent -> ensure the personal volume -> create -> start
+- ``created`` / ``exited`` -> start (recreated first if the image or role
+  moved on, or the shell is ``dead``)
+- ``running`` -> reuse
+then poll ``GET /favicon.svg`` until DSH answers. No code path deletes a
+volume, and nothing is touched unless it is named ``dsh-user-<user_id>`` and
+carries this backend's labels.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Any, TypeVar
+
+import docker
+import httpx
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
+from docker.types import LogConfig
+
+from app.config import Settings
+from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
+from app.runtime.base import (
+    CONTAINER_PORT,
+    CREATED_AT_LABEL,
+    LOG_TAIL_LINES,
+    MANAGED_BY,
+    MANAGED_BY_LABEL,
+    ROLE_LABEL,
+    USER_LABEL,
+    BackendError,
+    CapacityError,
+    ContainerExitedError,
+    ContainerStillRunningError,
+    DockerUnavailableError,
+    Endpoint,
+    ImageMissingError,
+    LaunchTimeoutError,
+    ManagedContainer,
+    MissingSecretError,
+    NotFoundError,
+    RuntimeBackend,
+    UnmanagedContainerError,
+    container_name,
+    is_user_id,
+    user_prefix,
+    volume_name,
+)
+from app.runtime.docker_probe import DockerProbe, retrieve_exception
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+Readiness = Callable[[Endpoint], Awaitable[bool]]
+Secrets = Callable[[str], str | None]
+
+# Cold start measured at 2.8~3.6 s [实测值]; 0.2 s keeps the wait short without
+# hammering the engine.
+_POLL_INTERVAL_SECONDS = 0.2
+_PROBE_TIMEOUT_SECONDS = 2.0
+# ADR-003: container is the boundary — non-root image plus no capabilities.
+_CAP_DROP = ["ALL"]
+_SECURITY_OPT = ["no-new-privileges:true"]
+# A shell in one of these states only needs ``start``.
+_STARTABLE = frozenset({"created", "exited"})
+
+
+def connect_docker(timeout: float, base_url: str | None) -> docker.DockerClient:
+    """Open a client for exactly one call, carrying that call's timeout."""
+    if base_url is None:
+        return docker.from_env(timeout=timeout)
+    return docker.DockerClient(base_url=base_url, timeout=timeout)
+
+
+class FaviconProbe:
+    """Default readiness check: ``GET /favicon.svg`` answers 200.
+
+    Bare ``/`` is 401 until the launch handshake, so it cannot tell ready from
+    not. ``trust_env=False`` keeps a developer machine's HTTP proxy out of the
+    path to the container.
+    """
+
+    def __init__(self, timeout: float = _PROBE_TIMEOUT_SECONDS) -> None:
+        self._client = httpx.AsyncClient(trust_env=False, timeout=timeout)
+
+    async def __call__(self, endpoint: Endpoint) -> bool:
+        try:
+            response = await self._client.get(f"{endpoint.base_url}/favicon.svg")
+        except httpx.HTTPError:
+            return False
+        return response.status_code == 200
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+def _labels_of(attrs: dict[str, Any]) -> dict[str, str]:
+    return (attrs.get("Config") or {}).get("Labels") or {}
+
+
+def _state_of(attrs: dict[str, Any] | None) -> str:
+    return ((attrs or {}).get("State") or {}).get("Status") or "unknown"
+
+
+def _is_managed(attrs: dict[str, Any], user_id: str) -> bool:
+    labels = _labels_of(attrs)
+    return labels.get(MANAGED_BY_LABEL) == MANAGED_BY and labels.get(USER_LABEL) == user_id
+
+
+def _require_managed(attrs: dict[str, Any], user_id: str) -> None:
+    """Refuse to touch anything that is not this backend's container for ``user_id``."""
+    if not _is_managed(attrs, user_id):
+        raise UnmanagedContainerError(
+            f"container {attrs.get('Name', '').lstrip('/')} exists but is not an "
+            f"OpenWebHarness container for {user_id}"
+        )
+
+
+def _to_managed(attrs: dict[str, Any]) -> ManagedContainer | None:
+    """Snapshot one container, or ``None`` when it is not a user sandbox.
+
+    ``managed-by=openharness`` is also a convenient label for the gateway's
+    own compose services; only the exact name plus ``openharness.user`` makes
+    a container ours to manage.
+    """
+    labels = _labels_of(attrs)
+    user_id = labels.get(USER_LABEL)
+    name = (attrs.get("Name") or "").lstrip("/")
+    if user_id is None or not is_user_id(user_id) or name != container_name(user_id):
+        return None
+    state = attrs.get("State") or {}
+    return ManagedContainer(
+        user_id=user_id,
+        name=name,
+        container_id=attrs.get("Id", ""),
+        state=_state_of(attrs),
+        image=(attrs.get("Config") or {}).get("Image", ""),
+        role=labels.get(ROLE_LABEL),
+        created_at=_docker_time(attrs.get("Created")),
+        finished_at=_docker_time(state.get("FinishedAt")),
+        exit_code=int(state.get("ExitCode") or 0),
+    )
+
+
+def _docker_time(value: Any) -> datetime | None:
+    """Docker reports ``Created`` as epoch seconds and ``FinishedAt`` as RFC 3339."""
+    try:
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, (int, float)):
+            parsed = datetime.fromtimestamp(value, timezone.utc)
+        else:
+            parsed = datetime.fromisoformat(str(value))
+    except (ValueError, OverflowError, OSError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    # 0001-01-01T00:00:00Z is Docker's "never started / never finished".
+    return None if parsed.year <= 1 else parsed
+
+
+def _brief(exc: BaseException) -> str:
+    return " ".join(str(exc).split())[:300] or type(exc).__name__
+
+
+def _exited(user_id: str, attrs: dict[str, Any]) -> ContainerExitedError:
+    return ContainerExitedError(user_id, int((attrs.get("State") or {}).get("ExitCode") or 0))
+
+
+class DockerBackend(RuntimeBackend):
+    """One hardened DSH container per user on a Docker engine or socket-proxy.
+
+    At most one launch, stop or remove is in progress per user. Launches are
+    additionally single-flight: concurrent ``ensure_running`` calls for the
+    same user join one task, and that task outlives a cancelled caller so a
+    half-started container is never left behind.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client_factory: Callable[[float], Any] | None = None,
+        readiness: Readiness | None = None,
+        secrets: Secrets | None = None,
+        probe: Callable[[], Awaitable[None]] | None = None,
+        poll_interval: float = _POLL_INTERVAL_SECONDS,
+    ) -> None:
+        self._settings = settings
+        base_url = settings.docker_host
+        # Tests inject a factory; it is the only place a docker client is opened.
+        self._connect = client_factory or (lambda timeout: connect_docker(timeout, base_url))
+        self._favicon: FaviconProbe | None = None
+        if readiness is None:
+            self._favicon = FaviconProbe()
+            readiness = self._favicon
+        self._readiness = readiness
+        self._secrets = secrets if secrets is not None else os.environ.get
+        self._poll_interval = poll_interval
+        # One bounded, shared in-flight ping for concurrent /readyz callers.
+        self._ping: Callable[[], Awaitable[None]] = probe or DockerProbe(
+            call_timeout=settings.readyz_timeout_seconds, base_url=base_url
+        )
+        # Created on first use so each primitive binds to the running loop.
+        self._slots: asyncio.Semaphore | None = None
+        self._gate: asyncio.Lock | None = None
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._launches: dict[str, asyncio.Task[Endpoint]] = {}
+
+    # --- RuntimeBackend ----------------------------------------------------
+
+    async def ensure_running(
+        self, user_id: str, *, role: str, spec: ContainerLaunchSpec
+    ) -> Endpoint:
+        self._check_user_id(user_id)
+        pending = self._launches.get(user_id)
+        if pending is None or pending.done():
+            pending = asyncio.create_task(self._launch(user_id, role, spec))
+            self._launches[user_id] = pending
+            # The launch outlives callers that are cancelled while waiting.
+            pending.add_done_callback(retrieve_exception)
+        return await asyncio.shield(pending)
+
+    async def get_endpoint(self, user_id: str) -> Endpoint | None:
+        self._check_user_id(user_id)
+        attrs = await self._inspect(container_name(user_id))
+        if attrs is None or not _is_managed(attrs, user_id) or _state_of(attrs) != "running":
+            return None
+        return self._endpoint_of(attrs)
+
+    async def read_tail_logs(self, user_id: str, lines: int = LOG_TAIL_LINES) -> str:
+        self._check_user_id(user_id)
+        name = container_name(user_id)
+        lines = max(1, min(lines, LOG_TAIL_LINES))
+
+        def job(client: Any) -> str:
+            container = client.containers.get(name)
+            _require_managed(container.attrs, user_id)
+            raw = container.logs(tail=lines, stdout=True, stderr=True)
+            return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+        return await self._docker(job)
+
+    async def stop(self, user_id: str) -> None:
+        self._check_user_id(user_id)
+        name = container_name(user_id)
+        grace = self._settings.container_stop_timeout_seconds
+        await self._settle(user_id)
+        async with self._lock(user_id):
+            attrs = await self._inspect(name)
+            if attrs is None:
+                return
+            _require_managed(attrs, user_id)
+            if _state_of(attrs) != "running":
+                return
+            try:
+                # The daemon gets ``grace`` seconds for SIGTERM before SIGKILL;
+                # the client waits a little longer than that.
+                await self._docker(
+                    lambda client: client.containers.get(name).stop(timeout=grace),
+                    timeout=grace + self._settings.docker_call_timeout_seconds,
+                )
+            except NotFoundError:
+                return
+            logger.info("container stopped user=%s", user_id)
+
+    async def remove(self, user_id: str) -> None:
+        self._check_user_id(user_id)
+        name = container_name(user_id)
+        await self._settle(user_id)
+        async with self._lock(user_id):
+            attrs = await self._inspect(name)
+            if attrs is None:
+                return
+            _require_managed(attrs, user_id)
+            if _state_of(attrs) == "running":
+                raise ContainerStillRunningError(f"container for {user_id} is running; stop it first")
+            await self._remove_shell(name)
+
+    async def list_managed(self) -> list[ManagedContainer]:
+        def job(client: Any) -> list[ManagedContainer]:
+            containers = client.containers.list(
+                all=True,
+                filters={"label": f"{MANAGED_BY_LABEL}={MANAGED_BY}"},
+                ignore_removed=True,
+            )
+            return [item for item in map(_to_managed, (c.attrs for c in containers)) if item]
+
+        return await self._docker(job)
+
+    async def ping(self) -> None:
+        await self._ping()
+
+    async def aclose(self) -> None:
+        for task in list(self._launches.values()):
+            task.cancel()
+        if self._launches:
+            await asyncio.gather(*self._launches.values(), return_exceptions=True)
+        if self._favicon is not None:
+            await self._favicon.aclose()
+
+    # --- launching -----------------------------------------------------------
+
+    async def _launch(self, user_id: str, role: str, spec: ContainerLaunchSpec) -> Endpoint:
+        try:
+            async with self._lock(user_id):
+                return await self._bring_up(user_id, role, spec)
+        except BackendError as exc:
+            logger.warning("launch failed user=%s: %s", user_id, exc)
+            raise
+        finally:
+            if self._launches.get(user_id) is asyncio.current_task():
+                del self._launches[user_id]
+
+    async def _bring_up(self, user_id: str, role: str, spec: ContainerLaunchSpec) -> Endpoint:
+        env = self._container_env(user_id, spec)  # a missing key fails before any Docker call
+        name = container_name(user_id)
+        # The gate makes the capacity check exact: the container this launch
+        # starts is counted by the next launcher. The readiness wait runs
+        # outside it, so one slow boot never holds up other users.
+        async with self._creation_gate():
+            attrs = await self._inspect(name)
+            if attrs is not None:
+                _require_managed(attrs, user_id)
+            if attrs is None or _state_of(attrs) != "running":
+                replace = attrs is None
+                if attrs is not None:
+                    state = _state_of(attrs)
+                    if state not in _STARTABLE and state != "dead":
+                        raise BackendError(
+                            f"container {name} is in state {state!r}; leaving it alone"
+                        )
+                    # A dead shell, or one pinning an old image or role, is
+                    # replaced; the volume stays.
+                    replace = state == "dead" or await self._is_stale(attrs, role, spec)
+                await self._reserve_capacity()
+                if replace:
+                    if attrs is not None:
+                        await self._remove_shell(name)
+                    await self._ensure_volume(user_id)
+                    attrs = await self._docker(self._create_job(user_id, role, spec, env))
+                await self._start(name)
+                attrs = await self._inspect(name)
+                if attrs is None:
+                    raise BackendError(f"container {name} disappeared while starting")
+                # A DSH that dies at once (bad patch, bad env) never gets a port:
+                # report the exit, not a missing-port puzzle.
+                if _state_of(attrs) != "running":
+                    raise _exited(user_id, attrs)
+        # Every path confirms readiness, so a container that is merely "running"
+        # (still booting after a gateway restart) is never handed out early.
+        return await self._wait_ready(user_id, self._endpoint_of(attrs))
+
+    def _container_env(self, user_id: str, spec: ContainerLaunchSpec) -> dict[str, str]:
+        secret = self._secrets(spec.llm_api_key_env)
+        if not secret:
+            raise MissingSecretError(
+                f"environment variable {spec.llm_api_key_env} is not set in the gateway"
+            )
+        env = dict(spec.env)
+        env[spec.llm_api_key_env] = secret
+        env["DSH_TELEMETRY_MODE"] = self._settings.container_telemetry_mode
+        settings = self._settings
+        if settings.public_origin is not None:
+            env["DSH_PUBLIC_URL"] = f"{settings.public_origin}{user_prefix(user_id)}"
+        trusted: list[str] = []
+        if settings.public_host:
+            trusted.append(settings.public_host)
+        if settings.runtime_network_mode == "docker_network":
+            # DSH trusts its own IP but not its own name, and the gateway dials
+            # by name because the IP changes on every restart.
+            trusted.append(container_name(user_id))
+        if trusted:
+            env["DSH_TRUSTED_HOSTS"] = ",".join(dict.fromkeys(trusted))
+        return env
+
+    def _create_job(
+        self, user_id: str, role: str, spec: ContainerLaunchSpec, env: dict[str, str]
+    ) -> Callable[[Any], dict[str, Any]]:
+        settings = self._settings
+        # docker-py keys this dict by the host side: {source: {bind: target}}.
+        volumes = {
+            mount.source: {"bind": mount.target, "mode": "ro" if mount.read_only else "rw"}
+            for mount in spec.mounts
+        }
+        volumes[volume_name(user_id)] = {"bind": PERSONAL_VOLUME, "mode": "rw"}
+        labels = {
+            MANAGED_BY_LABEL: MANAGED_BY,
+            USER_LABEL: user_id,
+            ROLE_LABEL: role,
+            CREATED_AT_LABEL: datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        kwargs: dict[str, Any] = {
+            "name": container_name(user_id),
+            "environment": env,
+            "labels": labels,
+            "volumes": volumes,
+            "mem_limit": settings.container_memory,
+            "nano_cpus": int(settings.container_cpus * 1_000_000_000),
+            "pids_limit": settings.container_pids_limit,
+            "cap_drop": list(_CAP_DROP),
+            "security_opt": list(_SECURITY_OPT),
+            "log_config": LogConfig(
+                type=LogConfig.types.JSON,
+                config={
+                    "max-size": settings.container_log_max_size,
+                    "max-file": str(settings.container_log_max_file),
+                },
+            ),
+        }
+        if settings.runtime_network_mode == "docker_network":
+            kwargs["network"] = settings.docker_network
+        else:
+            # Empty host port = Docker picks a free one, on loopback only.
+            kwargs["ports"] = {f"{CONTAINER_PORT}/tcp": (settings.container_host_bind, None)}
+
+        def job(client: Any) -> dict[str, Any]:
+            return client.containers.create(spec.image, **kwargs).attrs
+
+        return job
+
+    async def _wait_ready(self, user_id: str, endpoint: Endpoint) -> Endpoint:
+        name = container_name(user_id)
+        budget = self._settings.container_start_timeout_seconds
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(budget):
+                while True:
+                    if await self._readiness(endpoint):
+                        logger.info(
+                            "container ready user=%s endpoint=%s after %.2fs",
+                            user_id,
+                            endpoint.authority,
+                            time.monotonic() - started,
+                        )
+                        return endpoint
+                    attrs = await self._inspect(name)
+                    if attrs is None:
+                        raise BackendError(f"container {name} disappeared while starting")
+                    # A crashing DSH (bad patch, bad env) must fail fast, not
+                    # sit out the whole startup timeout.
+                    if _state_of(attrs) != "running":
+                        raise _exited(user_id, attrs)
+                    await asyncio.sleep(self._poll_interval)
+        except TimeoutError:
+            raise LaunchTimeoutError(
+                f"DSH for {user_id} did not answer /favicon.svg within {budget:.0f}s"
+            ) from None
+
+    async def _is_stale(
+        self, attrs: dict[str, Any], role: str, spec: ContainerLaunchSpec
+    ) -> bool:
+        """True when the stopped shell would not run the current image and role."""
+        pinned_image = (attrs.get("Config") or {}).get("Image")
+        if _labels_of(attrs).get(ROLE_LABEL) != role or pinned_image != spec.image:
+            return True
+        # Same tag, new content: the shell still pins the image id it was
+        # created from, so compare ids rather than references.
+        current = await self._docker(lambda client: client.images.get(spec.image).id)
+        return current != attrs.get("Image")
+
+    async def _reserve_capacity(self) -> None:
+        running = sum(1 for item in await self.list_managed() if item.running)
+        limit = self._settings.max_running_containers
+        if running >= limit:
+            raise CapacityError(f"{running} containers running, MAX_RUNNING_CONTAINERS={limit}")
+
+    async def _ensure_volume(self, user_id: str) -> None:
+        name = volume_name(user_id)
+        labels = {MANAGED_BY_LABEL: MANAGED_BY, USER_LABEL: user_id}
+
+        def job(client: Any) -> None:
+            try:
+                client.volumes.get(name)
+                return
+            except NotFound:
+                pass
+            # Created empty, Docker copies the image's /home/node/.dsh into it
+            # with its uid-1000 ownership, so the non-root runtime can write.
+            client.volumes.create(name=name, labels=labels)
+
+        await self._docker(job)
+
+    async def _start(self, name: str) -> None:
+        await self._docker(lambda client: client.containers.get(name).start())
+
+    async def _remove_shell(self, name: str) -> None:
+        try:
+            # v=False on purpose: the personal volume outlives every shell, and
+            # this way nothing ever deletes a volume. The pinned image declares
+            # /home/node/.dsh as its only volume and the personal volume is
+            # always mounted there, so no anonymous volume is left behind
+            # (the live test checks that premise against the image).
+            await self._docker(
+                lambda client: client.containers.get(name).remove(v=False, force=False)
+            )
+        except NotFoundError:
+            return
+        logger.info("removed container shell name=%s (volume kept)", name)
+
+    # --- plumbing ------------------------------------------------------------
+
+    def _check_user_id(self, user_id: str) -> None:
+        if not is_user_id(user_id, max_len=self._settings.max_user_len):
+            raise ValueError("user_id must be a DNS-1123 label")
+
+    def _endpoint_of(self, attrs: dict[str, Any]) -> Endpoint:
+        name = (attrs.get("Name") or "").lstrip("/")
+        if self._settings.runtime_network_mode == "docker_network":
+            return Endpoint(host=name, port=CONTAINER_PORT)
+        bindings = ((attrs.get("NetworkSettings") or {}).get("Ports") or {}).get(
+            f"{CONTAINER_PORT}/tcp"
+        ) or []
+        try:
+            port = int(bindings[0]["HostPort"])
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise BackendError(f"container {name} has no published port {CONTAINER_PORT}") from exc
+        # Re-read after every start: Docker hands out a new random port each time.
+        return Endpoint(host=self._settings.container_host_bind, port=port)
+
+    async def _settle(self, user_id: str) -> None:
+        """Let a launch already in flight finish before stop or remove looks at state."""
+        task = self._launches.get(user_id)
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.shield(task)
+        except Exception:  # noqa: BLE001 — whatever became of the launch, the container state decides
+            pass
+
+    def _lock(self, user_id: str) -> asyncio.Lock:
+        lock = self._locks.get(user_id)
+        if lock is None:
+            lock = self._locks[user_id] = asyncio.Lock()
+        return lock
+
+    def _creation_gate(self) -> asyncio.Lock:
+        if self._gate is None:
+            self._gate = asyncio.Lock()
+        return self._gate
+
+    def _docker_slots(self) -> asyncio.Semaphore:
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(self._settings.docker_concurrency)
+        return self._slots
+
+    async def _inspect(self, name: str) -> dict[str, Any] | None:
+        def job(client: Any) -> dict[str, Any] | None:
+            try:
+                return client.containers.get(name).attrs
+            except NotFound:
+                return None
+
+        return await self._docker(job)
+
+    async def _docker(self, job: Callable[[Any], T], *, timeout: float | None = None) -> T:
+        """Run ``job(client)`` on a worker thread and return its result."""
+        call_timeout = self._settings.docker_call_timeout_seconds if timeout is None else timeout
+        task = asyncio.create_task(self._bounded(job, call_timeout))
+        # Nobody may be left awaiting it (the caller was cancelled), yet its
+        # failure must still be observed.
+        task.add_done_callback(retrieve_exception)
+        return await asyncio.shield(task)
+
+    async def _bounded(self, job: Callable[[Any], T], timeout: float) -> T:
+        async with self._docker_slots():
+            try:
+                # shield above keeps this coroutine — and so the slot — alive
+                # until the thread returns, bounded by the client timeout.
+                return await asyncio.to_thread(self._run_job, job, timeout)
+            except ImageNotFound as exc:
+                raise ImageMissingError(_brief(exc)) from exc
+            except NotFound as exc:
+                raise NotFoundError(_brief(exc)) from exc
+            except APIError as exc:
+                raise BackendError(f"docker API error: {_brief(exc)}") from exc
+            except (DockerException, OSError) as exc:
+                raise DockerUnavailableError(_brief(exc)) from exc
+
+    def _run_job(self, job: Callable[[Any], T], timeout: float) -> T:
+        """Worker-thread body: one client, one timeout, always closed."""
+        client = self._connect(timeout)
+        try:
+            return job(client)
+        finally:
+            client.close()

@@ -1,4 +1,4 @@
-"""FastAPI entry — settings, SQLite, health probes, and the auth slot.
+"""FastAPI entry — settings, SQLite, health probes, and the auth / runtime slots.
 
 Run locally (from ``gateway/``)::
 
@@ -21,6 +21,7 @@ from app.config import Settings, get_settings
 from app.db.database import Database, create_database, init_db
 from app.routes import auth as auth_routes
 from app.routes import health
+from app.runtime.base import RuntimeBackend
 from app.runtime.docker_probe import DockerProbe
 
 logger = logging.getLogger(__name__)
@@ -33,12 +34,16 @@ def create_app(
     docker_ping: Callable[[], Awaitable[None]] | None = None,
     auth: AuthProvider | None = None,
     sessions: SessionStore | None = None,
+    runtime: RuntimeBackend | None = None,
 ) -> FastAPI:
     """Application factory.
 
     Tests inject a temp database, a fake Docker ping, or a fake ``AuthProvider``.
     When ``auth`` is omitted, lifespan builds ``LocalDBAuth`` and bootstraps
     the admin account if both bootstrap settings are present.
+
+    A ``runtime`` backend brings its own ``/readyz`` probe; an explicit
+    ``docker_ping`` still wins, and with neither a standalone probe is used.
     """
 
     cfg = settings or get_settings()
@@ -71,6 +76,8 @@ def create_app(
         try:
             yield
         finally:
+            if runtime is not None:
+                await runtime.aclose()
             if owns_database:
                 await db.dispose()
 
@@ -82,10 +89,15 @@ def create_app(
     app.state.settings = cfg
     app.state.sessions = sessions or SessionStore(timedelta(days=cfg.session_ttl_days))
     app.state.auth = injected_auth
-    # Tests inject a fake; Layer 4 will inject the RuntimeBackend's probe.
-    app.state.docker_ping = docker_ping or DockerProbe(
-        call_timeout=cfg.readyz_timeout_seconds
-    )
+    app.state.runtime = runtime
+    if docker_ping is not None:
+        app.state.docker_ping = docker_ping
+    elif runtime is not None:
+        app.state.docker_ping = runtime.ping
+    else:
+        app.state.docker_ping = DockerProbe(
+            call_timeout=cfg.readyz_timeout_seconds, base_url=cfg.docker_host
+        )
     app.add_middleware(SameOriginMiddleware)
     app.include_router(health.router)
     app.include_router(auth_routes.router)

@@ -4,16 +4,25 @@ Layer-1 invariants:
 - ``MAX_BODY_MB`` defaults to ``300`` so Nginx / gateway / DSH stay aligned.
 - Startup refuses insecure cookies unless ``ALLOW_INSECURE_COOKIES=true`` is
   set explicitly (prevents accidental plain-HTTP production deploys).
+- Layer-4 runtime guardrails: published container ports bind to loopback only,
+  and ``docker_network`` mode refuses to start without a network name.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_NETWORK_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+# Same shapes docker-py's ``parse_bytes`` accepts: ``2147483648``, ``2g``, ``512mb``.
+_MEMORY_SIZE = re.compile(r"^\d+(?:[kmgt]|kb|mb|gb|tb)?$", re.IGNORECASE)
 
 
 class Settings(BaseSettings):
@@ -63,6 +72,38 @@ class Settings(BaseSettings):
         description="Optional DOCKER_HOST override (e.g. socket-proxy URL)",
     )
 
+    # --- runtime (layer 4) ---
+    runtime_network_mode: Literal["host_port", "docker_network"] = Field(
+        default="host_port",
+        description=(
+            "host_port publishes 127.0.0.1:<random> (Windows dev); docker_network "
+            "dials the container by name on a user-defined network (Ubuntu)"
+        ),
+    )
+    docker_network: str | None = Field(
+        default=None,
+        description="User-defined Docker network for docker_network mode",
+    )
+    container_host_bind: str = Field(default="127.0.0.1")
+    container_memory: str = Field(default="2g")  # [规划配置值]
+    container_cpus: float = Field(default=2, gt=0)  # [规划配置值]
+    container_pids_limit: int = Field(default=256, ge=1)  # [规划配置值]
+    container_log_max_size: str = Field(default="10m")  # [规划配置值] 10 MB x 3
+    container_log_max_file: int = Field(default=3, ge=1)  # [规划配置值]
+    container_start_timeout_seconds: float = Field(default=120, gt=0)  # [上游锁定值]
+    docker_call_timeout_seconds: float = Field(default=15, gt=0)
+    container_stop_timeout_seconds: int = Field(default=10, ge=1)  # SIGTERM grace
+    public_origin: str | None = Field(
+        default=None,
+        description=(
+            "Browser-facing origin such as https://portal.local; containers get "
+            "DSH_PUBLIC_URL=<origin>/u/<user>/ and DSH_TRUSTED_HOSTS=<host>"
+        ),
+    )
+    # The image bakes DSH_TELEMETRY_MODE=OFF, which is outside the DSH enum and
+    # makes session-telemetry-otel fail to activate; launch overrides it.
+    container_telemetry_mode: Literal["DISABLED", "FEEDBACK_ONLY"] = Field(default="DISABLED")
+
     # --- auth (layer 2) ---
     # argon2id preferred after the offline-wheel check; scrypt stays available.
     password_hasher: Literal["argon2id", "scrypt"] = Field(default="argon2id")
@@ -104,6 +145,62 @@ class Settings(BaseSettings):
                 "for local HTTP debugging"
             )
         return self
+
+    @field_validator("docker_network")
+    @classmethod
+    def _network_name(cls, value: str | None) -> str | None:
+        if value is not None and not _NETWORK_NAME.fullmatch(value):
+            raise ValueError("DOCKER_NETWORK must be a Docker network name")
+        return value
+
+    @model_validator(mode="after")
+    def _network_mode_is_complete(self) -> Settings:
+        if self.runtime_network_mode == "docker_network" and not self.docker_network:
+            raise ValueError("DOCKER_NETWORK is required when RUNTIME_NETWORK_MODE=docker_network")
+        return self
+
+    @field_validator("container_host_bind")
+    @classmethod
+    def _bind_loopback_only(cls, value: str) -> str:
+        # DSH speaks an unauthenticated token handshake: never expose it off-host.
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise ValueError("CONTAINER_HOST_BIND must be an IP address") from exc
+        if not address.is_loopback:
+            raise ValueError("CONTAINER_HOST_BIND must be a loopback address")
+        return value
+
+    @field_validator("container_memory")
+    @classmethod
+    def _memory_is_a_size(cls, value: str) -> str:
+        if not _MEMORY_SIZE.fullmatch(value.strip()):
+            raise ValueError("CONTAINER_MEMORY must be a size such as 2g or 512m")
+        return value.strip().lower()
+
+    @field_validator("public_origin")
+    @classmethod
+    def _origin_without_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(value)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.netloc
+            or parts.path not in {"", "/"}
+            or parts.query
+            or parts.fragment
+        ):
+            raise ValueError("PUBLIC_ORIGIN must be an origin such as https://portal.local")
+        # A trailing slash would double up in ``<origin>/u/<user>/``.
+        return f"{parts.scheme}://{parts.netloc}"
+
+    @property
+    def public_host(self) -> str | None:
+        """Authority of ``public_origin`` as the browser sends it in ``Host``."""
+        if self.public_origin is None:
+            return None
+        return urlsplit(self.public_origin).netloc
 
     @property
     def max_body_bytes(self) -> int:

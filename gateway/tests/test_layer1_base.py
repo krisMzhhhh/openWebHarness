@@ -23,29 +23,10 @@ from app.runtime.docker_probe import DockerProbe, ping_docker
 
 GATEWAY_DIR = Path(__file__).resolve().parents[1]
 
-# Every env name Settings reads; tests that exercise env / dotenv loading
-# clear them first so a local gateway/.env or shell cannot leak in.
-SETTING_ENV = (
-    "DATA_DIR",
-    "DATABASE_URL",
-    "PRESETS_DIR",
-    "MAX_BODY_MB",
-    "COOKIE_SECURE",
-    "ALLOW_INSECURE_COOKIES",
-    "SESSION_TTL_DAYS",
-    "READYZ_TIMEOUT_SECONDS",
-    "MAX_USER_LEN",
-    "MAX_RUNNING_CONTAINERS",
-    "IDLE_STOP_MINUTES",
-    "STOPPED_REMOVE_HOURS",
-    "REAPER_INTERVAL_SECONDS",
-    "AUDIT_RETENTION_DAYS",
-    "DOCKER_CONCURRENCY",
-    "DOCKER_HOST",
-    "PASSWORD_HASHER",
-    "BOOTSTRAP_ADMIN_USERNAME",
-    "BOOTSTRAP_ADMIN_PASSWORD",
-)
+# Every env name Settings reads (``max_body_mb`` -> ``MAX_BODY_MB``); tests that
+# exercise env / dotenv loading clear them first so a local gateway/.env or
+# shell cannot leak in. Derived from the model so new fields are covered.
+SETTING_ENV = tuple(field.upper() for field in Settings.model_fields)
 
 
 def _tmp_database(tmp_path: Path, name: str = "t.db") -> Database:
