@@ -27,6 +27,9 @@ class K8sBackend(RuntimeBackend):
     async def get_endpoint(self, user_id: str) -> Endpoint | None:
         raise NotImplementedError("K8sBackend is a phase-2 adapter")
 
+    async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
+        raise NotImplementedError("K8sBackend is a phase-2 adapter")
+
     async def read_tail_logs(self, user_id: str, lines: int = LOG_TAIL_LINES) -> str:
         raise NotImplementedError("K8sBackend is a phase-2 adapter")
 

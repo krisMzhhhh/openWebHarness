@@ -234,6 +234,10 @@ class RuntimeBackend(ABC):
         """Endpoint of the user's running container, or ``None``. Never launches."""
 
     @abstractmethod
+    async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
+        """Endpoint of the user's ready service, or ``None``. Never launches or waits for startup."""
+
+    @abstractmethod
     async def read_tail_logs(self, user_id: str, lines: int = LOG_TAIL_LINES) -> str:
         """Last ``lines`` log lines (capped at ``LOG_TAIL_LINES``).
 

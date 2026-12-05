@@ -13,6 +13,7 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.requests import HTTPConnection
 
 from app.auth.base import UserIdentity
 from app.auth.session import attach_session_cookie, clear_session_cookie
@@ -115,21 +116,22 @@ async def logout(request: Request) -> Response:
     return response
 
 
-async def _current_identity(request: Request) -> UserIdentity | None:
-    settings: Settings = request.app.state.settings
-    token = request.cookies.get(settings.effective_cookie_name)
-    user_id = request.app.state.sessions.get_user_id(token)
+async def resolve_identity(connection: HTTPConnection) -> UserIdentity | None:
+    """Resolve the current authenticated principal from the session cookie."""
+    settings: Settings = connection.app.state.settings
+    token = connection.cookies.get(settings.effective_cookie_name)
+    user_id = connection.app.state.sessions.get_user_id(token)
     if user_id is None:
         return None
-    identity = await request.app.state.auth.get_identity(user_id)
+    identity = await connection.app.state.auth.get_identity(user_id)
     if identity is None:
-        request.app.state.sessions.revoke(token)
+        connection.app.state.sessions.revoke(token)
     return identity
 
 
 @router.get("/api/me")
 async def me(request: Request) -> JSONResponse:
-    identity = await _current_identity(request)
+    identity = await resolve_identity(request)
     if identity is None:
         return JSONResponse(_UNAUTHENTICATED, status_code=401, headers=_NO_STORE)
     return JSONResponse(_identity_payload(identity), headers=_NO_STORE)

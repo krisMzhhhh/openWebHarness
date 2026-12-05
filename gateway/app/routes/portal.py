@@ -1,0 +1,190 @@
+"""Portal landing page, container launch/status/restart APIs, and error views.
+
+Strictly decoupled: talks only to ``AuthProvider`` (via ``resolve_identity``),
+``PresetInjector``, ``RuntimeBackend``, and ``StateStore``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+from pathlib import Path
+
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from app.auth.base import UserIdentity
+from app.presets.manager import PresetLoadError
+from app.routes.auth import resolve_identity
+from app.runtime.base import (
+    BackendError,
+    CapacityError,
+    ContainerExitedError,
+    DockerUnavailableError,
+    Endpoint,
+    LaunchTimeoutError,
+    RuntimeBackend,
+    StateStore,
+    user_prefix,
+)
+
+router = APIRouter(tags=["portal"])
+
+_TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+_LAUNCHING_TEMPLATE = (_TEMPLATES_DIR / "launching.html").read_text(encoding="utf-8")
+_ERROR_TEMPLATE = (_TEMPLATES_DIR / "error.html").read_text(encoding="utf-8")
+_UNAUTHENTICATED = {"detail": "unauthenticated"}
+_NO_STORE = {"cache-control": "no-store"}
+
+
+def render_launching(username: str, target_url: str) -> HTMLResponse:
+    body = _LAUNCHING_TEMPLATE.replace(
+        "<!--username-->", html.escape(username, quote=True)
+    ).replace("<!--target_url-->", html.escape(target_url, quote=True))
+    return HTMLResponse(body, headers=_NO_STORE)
+
+
+def render_error(status_code: int, title: str, message: str) -> HTMLResponse:
+    body = (
+        _ERROR_TEMPLATE.replace("<!--status-->", html.escape(str(status_code), quote=True))
+        .replace("<!--title-->", html.escape(title, quote=True))
+        .replace("<!--message-->", html.escape(message, quote=True))
+    )
+    return HTMLResponse(body, status_code=status_code, headers=_NO_STORE)
+
+
+def wants_html(request: Request) -> bool:
+    return (
+        request.method.upper() in {"GET", "HEAD"}
+        and "text/html" in request.headers.get("accept", "").lower()
+    )
+
+
+def map_launch_error(exc: Exception) -> tuple[int, str, str]:
+    if isinstance(exc, CapacityError):
+        return (503, "工作空间已满", "当前在线工作空间已达上限，请稍后再试。")
+    if isinstance(exc, LaunchTimeoutError):
+        return (504, "启动超时", "工作空间启动超时，请稍后重试。")
+    if isinstance(exc, ContainerExitedError):
+        return (502, "启动异常", "工作空间容器异常退出，请联系管理员。")
+    return (503, "服务暂不可用", "工作空间暂时无法启动，请稍后重试。")
+
+
+async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint:
+    runtime: RuntimeBackend | None = getattr(app.state, "runtime", None)
+    if runtime is None:
+        raise DockerUnavailableError("runtime unavailable")
+    endpoint = await runtime.get_ready_endpoint(identity.user_id)
+    if endpoint is not None:
+        return endpoint
+    injector = getattr(app.state, "preset_injector", None)
+    if injector is None:
+        raise PresetLoadError("preset injector unavailable")
+    spec = await asyncio.to_thread(injector.render, identity.role)
+    return await runtime.ensure_running(identity.user_id, role=identity.role, spec=spec)
+
+
+@router.get("/")
+async def portal_home(request: Request) -> Response:
+    identity = await resolve_identity(request)
+    if identity is None:
+        return RedirectResponse(url="/login", status_code=303, headers=_NO_STORE)
+    runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
+    if runtime is None:
+        return render_error(503, "服务暂不可用", "运行时后端未就绪，请稍后重试。")
+    try:
+        endpoint = await runtime.get_ready_endpoint(identity.user_id)
+    except BackendError as exc:
+        status_code, title, message = map_launch_error(exc)
+        return render_error(status_code, title, message)
+    target_url = user_prefix(identity.user_id)
+    if endpoint is not None:
+        return RedirectResponse(url=target_url, status_code=303, headers=_NO_STORE)
+    return render_launching(identity.username, target_url)
+
+
+@router.get("/api/me/container/status")
+async def container_status(request: Request) -> JSONResponse:
+    identity = await resolve_identity(request)
+    if identity is None:
+        return JSONResponse(_UNAUTHENTICATED, status_code=401, headers=_NO_STORE)
+    runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
+    if runtime is None:
+        return JSONResponse(
+            {"detail": "runtime unavailable"}, status_code=503, headers=_NO_STORE
+        )
+    try:
+        ready = await runtime.get_ready_endpoint(identity.user_id) is not None
+        status = "running" if ready else "stopped"
+        if not ready and await runtime.get_endpoint(identity.user_id) is not None:
+            status = "starting"
+    except BackendError as exc:
+        status_code, _title, message = map_launch_error(exc)
+        return JSONResponse({"detail": message}, status_code=status_code, headers=_NO_STORE)
+    state_store: StateStore = request.app.state.state_store
+    return JSONResponse(
+        {
+            "status": status,
+            "ready": ready,
+            "url": user_prefix(identity.user_id),
+            "in_flight": state_store.in_flight(identity.user_id),
+        },
+        headers=_NO_STORE,
+    )
+
+
+@router.post("/api/me/container/launch")
+async def container_launch(request: Request) -> JSONResponse:
+    identity = await resolve_identity(request)
+    if identity is None:
+        return JSONResponse(_UNAUTHENTICATED, status_code=401, headers=_NO_STORE)
+    try:
+        await ensure_user_endpoint(request.app, identity)
+    except (BackendError, PresetLoadError) as exc:
+        status_code, _title, message = map_launch_error(exc)
+        return JSONResponse({"detail": message}, status_code=status_code, headers=_NO_STORE)
+    state_store: StateStore = request.app.state.state_store
+    await state_store.touch(identity.user_id)
+    return JSONResponse(
+        {
+            "status": "running",
+            "ready": True,
+            "url": user_prefix(identity.user_id),
+        },
+        headers=_NO_STORE,
+    )
+
+
+@router.post("/api/me/container/restart")
+async def container_restart(request: Request) -> JSONResponse:
+    identity = await resolve_identity(request)
+    if identity is None:
+        return JSONResponse(_UNAUTHENTICATED, status_code=401, headers=_NO_STORE)
+    runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
+    if runtime is None:
+        return JSONResponse(
+            {"detail": "runtime unavailable"}, status_code=503, headers=_NO_STORE
+        )
+    handshake = getattr(request.app.state, "handshake", None)
+    injector = getattr(request.app.state, "preset_injector", None)
+    try:
+        await runtime.stop(identity.user_id)
+        if handshake is not None:
+            handshake.invalidate(identity.user_id)
+        if injector is None:
+            raise PresetLoadError("preset injector unavailable")
+        spec = await asyncio.to_thread(injector.render, identity.role)
+        await runtime.ensure_running(identity.user_id, role=identity.role, spec=spec)
+    except (BackendError, PresetLoadError) as exc:
+        status_code, _title, message = map_launch_error(exc)
+        return JSONResponse({"detail": message}, status_code=status_code, headers=_NO_STORE)
+    state_store: StateStore = request.app.state.state_store
+    await state_store.touch(identity.user_id)
+    return JSONResponse(
+        {
+            "status": "running",
+            "ready": True,
+            "url": user_prefix(identity.user_id),
+        },
+        headers=_NO_STORE,
+    )

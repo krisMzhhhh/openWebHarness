@@ -242,6 +242,16 @@ class DockerBackend(RuntimeBackend):
             return None
         return self._endpoint_of(attrs)
 
+    async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
+        self._check_user_id(user_id)
+        if user_id in self._launches:
+            return None
+        endpoint = await self.get_endpoint(user_id)
+        if endpoint is not None and user_id not in self._launches:
+            if await self._readiness(endpoint) and user_id not in self._launches:
+                return endpoint
+        return None
+
     async def read_tail_logs(self, user_id: str, lines: int = LOG_TAIL_LINES) -> str:
         self._check_user_id(user_id)
         name = container_name(user_id)

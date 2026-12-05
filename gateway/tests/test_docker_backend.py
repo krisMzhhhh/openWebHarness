@@ -583,15 +583,19 @@ async def test_a_running_container_that_is_not_ready_yet_is_waited_for(tmp_path:
     rig = make_rig(tmp_path, container_start_timeout_seconds=1.0)
     await rig.launch("alice")
     rig.readiness.ready = False  # the container is up, DSH is still booting
+    assert await rig.backend.get_endpoint("alice") is not None
+    assert await rig.backend.get_ready_endpoint("alice") is None
 
     pending = asyncio.create_task(rig.launch("alice"))
-    await _wait_until(lambda: rig.readiness.calls >= 2)
+    await _wait_until(lambda: rig.readiness.calls >= 3)
+    assert await rig.backend.get_ready_endpoint("alice") is None
     assert not pending.done()  # never handed out before DSH answers
     assert rig.engine.starts == ["dsh-user-alice"]  # and nothing was restarted
 
     rig.readiness.ready = True
     endpoint = await asyncio.wait_for(pending, 5)
     assert endpoint.host == "127.0.0.1"
+    assert await rig.backend.get_ready_endpoint("alice") == endpoint
 
 
 async def test_a_running_container_that_dies_while_being_waited_for_reports_the_exit(
@@ -1107,6 +1111,9 @@ class ProbeBackend(RuntimeBackend):
         raise AssertionError("not used by this test")
 
     async def get_endpoint(self, user_id: str) -> Endpoint | None:
+        raise AssertionError("not used by this test")
+
+    async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         raise AssertionError("not used by this test")
 
     async def read_tail_logs(self, user_id: str, lines: int = LOG_TAIL_LINES) -> str:
