@@ -28,3 +28,7 @@ updated: 2026-12-04
 ## 2026-12-04 — 完成第 0 步：锁定构建 DSH v0.2.2-rc.5 测试镜像并全绿跑通十项契约实测
 - **交付与实测**：落盘 `docker/dsh/{versions.env, entrypoint.sh, Dockerfile}` 与零依赖复验脚本 `scripts/verify_dsh_contract.py`，在 Docker `29.8.2`（WSL2 Linux `6.18.58.1`）全 10 项 `PASS`，产出实测报告 [[capacity_and_security]] 并新增 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]。
 - **关键收口**：锁定 `cordis.patch.yml` 精确字段、`DSH_BUNDLED_SKILL_DIR` 只读挂载、`docker-socket-proxy` 最小集（`/exec/<id>/start` 返 `403`）、冷启动 `2.8~3.6s` 与峰值内存 `623.7 MiB` `[实测值]`；同步刷新 [[00-编码前十项实测清单]]、[[DSH协议与代理契约]]、[[ADR-003-容器即边界与零改源码审批]] 及 [[status]]，并执行 `kb.py lint` 零断链体检通过。
+
+## 2026-12-05 — 完成第 1 层：配置底座、SQLite 与健康探针，评审修复后合入 `main`
+- **交付**：`gateway/` 作为 uv 工作区成员落盘 `config.py`（Pydantic Settings、Cookie 防误配、`MAX_BODY_MB>=300`）、`db/`（SQLAlchemy 2.0 Async + `aiosqlite` WAL，仅 `User` / `Role` / `AuditLog` 三表）、`routes/health.py` 与 `main.py`；`gateway/tests/test_layer1_base.py` 16 项全绿，进度见 [[status]] 与 [[01-03-底座认证与预设注入层]]。
+- **评审修复**：`import docker` 由 `routes/` 移入 `gateway/app/runtime/docker_probe.py`（红线二）；`/readyz` 各项检查并发并共用单一截止时间，Docker 探针自带客户端超时且并发调用共享在途探针——Docker 挂死时 40 个并发探针占住的工作线程由 `32` 降为 `1` `[实测值]`；新增不变量见 [[单Worker防阻塞与背压铁律]]。
