@@ -29,10 +29,6 @@ GATEWAY_DIR = Path(__file__).resolve().parents[1]
 SETTING_ENV = tuple(field.upper() for field in Settings.model_fields)
 
 
-def _tmp_database(tmp_path: Path, name: str = "t.db") -> Database:
-    return create_database(f"sqlite+aiosqlite:///{(tmp_path / name).as_posix()}")
-
-
 class _HungPing:
     """Blocking stand-in for a hung Docker socket: waits until released."""
 
@@ -225,14 +221,13 @@ async def test_docker_probe_survives_a_caller_timing_out() -> None:
 
 
 @pytest.mark.asyncio
-async def test_readyz_does_not_pile_up_probe_threads(tmp_path: Path) -> None:
+async def test_readyz_does_not_pile_up_probe_threads(tmp_path: Path, database: Database) -> None:
     """A hung Docker socket must not fill the shared thread pool (red line 3)."""
     settings = Settings(
         data_dir=tmp_path,
         allow_insecure_cookies=True,
         readyz_timeout_seconds=0.2,
     )
-    database = _tmp_database(tmp_path)
     ping = _HungPing()
     app = create_app(
         settings, database=database, docker_ping=DockerProbe(call_timeout=1.0, ping=ping)
@@ -301,9 +296,8 @@ async def test_database_creates_three_tables_and_wal(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_healthz_alive_without_touching_dependencies(tmp_path: Path) -> None:
+async def test_healthz_alive_without_touching_dependencies(tmp_path: Path, database: Database) -> None:
     settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
-    database = _tmp_database(tmp_path)
 
     async def down() -> None:
         raise RuntimeError("dependency is down")
@@ -324,9 +318,8 @@ async def test_healthz_alive_without_touching_dependencies(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_readyz_ok_and_fail_paths(tmp_path: Path) -> None:
+async def test_readyz_ok_and_fail_paths(tmp_path: Path, database: Database) -> None:
     settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
-    database = _tmp_database(tmp_path)
 
     async def docker_ok() -> None:
         return None
@@ -357,13 +350,12 @@ async def test_readyz_ok_and_fail_paths(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_readyz_checks_share_one_deadline(tmp_path: Path) -> None:
+async def test_readyz_checks_share_one_deadline(tmp_path: Path, database: Database) -> None:
     settings = Settings(
         data_dir=tmp_path,
         allow_insecure_cookies=True,
         readyz_timeout_seconds=1.0,
     )
-    database = _tmp_database(tmp_path)
 
     async def hang() -> None:
         await asyncio.sleep(30)
@@ -387,13 +379,14 @@ async def test_readyz_checks_share_one_deadline(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_readyz_keeps_results_finished_before_the_deadline(tmp_path: Path) -> None:
+async def test_readyz_keeps_results_finished_before_the_deadline(
+    tmp_path: Path, database: Database
+) -> None:
     settings = Settings(
         data_dir=tmp_path,
         allow_insecure_cookies=True,
         readyz_timeout_seconds=0.5,
     )
-    database = _tmp_database(tmp_path)
 
     async def hang() -> None:
         await asyncio.sleep(30)
@@ -412,14 +405,13 @@ async def test_readyz_keeps_results_finished_before_the_deadline(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_readyz_runs_checks_concurrently(tmp_path: Path) -> None:
+async def test_readyz_runs_checks_concurrently(tmp_path: Path, database: Database) -> None:
     """Each check only returns once the other one has started."""
     settings = Settings(
         data_dir=tmp_path,
         allow_insecure_cookies=True,
         readyz_timeout_seconds=1.0,
     )
-    database = _tmp_database(tmp_path)
     both_started = asyncio.Event()
     running = 0
 

@@ -30,7 +30,7 @@ from pydantic import ValidationError
 
 import app.main as main_module
 from app.config import Settings
-from app.db.database import Database, create_database
+from app.db.database import Database
 from app.main import create_app
 from app.presets.schemas import (
     PATCH_MOUNT,
@@ -423,10 +423,6 @@ def _hold() -> tuple[threading.Event, threading.Event, Callable[[], None]]:
         release.wait(timeout=5)
 
     return entered, release, hook
-
-
-def _tmp_database(tmp_path: Path) -> Database:
-    return create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
 
 
 # --- launching -----------------------------------------------------------------
@@ -1127,11 +1123,10 @@ class ProbeBackend(RuntimeBackend):
 
 
 async def test_readyz_uses_the_backend_probe_and_the_lifespan_closes_the_backend(
-    tmp_path: Path,
+    tmp_path: Path, database: Database
 ) -> None:
     settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
     backend = ProbeBackend()
-    database = _tmp_database(tmp_path)
     app = create_app(settings, database=database, runtime=backend)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1142,24 +1137,23 @@ async def test_readyz_uses_the_backend_probe_and_the_lifespan_closes_the_backend
             bad = await client.get("/readyz")
             assert bad.status_code == 503
             assert bad.json()["checks"]["docker"] == "fail"
-    await database.dispose()
     assert app.state.runtime is backend
     assert backend.calls == 2
     assert backend.closed
 
 
-async def test_an_explicit_docker_ping_wins_over_the_backend_probe(tmp_path: Path) -> None:
+async def test_an_explicit_docker_ping_wins_over_the_backend_probe(
+    tmp_path: Path, database: Database
+) -> None:
     settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
 
     async def explicit() -> None:
         raise RuntimeError("explicit ping wins")
 
-    database = _tmp_database(tmp_path)
     app = create_app(settings, database=database, runtime=ProbeBackend(), docker_ping=explicit)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             ready = await client.get("/readyz")
-    await database.dispose()
     assert ready.json()["checks"] == {"database": "ok", "docker": "fail"}
 
 
@@ -1209,7 +1203,7 @@ async def test_default_probe_is_bounded_and_bound_to_docker_host(
 
 
 async def test_readyz_default_probe_honours_docker_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database: Database
 ) -> None:
     monkeypatch.setattr(main_module, "DockerProbe", RecordingProbe)
     settings = Settings(
@@ -1218,14 +1212,12 @@ async def test_readyz_default_probe_honours_docker_host(
         readyz_timeout_seconds=3.0,
         docker_host="tcp://docker-socket-proxy:2375",
     )
-    database = _tmp_database(tmp_path)
     app = create_app(settings, database=database)
     probe = app.state.docker_ping
     assert isinstance(probe, RecordingProbe)
     assert probe.seen == [{"call_timeout": 3.0, "base_url": "tcp://docker-socket-proxy:2375"}]
     await probe()
     assert probe.seen[-1] == "called"
-    await database.dispose()
 
 
 # --- docker_probe.py -------------------------------------------------------------

@@ -5,15 +5,19 @@ Designed to scale cleanly from dozens to thousands of docs/wiki/ and docs/wiki/p
 - Primary engine: Official Obsidian CLI (Obsidian v1.12+, e.g. `obsidian` or Windows `Obsidian.com`)
   leveraging Obsidian's live inverted index, metadata properties, graph queries (`backlinks`,
   `links`, `orphans`, `unresolved`, `deadends`), and link-preserving `move`/`rename`.
+- Vault addressing: every git worktree of this repo has a `docs/` vault with the same name, which
+  the CLI cannot tell apart. `kb.py` therefore addresses the vault by the id Obsidian registers
+  per vault folder (`obsidian.json`), and only falls back to the name.
 - Safe degraded fallback: For read-only `search` and `lint` (plus link-neutral `append`/`create`) in
-  headless Linux/CI, when Obsidian Desktop is closed, or when the CLI's `vault=<name>` resolves to
-  another git worktree's vault, gracefully degrades to local files while REFUSING destructive
-  `move`/`rename` operations that would break [[wikilinks]].
+  headless Linux/CI, when Obsidian Desktop is closed, or when this worktree's vault cannot be
+  addressed, gracefully degrades to local files while REFUSING destructive `move`/`rename`
+  operations that would break [[wikilinks]].
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -81,10 +85,54 @@ def _is_cli_unavailable(proc: subprocess.CompletedProcess[str]) -> str | None:
 
 
 VAULT_MISMATCH = "同名仓库歧义"
+VAULT_CLOSED = "仓库未在 Obsidian 中打开"
 
 
 def _norm(path: str | Path) -> str:
     return os.path.normcase(os.path.normpath(path))
+
+
+def _same_folder(actual: str | Path, target: str) -> bool:
+    """True when ``actual`` names the folder already normalised into ``target``."""
+    try:
+        return _norm(Path(actual).resolve()) == target
+    except OSError:
+        return False
+
+
+def _registry_file() -> Path:
+    """Obsidian's per-user vault registry (``obsidian.json``) for this platform."""
+    override = os.environ.get("OBSIDIAN_REGISTRY")
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA") or Path.home()) / "obsidian" / "obsidian.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "obsidian" / "obsidian.json"
+    return Path.home() / ".config" / "obsidian" / "obsidian.json"
+
+
+def _registry_entries() -> list[tuple[str, str, float]]:
+    """``(id, path, last_opened)`` per vault Obsidian has registered, most recent first.
+
+    Obsidian gives every vault a unique 16-hex id the first time it is opened and records
+    it with the folder. The registry is an internal file with no published format, so any
+    problem reading it just yields no entries and the name-based fallback takes over.
+    """
+    try:
+        data = json.loads(_registry_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = [
+        (vault_id, str(vault["path"]), float(vault.get("ts") or 0))
+        for vault_id, vault in (data.get("vaults") or {}).items()
+        if isinstance(vault, dict) and vault.get("path")
+    ]
+    return sorted(entries, key=lambda entry: entry[2], reverse=True)
+
+
+def _registered_ids(target: str) -> list[str]:
+    return [vault_id for vault_id, path, _ in _registry_entries() if _same_folder(path, target)]
 
 
 def _parse_vaults(output: str) -> list[tuple[str, str]]:
@@ -98,50 +146,96 @@ def _parse_vaults(output: str) -> list[tuple[str, str]]:
     return entries
 
 
-def _cli_vault_path(cli_bin: str, vault: str) -> str | None:
-    """Folder the CLI's ``vault=<name>`` really resolves to, or None if unknown."""
+def _cli_vault_info(cli_bin: str, vault: str) -> tuple[str | None, str | None]:
+    """``(path, problem)`` as the CLI sees ``vault=<vault>``; exactly one of them is set.
+
+    This is the ground truth for where a command would land. The registry only says which
+    folder an id was bound to; only the running app can say whether it can serve it now.
+    """
     proc = _run_raw([cli_bin, f"vault={vault}", "vault"])
-    if proc.returncode != 0:
-        return None
+    problem = _is_cli_unavailable(proc)
+    if problem:
+        return None, problem
     for line in proc.stdout.splitlines():
         key, _, value = line.partition("\t")
         if key.strip() == "path" and value.strip():
-            return value.strip()
-    return None
+            return value.strip(), None
+    return None, (proc.stderr.strip() or proc.stdout.strip() or f"vault {vault} not found")
 
 
-def resolve_vault(cli_bin: str, explicit_vault: str | None) -> tuple[str | None, str | None]:
-    """Return (vault_name, error_message).
+def _closed_error(unopened: str, problem: str) -> str:
+    return (
+        f"{VAULT_CLOSED}：当前工作树的 `docs/` 已登记为 Obsidian 仓库 id `{unopened}`，"
+        f"但 CLI 现在无法通过它定位到该目录（{problem}）。"
+    )
 
-    Checks --vault / OBSIDIAN_VAULT first, then probes `obsidian vaults verbose` to match
-    the vault pointing at `<repo>/docs`. Vault names are not unique — every git worktree
-    of this repo registers a `docs` vault — so when the name is shared, `vault=<name>` must
-    be confirmed to land on this repo before anything relies on it. Only an explicit
-    ``--vault`` overrides that check (with a warning).
+
+def _mismatch_error(label: str, actual: str | None) -> str:
+    where = f"指向 `{actual}`" if actual else "无法确认指向哪一个"
+    return f"{VAULT_MISMATCH}：`{label}` {where}，而不是当前工作树的 `{VAULT_ROOT}`。"
+
+
+def _confirm_target(
+    cli_bin: str, vault: str, target: str, *, label: str, explicit: bool
+) -> tuple[str | None, str | None]:
+    """Let the running app confirm where ``vault=<vault>`` lands before anything uses it.
+
+    ``label`` names how the vault was asked for. An explicit ``--vault`` is the user's own
+    choice and is honoured with a warning even when it lands elsewhere; anything else
+    must land on this worktree's ``docs/`` or resolution fails, because ``move`` /
+    ``rename`` rewrite links in whichever vault they land on.
     """
-    env_vault = explicit_vault or os.environ.get("OBSIDIAN_VAULT")
-    probe = _run_raw([cli_bin, "vaults", "verbose"])
-    err = _is_cli_unavailable(probe)
-    if err:
-        return None, err
+    actual, problem = _cli_vault_info(cli_bin, vault)
+    if actual is None:
+        return None, problem
+    if _same_folder(actual, target):
+        return vault, None
+    if explicit:
+        print(f"[WARN] `{label}` 指向 {actual}，而不是当前工作树的 {VAULT_ROOT}", file=sys.stderr)
+        return vault, None
+    return None, _mismatch_error(label, actual)
 
-    target = _norm(VAULT_ROOT.resolve())
+
+def _resolve_requested(
+    cli_bin: str, requested: str, target: str, *, explicit: bool
+) -> tuple[str | None, str | None]:
+    """``--vault`` / ``OBSIDIAN_VAULT``: an id or a name, whichever the app resolves."""
+    label = f"--vault {requested}" if explicit else f"OBSIDIAN_VAULT={requested}"
+    return _confirm_target(cli_bin, requested, target, label=label, explicit=explicit)
+
+
+def _resolve_automatic(cli_bin: str, target: str) -> tuple[str | None, str | None]:
+    """This worktree's vault by registry id first, then by a name the CLI confirms."""
+    unopened: tuple[str, str] | None = None
+    for vault_id in _registered_ids(target):
+        actual, problem = _cli_vault_info(cli_bin, vault_id)
+        if actual is not None:
+            if _same_folder(actual, target):
+                return vault_id, None
+            problem = f"该 id 现在指向 `{actual}`"
+        elif any(marker in problem.lower() for marker in CLI_UNAVAILABLE_MARKERS):
+            return None, problem  # the app itself is unreachable: nothing else can work
+        if unopened is None:
+            unopened = (vault_id, problem)
+    if unopened is not None:
+        return None, _closed_error(*unopened)
+
+    probe = _run_raw([cli_bin, "vaults", "verbose"])
+    problem = _is_cli_unavailable(probe)
+    if problem:
+        return None, problem
+
     entries = _parse_vaults(probe.stdout)
     names = [name for name, _ in entries]
-    vault: str | None = env_vault
-
-    # Match exact registered path for `<repo>/docs` (handles both tab-separated and multi-space output).
+    vault = next((name for name, path in entries if path and _same_folder(path, target)), None)
     if vault is None:
-        vault = next((name for name, path in entries if path and _norm(path) == target), None)
-    if vault is None:
-        # Fallback substring check in case format is `name (path)` or similar
+        # Fallback substring check in case the format is `name (path)` or similar.
         for line in probe.stdout.splitlines():
             if target in _norm(line):
                 token = re.split(r"\t+|\s{2,}", line, maxsplit=1)[0].strip()
                 if token:
                     vault = token
                     break
-    # Check if a vault literally named `openWebHarness` or `docs` exists
     if vault is None:
         vault = next((candidate for candidate in ("openWebHarness", "docs") if candidate in names), None)
     if vault is None:
@@ -149,30 +243,33 @@ def resolve_vault(cli_bin: str, explicit_vault: str | None) -> tuple[str | None,
             None,
             f"Obsidian CLI 已连接，但未在已注册仓库中找到 `{VAULT_ROOT}`。\n"
             f"请在 Obsidian 中选择「打开本地仓库」并指向 `{VAULT_ROOT}`，"
-            f"或设置环境变量 OBSIDIAN_VAULT=<你的仓库名>。\n"
+            f"或设置环境变量 OBSIDIAN_VAULT=<仓库 id 或名称>。\n"
             f"当前已注册仓库输出：\n{probe.stdout.strip() or '(空)'}",
         )
 
-    if sum(1 for name in names if name.lower() == vault.lower()) > 1:
-        actual = _cli_vault_path(cli_bin, vault)
-        if actual is None or _norm(actual) != target:
-            if explicit_vault:
-                print(
-                    f"[WARN] `--vault {vault}` 指向 {actual or '未知路径'}，而不是当前仓库的 {VAULT_ROOT}",
-                    file=sys.stderr,
-                )
-            elif actual is None:
-                return None, (
-                    f"{VAULT_MISMATCH}：存在多个名为 `{vault}` 的仓库，且无法确认 CLI 的 `vault={vault}` "
-                    f"指向哪一个（当前仓库为 `{VAULT_ROOT}`）；请只保留一个同名仓库"
-                )
-            else:
-                return None, (
-                    f"{VAULT_MISMATCH}：CLI 的 `vault={vault}` 实际指向 `{actual}`，而不是当前仓库的 "
-                    f"`{VAULT_ROOT}`（通常是同一仓库的多个 git worktree）；请只保留一个名为 `{vault}` "
-                    f"的仓库，或改在 CLI 指向的那个工作树中执行"
-                )
-    return vault, None
+    # Reached only when no id is registered for this folder, so the name is a guess
+    # that has to land here before it may be used, duplicated or not.
+    vault, err = _confirm_target(cli_bin, vault, target, label=f"vault={vault}", explicit=False)
+    if err:
+        err += "当前工作树的 `docs/` 没有登记仓库 id（可能从未在 Obsidian 中打开）。"
+    return vault, err
+
+
+def resolve_vault(cli_bin: str, explicit_vault: str | None) -> tuple[str | None, str | None]:
+    """Return ``(vault_ref, error)``; ``vault_ref`` is what follows ``vault=`` on the CLI.
+
+    Resolution order: ``--vault`` / ``OBSIDIAN_VAULT`` (id or name), the registry id of
+    the vault at ``<repo>/docs``, then a name the CLI confirms lands there. Every path is
+    confirmed against the running app, because ``move`` / ``rename`` rewrite links in
+    whichever vault they land on. Only an explicit ``--vault`` skips that check (with a
+    warning); with no way to address this worktree's vault, ``(None, reason)`` is returned
+    so callers degrade to local files.
+    """
+    target = _norm(VAULT_ROOT.resolve())
+    requested = explicit_vault or os.environ.get("OBSIDIAN_VAULT")
+    if requested is not None:
+        return _resolve_requested(cli_bin, requested, target, explicit=explicit_vault is not None)
+    return _resolve_automatic(cli_bin, target)
 
 
 def run_obsidian(
@@ -359,10 +456,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if err or not vault:
         print("Status     : DEGRADED")
         print(f"Reason     : {err}")
-        if err.startswith(VAULT_MISMATCH):
+        if err.startswith((VAULT_MISMATCH, VAULT_CLOSED)):
             print(
-                "Fix Hint   : Obsidian CLI 只能按仓库名寻址，而同一仓库的每个 git worktree 都有一个同名的 `docs/`，无法区分。\n"
-                "             请在 Obsidian 中关闭其他同名仓库，只保留当前工作树的 `docs/`；在此之前 kb.py 只按路径读写当前工作树。"
+                "Fix Hint   : Obsidian CLI 按名称分不清多个 git worktree 的同名 `docs/`，kb.py 优先用 Obsidian\n"
+                f"             登记的仓库 id 寻址（登记表：{_registry_file()}）。id 只在该目录于 Obsidian 中\n"
+                "             打开过之后才存在，且 CLI 只能操作当前打开着的仓库。请在 Obsidian 中打开\n"
+                f"             `{VAULT_ROOT}` 后重试；在此之前 kb.py 只按路径读写当前工作树。"
             )
         else:
             print(
@@ -370,8 +469,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "             2) 在 Obsidian 中以本地仓库打开本项目的 `docs/` 目录。"
             )
         return 1
-    print(f"Vault Name : {vault}")
-    print(f"CLI Target : {_cli_vault_path(cli_bin, vault) or '(unknown)'}")
+    addressed_as = "id" if any(vault_id == vault for vault_id, _, _ in _registry_entries()) else "name"
+    print(f"Vault Ref  : {vault} ({addressed_as})")
+    print(f"CLI Target : {_cli_vault_info(cli_bin, vault)[0] or '(unknown)'}")
     print("Status     : OK (Obsidian CLI 已就绪)")
     return 0
 
@@ -477,8 +577,8 @@ def cmd_write(args: argparse.Namespace, obs_args: list[str], local: Callable[[],
     """Vault write via the CLI, else by hand in this repo's ``docs/``.
 
     ``append`` and ``create`` cannot break ``[[wikilinks]]``, so unlike ``move`` /
-    ``rename`` they stay available when the CLI is offline — or resolves
-    ``vault=<name>`` to another worktree's vault.
+    ``rename`` they stay available when the CLI is offline or cannot address this
+    worktree's vault.
     """
     cli_bin = find_obsidian_cli()
     vault, err = resolve_vault(cli_bin, args.vault) if cli_bin else (None, "未找到 Obsidian CLI")
@@ -537,7 +637,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="OpenWebHarness Knowledge Base CLI (Obsidian CLI first)")
-    p.add_argument("--vault", help="显式指定 Obsidian Vault 名称（默认自动匹配 docs/ 或读取 OBSIDIAN_VAULT）")
+    p.add_argument("--vault", help="显式指定 Obsidian 仓库：登记 id 或名称（默认按当前工作树的 docs/ 路径自动匹配，或读取 OBSIDIAN_VAULT）")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", help="检查 Obsidian CLI 连接与 Vault 映射状态")

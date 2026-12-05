@@ -5,12 +5,17 @@ description: OpenWebHarness 仓库知识库唯一操作手册（Obsidian CLI 优
 
 # openharness-kb — OpenWebHarness 知识库操作手册（唯一真源）
 
-本技能是 `docs/` Obsidian Vault 协作流程的**唯一规范来源**。底层默认调用 **官方 Obsidian CLI（Obsidian v1.12+）** 及零依赖封装脚本 `scripts/kb.py`（自动发现 Windows `Obsidian.com` / PATH `obsidian` 并匹配 `docs/` 库名），确保未来 `docs/wiki/` 与 `pitfalls/` 增长到数千篇时仍可毫秒级精准召回、零断链维护。
+本技能是 `docs/` Obsidian Vault 协作流程的**唯一规范来源**。底层默认调用 **官方 Obsidian CLI（Obsidian v1.12+）** 及零依赖封装脚本 `scripts/kb.py`（自动发现 Windows `Obsidian.com` / PATH `obsidian`，并按当前工作树的 `docs/` 路径定位 Obsidian 仓库 id），确保未来 `docs/wiki/` 与 `pitfalls/` 增长到数千篇时仍可毫秒级精准召回、零断链维护。
 
 ### 环境降级与边界规则
-- **连通性检查**：不确定 CLI 状态时先运行 `python scripts/kb.py status`（会显示 CLI 实际指向的仓库路径）。
-- **多 worktree 同名仓库**：Obsidian CLI 只能按仓库名寻址，而同一仓库的每个 git worktree 都有一个同名的 `docs/`，CLI 无法区分。`kb.py` 始终以**当前工作树**的 `docs/` 为准：仓库名重名时会核对 `vault=<name>` 实际解析到的路径，不一致即按“CLI 不可用”处理，绝不读写别的分支的仓库。需要完整 CLI 能力（Obsidian 图谱查询、`move`/`rename`）时，请在 Obsidian 中只保留当前工作树的 `docs/`；显式 `--vault` 可越过核对（会打印警告）。
-- **无界面 / CI / 沙箱自动降级**：官方 Obsidian CLI 依赖运行中的 Obsidian 桌面端 IPC；离线、无界面或上述同名仓库不一致时，只读命令（`search`、`read`、`lint`）与不涉及双链的 `append`、`create` 会自动打印 `[DEGRADED]`，改为按路径直接读写当前工作树的文件，不阻断开发；**但没有本地实现的命令（`backlinks`、`links`、`tags`、`properties`、`prop-set`）与 `move`/`rename` 在降级模式下严格拒绝执行**，防止破坏全库 `[[双链]]`。
+- **连通性检查**：不确定 CLI 状态时先运行 `python scripts/kb.py status`：`Vault Path` 是当前工作树的 `docs/`，`Vault Ref` 是本次使用的仓库 id 或名称，`CLI Target` 是 Obsidian 实际操作的目录（正常应等于 `Vault Path`）。
+- **多 worktree 同名仓库 → 按仓库 id 寻址**：Obsidian CLI 的 `vault=<名称>` 只认名称，而同一仓库的每个 git worktree 都有一个同名的 `docs/`。`kb.py` 按以下顺序确定 `vault=` 的取值：
+  1. 显式 `--vault <id|名称>` 或环境变量 `OBSIDIAN_VAULT=<id|名称>`；
+  2. **自动（默认）**：读取 Obsidian 登记表（Windows `%APPDATA%\obsidian\obsidian.json`，macOS `~/Library/Application Support/obsidian/obsidian.json`，Linux `~/.config/obsidian/obsidian.json`；可用环境变量 `OBSIDIAN_REGISTRY` 覆盖），取路径等于当前工作树 `docs/` 的仓库 id（多个时取最近打开的）；
+  3. 登记表里没有（该目录从未在 Obsidian 中打开，或登记表不可读）时才退回按名称匹配。
+  无论来自哪一步，`kb.py` 都会让运行中的 Obsidian 确认该取值的**实际落点**：不是当前工作树的 `docs/` 即按“CLI 不可用”处理，绝不读写别的分支的仓库。唯一例外是显式 `--vault`——视为有意跨仓库操作，打印 `[WARN]` 后照常执行。
+- **让当前工作树获得完整 CLI 能力**：在 Obsidian 中把**当前工作树的 `docs/`** 作为本地仓库打开即可；多个 worktree 的 `docs/` 可以同时打开，各有独立 id，互不干扰。CLI 只能操作**当前打开着**的仓库：已登记但在 Obsidian 中被关闭的仓库报 `仓库未在 Obsidian 中打开`，从未打开过的报 `同名仓库歧义`。
+- **无界面 / CI / 沙箱自动降级**：官方 Obsidian CLI 依赖运行中的 Obsidian 桌面端 IPC；离线、无界面，或无法定位当前工作树的仓库时，只读命令（`search`、`read`、`lint`）与不涉及双链的 `append`、`create` 会自动打印 `[DEGRADED]`，改为按路径直接读写当前工作树的文件，不阻断开发；**但没有本地实现的命令（`backlinks`、`links`、`tags`、`properties`、`prop-set`）与 `move`/`rename` 在降级模式下严格拒绝执行**（退出码 1），防止破坏全库 `[[双链]]`。
 - **`docs/raw/` 只读原则**：Agent 永不修改 `docs/raw/` 原稿，也**不主动将 `docs/raw/` 新增文档编译进 `docs/wiki/`**；仅在 `docs/wiki/` 无明确结论时按 `sources` 字段定点回查对应章节。
 
 ---
