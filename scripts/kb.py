@@ -5,8 +5,9 @@ Designed to scale cleanly from dozens to thousands of docs/wiki/ and docs/wiki/p
 - Primary engine: Official Obsidian CLI (Obsidian v1.12+, e.g. `obsidian` or Windows `Obsidian.com`)
   leveraging Obsidian's live inverted index, metadata properties, graph queries (`backlinks`,
   `links`, `orphans`, `unresolved`, `deadends`), and link-preserving `move`/`rename`.
-- Safe degraded fallback: For read-only `search` and `lint` in headless Linux/CI or when Obsidian
-  Desktop is closed, gracefully degrades to `rg`/local scanning while REFUSING destructive
+- Safe degraded fallback: For read-only `search` and `lint` (plus link-neutral `append`/`create`) in
+  headless Linux/CI, when Obsidian Desktop is closed, or when the CLI's `vault=<name>` resolves to
+  another git worktree's vault, gracefully degrades to local files while REFUSING destructive
   `move`/`rename` operations that would break [[wikilinks]].
 """
 
@@ -19,7 +20,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VAULT_ROOT = REPO_ROOT / "docs"
@@ -79,11 +80,44 @@ def _is_cli_unavailable(proc: subprocess.CompletedProcess[str]) -> str | None:
     return None
 
 
+VAULT_MISMATCH = "同名仓库歧义"
+
+
+def _norm(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _parse_vaults(output: str) -> list[tuple[str, str]]:
+    """``(name, path)`` per line of ``vaults verbose``; ``path`` is '' if absent."""
+    entries: list[tuple[str, str]] = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        parts = re.split(r"\t+|\s{2,}", line.strip(), maxsplit=1)
+        entries.append((parts[0].strip(), parts[1].strip() if len(parts) == 2 else ""))
+    return entries
+
+
+def _cli_vault_path(cli_bin: str, vault: str) -> str | None:
+    """Folder the CLI's ``vault=<name>`` really resolves to, or None if unknown."""
+    proc = _run_raw([cli_bin, f"vault={vault}", "vault"])
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        key, _, value = line.partition("\t")
+        if key.strip() == "path" and value.strip():
+            return value.strip()
+    return None
+
+
 def resolve_vault(cli_bin: str, explicit_vault: str | None) -> tuple[str | None, str | None]:
     """Return (vault_name, error_message).
 
     Checks --vault / OBSIDIAN_VAULT first, then probes `obsidian vaults verbose` to match
-    the vault pointing to `<repo>/docs`.
+    the vault pointing at `<repo>/docs`. Vault names are not unique — every git worktree
+    of this repo registers a `docs` vault — so when the name is shared, `vault=<name>` must
+    be confirmed to land on this repo before anything relies on it. Only an explicit
+    ``--vault`` overrides that check (with a warning).
     """
     env_vault = explicit_vault or os.environ.get("OBSIDIAN_VAULT")
     probe = _run_raw([cli_bin, "vaults", "verbose"])
@@ -91,38 +125,54 @@ def resolve_vault(cli_bin: str, explicit_vault: str | None) -> tuple[str | None,
     if err:
         return None, err
 
-    target_norm = os.path.normcase(os.path.normpath(str(VAULT_ROOT.resolve())))
-    lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
-
-    if env_vault:
-        return env_vault, None
+    target = _norm(VAULT_ROOT.resolve())
+    entries = _parse_vaults(probe.stdout)
+    names = [name for name, _ in entries]
+    vault: str | None = env_vault
 
     # Match exact registered path for `<repo>/docs` (handles both tab-separated and multi-space output).
-    for ln in lines:
-        parts = re.split(r"\t+|\s{2,}", ln, maxsplit=1)
-        if len(parts) == 2:
-            v_name, v_path = parts[0].strip(), parts[1].strip()
-            if os.path.normcase(os.path.normpath(v_path)) == target_norm:
-                return v_name, None
+    if vault is None:
+        vault = next((name for name, path in entries if path and _norm(path) == target), None)
+    if vault is None:
         # Fallback substring check in case format is `name (path)` or similar
-        if target_norm in os.path.normcase(os.path.normpath(ln)):
-            token = ln.split("\t")[0].split("  ")[0].strip()
-            if token:
-                return token, None
-
+        for line in probe.stdout.splitlines():
+            if target in _norm(line):
+                token = re.split(r"\t+|\s{2,}", line, maxsplit=1)[0].strip()
+                if token:
+                    vault = token
+                    break
     # Check if a vault literally named `openWebHarness` or `docs` exists
-    names = [re.split(r"\t+|\s{2,}", ln, maxsplit=1)[0].strip() for ln in lines]
-    for candidate in ("openWebHarness", "docs"):
-        if candidate in names:
-            return candidate, None
+    if vault is None:
+        vault = next((candidate for candidate in ("openWebHarness", "docs") if candidate in names), None)
+    if vault is None:
+        return (
+            None,
+            f"Obsidian CLI 已连接，但未在已注册仓库中找到 `{VAULT_ROOT}`。\n"
+            f"请在 Obsidian 中选择「打开本地仓库」并指向 `{VAULT_ROOT}`，"
+            f"或设置环境变量 OBSIDIAN_VAULT=<你的仓库名>。\n"
+            f"当前已注册仓库输出：\n{probe.stdout.strip() or '(空)'}",
+        )
 
-    return (
-        None,
-        f"Obsidian CLI 已连接，但未在已注册仓库中找到 `{VAULT_ROOT}`。\n"
-        f"请在 Obsidian 中选择「打开本地仓库」并指向 `{VAULT_ROOT}`，"
-        f"或设置环境变量 OBSIDIAN_VAULT=<你的仓库名>。\n"
-        f"当前已注册仓库输出：\n{probe.stdout.strip() or '(空)'}",
-    )
+    if sum(1 for name in names if name.lower() == vault.lower()) > 1:
+        actual = _cli_vault_path(cli_bin, vault)
+        if actual is None or _norm(actual) != target:
+            if explicit_vault:
+                print(
+                    f"[WARN] `--vault {vault}` 指向 {actual or '未知路径'}，而不是当前仓库的 {VAULT_ROOT}",
+                    file=sys.stderr,
+                )
+            elif actual is None:
+                return None, (
+                    f"{VAULT_MISMATCH}：存在多个名为 `{vault}` 的仓库，且无法确认 CLI 的 `vault={vault}` "
+                    f"指向哪一个（当前仓库为 `{VAULT_ROOT}`）；请只保留一个同名仓库"
+                )
+            else:
+                return None, (
+                    f"{VAULT_MISMATCH}：CLI 的 `vault={vault}` 实际指向 `{actual}`，而不是当前仓库的 "
+                    f"`{VAULT_ROOT}`（通常是同一仓库的多个 git worktree）；请只保留一个名为 `{vault}` "
+                    f"的仓库，或改在 CLI 指向的那个工作树中执行"
+                )
+    return vault, None
 
 
 def run_obsidian(
@@ -132,6 +182,13 @@ def run_obsidian(
 ) -> subprocess.CompletedProcess[str]:
     cmd = [cli_bin, f"vault={vault}", *args]
     return _run_raw(cmd)
+
+
+def _print_proc(proc: subprocess.CompletedProcess[str]) -> None:
+    if proc.stdout:
+        print(proc.stdout.rstrip())
+    if proc.stderr:
+        print(proc.stderr.rstrip(), file=sys.stderr)
 
 
 def _fallback_search(query: str, rel_path: str, limit: int, with_context: bool) -> int:
@@ -302,12 +359,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     if err or not vault:
         print("Status     : DEGRADED")
         print(f"Reason     : {err}")
-        print(
-            "Fix Hint   : 1) 打开 Obsidian -> Settings -> General -> Advanced -> 开启 Command line interface 并点击 Register CLI;\n"
-            "             2) 在 Obsidian 中以本地仓库打开本项目的 `docs/` 目录。"
-        )
+        if err.startswith(VAULT_MISMATCH):
+            print(
+                "Fix Hint   : Obsidian CLI 只能按仓库名寻址，而同一仓库的每个 git worktree 都有一个同名的 `docs/`，无法区分。\n"
+                "             请在 Obsidian 中关闭其他同名仓库，只保留当前工作树的 `docs/`；在此之前 kb.py 只按路径读写当前工作树。"
+            )
+        else:
+            print(
+                "Fix Hint   : 1) 打开 Obsidian -> Settings -> General -> Advanced -> 开启 Command line interface 并点击 Register CLI;\n"
+                "             2) 在 Obsidian 中以本地仓库打开本项目的 `docs/` 目录。"
+            )
         return 1
     print(f"Vault Name : {vault}")
+    print(f"CLI Target : {_cli_vault_path(cli_bin, vault) or '(unknown)'}")
     print("Status     : OK (Obsidian CLI 已就绪)")
     return 0
 
@@ -349,10 +413,7 @@ def cmd_obsidian_passthrough(args: argparse.Namespace, obs_args: list[str], allo
         vault, err = resolve_vault(cli_bin, args.vault)
         if vault and not err:
             proc = run_obsidian(cli_bin, vault, obs_args)
-            if proc.stdout:
-                print(proc.stdout.rstrip())
-            if proc.stderr:
-                print(proc.stderr.rstrip(), file=sys.stderr)
+            _print_proc(proc)
             return proc.returncode
         reason = err
     else:
@@ -367,6 +428,66 @@ def cmd_obsidian_passthrough(args: argparse.Namespace, obs_args: list[str], allo
 
     print(f"[ERROR] 该操作要求官方 Obsidian CLI 在线以保障图谱与双链一致性：{reason}", file=sys.stderr)
     return 1
+
+
+def _local_note(rel_path: str) -> Path | None:
+    """Note path under this repo's ``docs/``; None if it would escape the vault."""
+    root = VAULT_ROOT.resolve()
+    target = (root / rel_path).resolve()
+    if not target.is_relative_to(root):
+        return None
+    return target if target.suffix == ".md" else target.with_name(target.name + ".md")
+
+
+def _refuse_existing_note(rel_path: str, overwrite: bool) -> bool:
+    """Stop ``create`` on an existing note unless --overwrite was given.
+
+    Also guards the CLI path: rather than fail there, the CLI silently creates a
+    ``<name> 1.md`` next to the existing note.
+    """
+    target = _local_note(rel_path)
+    if overwrite or target is None or not target.exists():
+        return False
+    print(f'[ERROR] File "{rel_path}" already exists. Use --overwrite to replace it.', file=sys.stderr)
+    return True
+
+
+def _local_append(rel_path: str, content: str) -> int:
+    """``append`` by hand, with the CLI's semantics: on a new line, ``\\n`` is a newline."""
+    target = _local_note(rel_path)
+    if target is None or not target.is_file():
+        print(f'[ERROR] File "{rel_path}" not found.', file=sys.stderr)
+        return 1
+    with target.open("ab") as fh:
+        fh.write(b"\n" + content.replace("\\n", "\n").encode("utf-8"))
+    return 0
+
+
+def _local_create(rel_path: str, content: str, *, overwrite: bool) -> int:
+    target = _local_note(rel_path)
+    if target is None:
+        print(f"[ERROR] 路径超出知识库范围: {rel_path}", file=sys.stderr)
+        return 1
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content.encode("utf-8"))
+    return 0
+
+
+def cmd_write(args: argparse.Namespace, obs_args: list[str], local: Callable[[], int]) -> int:
+    """Vault write via the CLI, else by hand in this repo's ``docs/``.
+
+    ``append`` and ``create`` cannot break ``[[wikilinks]]``, so unlike ``move`` /
+    ``rename`` they stay available when the CLI is offline — or resolves
+    ``vault=<name>`` to another worktree's vault.
+    """
+    cli_bin = find_obsidian_cli()
+    vault, err = resolve_vault(cli_bin, args.vault) if cli_bin else (None, "未找到 Obsidian CLI")
+    if vault and not err:
+        proc = run_obsidian(cli_bin, vault, obs_args)
+        _print_proc(proc)
+        return proc.returncode
+    print(f"[DEGRADED] Obsidian CLI 不可用（{err}），降级为直接写当前仓库的文件：", file=sys.stderr)
+    return local()
 
 
 def cmd_lint(args: argparse.Namespace) -> int:
@@ -451,13 +572,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pset.add_argument("name")
     sp_pset.add_argument("value")
 
-    sp_create = sub.add_parser("create", help="通过 Obsidian CLI 新建笔记")
+    sp_create = sub.add_parser("create", help="新建笔记（CLI 不可用时直接写入当前仓库的 docs/）")
     sp_create.add_argument("path", help="例如 wiki/pitfalls/PIT-002-xxx.md")
     sp_create.add_argument("--content", help="正文内容")
     sp_create.add_argument("--from-file", help="从本地临时文件读取正文内容")
     sp_create.add_argument("--overwrite", action="store_true")
 
-    sp_append = sub.add_parser("append", help="向指定笔记末尾追加内容（如 log.md）")
+    sp_append = sub.add_parser("append", help="向指定笔记末尾追加内容（如 log.md；CLI 不可用时直接写入当前仓库的 docs/）")
     sp_append.add_argument("path")
     sp_append.add_argument("content")
 
@@ -502,15 +623,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             args, ["property:set", f"path={args.path}", f"name={args.name}", f"value={args.value}"]
         )
     if args.command == "create":
+        if _refuse_existing_note(args.path, args.overwrite):
+            return 1
         content = args.content or ""
         if args.from_file:
             content = Path(args.from_file).read_text(encoding="utf-8")
         oargs = ["create", f"path={args.path}", f"content={content}"]
         if args.overwrite:
             oargs.append("overwrite")
-        return cmd_obsidian_passthrough(args, oargs)
+        # Inline content follows the CLI's `\n` convention; a file is taken as-is.
+        local_content = content if args.from_file else content.replace("\\n", "\n")
+        return cmd_write(
+            args, oargs, lambda: _local_create(args.path, local_content, overwrite=args.overwrite)
+        )
     if args.command == "append":
-        return cmd_obsidian_passthrough(args, ["append", f"path={args.path}", f"content={args.content}"])
+        content = args.content
+        return cmd_write(
+            args,
+            ["append", f"path={args.path}", f"content={content}"],
+            lambda: _local_append(args.path, content),
+        )
     if args.command == "move":
         return cmd_obsidian_passthrough(args, ["move", f"path={args.path}", f"to={args.to}"])
     if args.command == "rename":
