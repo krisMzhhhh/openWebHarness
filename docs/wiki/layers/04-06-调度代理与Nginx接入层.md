@@ -37,11 +37,7 @@ updated: 2026-12-05
 
 ## 实现状态
 - **第 4、5 层已合入 `main`**（第 5 层来自分支 `gb/05`）；第 6 层未开始。`gateway/` 下全量 `pytest` 为 162 通过、5 跳过 `[实测值]`（2026-12-05，Windows，含真实 `uvicorn` 回环 SSE 断连测试）。真机端到端代理测试 `OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py -s -v` 在审查修复后重跑通过 `[实测值]`（2026-12-05，Windows，Docker `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`，经真实 `uvicorn` 网关跑通登录 → 启动 → `/u/<uid>/`、`plugins/??...`、`POST /api/session/list`、`WS /api/remote.mux` 与槽位归零）。真机套件不覆盖 SSE。
-- **第 5 层复审遗留**（2026-12-05 合入前复审，均未修，建议第 6 层或扩容前处理）：
-  - P2：上游响应里非 `dsh-auth-*` 的 `Set-Cookie` 原样下发，可覆盖门户会话 Cookie（仅能把用户自己登出，无跨用户影响），`http_proxy.py` `_filter_response_headers` 应同时丢弃与会话 Cookie 同名者。
-  - P2：就绪门控位于每个代理请求的热路径且无缓存——每请求 1 次 Docker `inspect`（中位 `8.7 ms`）加 1 次 `/favicon.svg` 探活（`2.2 ms`），占经网关单请求 `17.4 ms` 的约 `63%` `[实测值]`（2026-12-05，Windows）；未就绪时每个请求都重新渲染预设。需加短 TTL 缓存。
-  - P3：上游持续 `401` 时每个小请求都重握手并读一次容器日志（无冷却）；上游流中断会以 `ERROR` 级堆栈落日志；WS 在关闭握手完成后才释放槽位（与 HTTP 顺序相反）；上游超大风控帧对浏览器报 `1000` 而非 `1009`；WS 握手 `BackendError` 两条路径分别映射 `503` / `502`。
-  - 测试缺口：断连测试未断言上游连接被关闭；SSE 测试未断言心跳顺序；无非 `dsh-auth` Cookie 策略测试。
+- **第 5 层复审遗留**：2 个 P2（上游 `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、无缓存）、若干 P3 与测试缺口均未修，建议第 6 层或扩容前处理，详见 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]]。
 - **第 5 层代理要点**：`HandshakeManager` 按 `(user_id, dial_authority, authority_host, proto)` 合并并发握手与 401 单次刷新；`HttpProxy` 字节级透传 `plugins/??...`（仅剥 `token=`）、改写 `Location`、剥离伪造转发头与上游 `dsh-auth-*` `Set-Cookie`、SSE 设 `read=None` + `64` 块有界队列 + `15` 秒 `: keepalive\n\n`、上传超限返回 `413`、客户端断连静默 `499`；`WsProxy` 用拨号地址握手且不转 `Origin`，限 `16 MiB` 单帧与 `FIRST_COMPLETED` 双向清理；`_GuardedStreamingResponse` 与 `WsProxy` 均在 `finally` 首行无 `await` 原子释放槽位。`create_app(runtime=...)` 自动装配 `HandshakeManager`/`HttpProxy`/`WsProxy` 与 `PresetInjector`（`asyncio.to_thread` 渲染预设）。第 6 层只需补齐 `deploy/nginx/dsh-portal.conf` 与 Compose 编排并开启 `COOKIE_SECURE=true` / `PUBLIC_ORIGIN`。
 - **审查修复**：代理和启动页通过 `get_ready_endpoint` 确认 `/favicon.svg` 就绪，并发启动继续复用 `ensure_running`。SSE 只在事件边界插入心跳，上游中断会终止下游传输。内部重定向按上游请求地址解析后移除 `token=`，换取凭证期间抑制可能记录 token 或 Cookie 的客户端日志。
 - **实测基线**（2026-12-05，Docker `29.8.2` Docker Desktop / Windows，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`，加固容器 + 真实 `data/presets/default` 预设）`[实测值]`：冷启动 `2.4~4.5` 秒（首个用户偏慢），热唤醒 `2.2~2.5` 秒，删壳重建 `2.3~2.5` 秒，`docker_network` 模式冷启动约 `3.1` 秒。Ubuntu 生产宿主机上的 `docker_network` 模式仍为 `[待实测]`。

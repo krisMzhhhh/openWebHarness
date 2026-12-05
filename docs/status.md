@@ -21,7 +21,7 @@ updated: 2026-12-05
 
 ## 下一位 Agent 的精确接手入口
 - **推荐动作**：按 [[04-06-调度代理与Nginx接入层]] 实现 **第 6 层（`deploy/nginx/dsh-portal.conf`、Compose 编排，开启 `COOKIE_SECURE=true` / `PUBLIC_ORIGIN`）**。网关侧 `create_app(runtime=...)` 已自动装配代理；必配项、装配要点与过关标准见该开发卡第 6 层一节。
-- **动手前先读**：开发卡「实现状态」里的**第 5 层复审遗留**——两个 P2（上游 `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、无缓存）建议在第 6 层一并处理。
+- **动手前先读**：[[PIT-004-第5层代理复审遗留的信任边界与热路径开销]]——第 5 层合入前复审的遗留问题，其中两个 P2（上游 `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、无缓存）建议在第 6 层一并处理。
 - **代理层底座**：`gateway/app/proxy/`（`handshake.py`、`http_proxy.py`、`ws_proxy.py`）与 `gateway/app/routes/{portal,proxy}.py`；全量 `pytest` 162 通过、5 跳过，真机联调须显式开启：`OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py -s -v`（真机套件不覆盖 SSE）。契约见 [[DSH协议与代理契约]] 与 [[单Worker防阻塞与背压铁律]]，动手前先读 [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]。
 
 ## 一期分层进度总览

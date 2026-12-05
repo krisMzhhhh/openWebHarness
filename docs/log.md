@@ -47,3 +47,4 @@ updated: 2026-12-05
 - **交付**：`gateway/app/proxy/{handshake,http_proxy,ws_proxy}.py`（合并握手与 401 单次刷新、原始 query 字节级透传、Location 改写、SSE 事件边界心跳、WS 双向拆连）与 `gateway/app/routes/{portal,proxy}.py`（就绪门控、透明启动）。`gateway/` 下 `uv run pytest` 162 通过、5 跳过；opt-in 真机端到端 `tests/test_proxy_live.py` 通过 `[实测值]`（2026-12-05，Windows）。
 - **复审遗留**（未修，见 [[04-06-调度代理与Nginx接入层]]「实现状态」）：上游非 `dsh-auth-*` `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、占经网关单请求约 `63%` `[实测值]`（2026-12-05，Windows）；另有 401 重握无冷却等 P3。
 - **接力**：[[status]] 转到第 6 层 [[04-06-调度代理与Nginx接入层]]；`kb.py lint` 0 结构错误，21 条警告均为后续层规划路径。
+- **归档**：上条的复审遗留已从开发卡抽成独立坑笔记 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]]，[[04-06-调度代理与Nginx接入层]] 只留指针。
