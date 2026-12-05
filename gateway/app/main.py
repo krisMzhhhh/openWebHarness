@@ -1,4 +1,4 @@
-"""FastAPI entry — Layer 1 wires Settings, SQLite, and health probes only.
+"""FastAPI entry — settings, SQLite, health probes, and the auth slot.
 
 Run locally (from ``gateway/``)::
 
@@ -10,11 +10,16 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from fastapi import FastAPI
 
+from app.auth.base import AuthProvider
+from app.auth.local_db import LocalDBAuth
+from app.auth.session import SameOriginMiddleware, SessionStore
 from app.config import Settings, get_settings
 from app.db.database import Database, create_database, init_db
+from app.routes import auth as auth_routes
 from app.routes import health
 from app.runtime.docker_probe import DockerProbe
 
@@ -26,11 +31,19 @@ def create_app(
     *,
     database: Database | None = None,
     docker_ping: Callable[[], Awaitable[None]] | None = None,
+    auth: AuthProvider | None = None,
+    sessions: SessionStore | None = None,
 ) -> FastAPI:
-    """Application factory (tests inject a temp DB / fake docker ping)."""
+    """Application factory.
+
+    Tests inject a temp database, a fake Docker ping, or a fake ``AuthProvider``.
+    When ``auth`` is omitted, lifespan builds ``LocalDBAuth`` and bootstraps
+    the admin account if both bootstrap settings are present.
+    """
 
     cfg = settings or get_settings()
     owns_database = database is None
+    injected_auth = auth
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -42,6 +55,13 @@ def create_app(
         await db.create_all()
         init_db(db)
         app.state.database = db
+        if injected_auth is None:
+            local = LocalDBAuth(db, cfg)
+            await local.warmup()
+            await local.bootstrap_admin()
+            app.state.auth = local
+        else:
+            app.state.auth = injected_auth
         logger.info(
             "gateway ready data_dir=%s max_body_mb=%s cookie_secure=%s",
             cfg.data_dir,
@@ -60,9 +80,13 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = cfg
+    app.state.sessions = sessions or SessionStore(timedelta(days=cfg.session_ttl_days))
+    app.state.auth = injected_auth
     # Tests inject a fake; Layer 4 will inject the RuntimeBackend's probe.
     app.state.docker_ping = docker_ping or DockerProbe(
         call_timeout=cfg.readyz_timeout_seconds
     )
+    app.add_middleware(SameOriginMiddleware)
     app.include_router(health.router)
+    app.include_router(auth_routes.router)
     return app

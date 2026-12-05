@@ -42,6 +42,9 @@ SETTING_ENV = (
     "AUDIT_RETENTION_DAYS",
     "DOCKER_CONCURRENCY",
     "DOCKER_HOST",
+    "PASSWORD_HASHER",
+    "BOOTSTRAP_ADMIN_USERNAME",
+    "BOOTSTRAP_ADMIN_PASSWORD",
 )
 
 
@@ -67,8 +70,11 @@ class _HungPing:
 
 
 @pytest.fixture(autouse=True)
-def _clear_settings() -> None:
+def _clear_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_settings_cache()
+    # Layer-2 settings must not leak from a developer shell into layer-1 apps.
+    for name in ("PASSWORD_HASHER", "BOOTSTRAP_ADMIN_USERNAME", "BOOTSTRAP_ADMIN_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
     yield
     clear_settings_cache()
 
@@ -291,6 +297,7 @@ async def test_database_creates_three_tables_and_wal(tmp_path: Path) -> None:
         users = (await session.execute(select(User))).scalars().all()
         assert len(users) == 1
         assert users[0].role_id == role.id
+        assert users[0].is_disabled is False
 
         mode = (await session.execute(text("PRAGMA journal_mode"))).scalar()
         assert str(mode).lower() == "wal"

@@ -1,0 +1,26 @@
+name: default
+display_name: Default
+description: Default role preset. The model key is the env var OPENHARNESS_LLM_SUBKEY, not a secret in this file.
+image: openharness-dsh:dsh-v0.2.2-rc.5
+skills_dir: skills
+llm:
+  route: lan-gateway
+  display_name: LAN Model Gateway
+  api: openai-completions
+  base_url: http://llm-gateway.internal:8000/v1
+  api_key_env: OPENHARNESS_LLM_SUBKEY
+  models:
+    - id: deepseek-v3
+      name: DeepSeek V3 (LAN)
+      context_window: 65536
+      max_tokens: 8192
+default_provider: lan-gateway
+default_model: deepseek-v3
+mcp_servers:
+  - name: lan-kb
+    transport: streamable-http
+    url: http://mcp-kb.internal:8080/mcp
+    headers:
+      X-OpenHarness-Role: default
+plugin_registry: http://verdaccio:4873/
+plugin_index_url: http://verdaccio:4873/index.json

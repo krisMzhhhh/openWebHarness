@@ -1,0 +1,231 @@
+"""Local accounts in the phase-1 ``User`` / ``Role`` tables.
+
+Password hashing always goes through ``asyncio.to_thread``. A missing account
+still runs ``verify`` against a dummy encoding so the ``401`` path does the
+same CPU work as a wrong password.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
+
+from app.auth.base import (
+    AuthProvider,
+    UserIdentity,
+    disambiguate_user_id,
+    sanitize_user_id,
+)
+from app.auth.passwords import PasswordHasher, build_hasher
+from app.config import Settings
+from app.db.database import Database
+from app.db.models import AuditLog, Role, User
+
+logger = logging.getLogger(__name__)
+
+_USERNAME_MAX = 64
+_PASSWORD_MAX = 1024
+# Caps concurrent argon2/scrypt work so a login burst cannot fill the default
+# thread pool. Aligned with ``docker_concurrency`` [规划配置值].
+_PASSWORD_HASH_CONCURRENCY = 4
+
+
+class LocalDBAuth(AuthProvider):
+    """SQLite (or any SQLAlchemy async URL) username/password provider."""
+
+    def __init__(
+        self,
+        database: Database,
+        settings: Settings,
+        hasher: PasswordHasher | None = None,
+        hash_concurrency: int = _PASSWORD_HASH_CONCURRENCY,
+    ) -> None:
+        self._db = database
+        self._settings = settings
+        self._hasher = hasher if hasher is not None else build_hasher(settings.password_hasher)
+        self._max_len = settings.max_user_len
+        self._hash_concurrency = hash_concurrency
+        self._hash_slots: asyncio.Semaphore | None = None
+        self._dummy: str | None = None
+
+    def _slots(self) -> asyncio.Semaphore:
+        # Created on first use so the semaphore binds to the running loop.
+        if self._hash_slots is None:
+            self._hash_slots = asyncio.Semaphore(self._hash_concurrency)
+        return self._hash_slots
+
+    async def _hash(self, password: str) -> str:
+        async with self._slots():
+            return await asyncio.to_thread(self._hasher.hash, password)
+
+    async def _verify(self, password: str, hashed: str) -> bool:
+        async with self._slots():
+            return await asyncio.to_thread(self._hasher.verify, password, hashed)
+
+    async def warmup(self) -> None:
+        """Build the dummy hash off the event loop, once per process."""
+        if self._dummy is None:
+            self._dummy = await self._hash(secrets.token_urlsafe(32))
+
+    async def authenticate(self, username: str, password: str) -> UserIdentity | None:
+        await self.warmup()
+        async with self._db.session_factory() as session:
+            user = await session.scalar(
+                select(User).where(User.username == username).options(selectinload(User.role))
+            )
+            stored = user.password_hash if user is not None else self._dummy
+            disabled = user is not None and bool(user.is_disabled)
+            disabled_user_id = user.user_id if disabled else None
+            # A disabled account is not a principal, even when the password matches.
+            identity = _identity(user) if user is not None and not disabled else None
+        if stored is None:
+            raise RuntimeError("password hasher was not warmed up")
+        # Same verify call whether or not the account exists (anti-enumeration).
+        matched = await self._verify(password, stored)
+        if identity is None or not matched:
+            action = "auth.login_disabled" if disabled and matched else "auth.login_failed"
+            actor = disabled_user_id if action == "auth.login_disabled" else None
+            await self._audit(actor=actor, action=action, target=username)
+            return None
+        await self._audit(
+            actor=identity.user_id,
+            action="auth.login",
+            target=identity.username,
+            touch_login=True,
+        )
+        return identity
+
+    async def get_identity(self, user_id: str) -> UserIdentity | None:
+        async with self._db.session_factory() as session:
+            user = await session.scalar(
+                select(User).where(User.user_id == user_id).options(selectinload(User.role))
+            )
+            if user is None or user.is_disabled:
+                return None
+            return _identity(user)
+
+    async def create_user(
+        self,
+        *,
+        username: str,
+        password: str,
+        role: str,
+        is_admin: bool = False,
+        is_disabled: bool = False,
+        display_name: str | None = None,
+    ) -> UserIdentity:
+        """Insert an account. Used by bootstrap and tests; not an HTTP route."""
+        if not username or len(username) > _USERNAME_MAX:
+            raise ValueError("username is required")
+        if not password or len(password) > _PASSWORD_MAX:
+            raise ValueError("password is required")
+        if not role or len(role) > _USERNAME_MAX:
+            raise ValueError("role is required")
+        await self.warmup()
+        password_hash = await self._hash(password)
+        async with self._db.session_factory() as session:
+            role_row = await session.scalar(select(Role).where(Role.name == role))
+            if role_row is None:
+                role_row = Role(name=role, display_name=display_name or role, description="")
+                session.add(role_row)
+                await session.flush()
+            user_id = await self._allocate_user_id(session, username)
+            session.add(
+                User(
+                    user_id=user_id,
+                    username=username,
+                    password_hash=password_hash,
+                    role_id=role_row.id,
+                    is_admin=is_admin,
+                    is_disabled=is_disabled,
+                )
+            )
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise ValueError("username already exists") from exc
+        return UserIdentity(
+            user_id=user_id,
+            username=username,
+            role=role,
+            is_admin=is_admin,
+        )
+
+    async def bootstrap_admin(self) -> UserIdentity | None:
+        """Create the first admin when both bootstrap settings are set and the table is empty."""
+        username = self._settings.bootstrap_admin_username
+        password = self._settings.bootstrap_admin_password
+        if not username or not password:
+            if username or password:
+                logger.warning(
+                    "bootstrap admin skipped: set both "
+                    "BOOTSTRAP_ADMIN_USERNAME and BOOTSTRAP_ADMIN_PASSWORD"
+                )
+            return None
+        async with self._db.session_factory() as session:
+            existing = await session.scalar(select(func.count()).select_from(User))
+        if existing:
+            return None
+        try:
+            identity = await self.create_user(
+                username=username,
+                password=password,
+                role="admin",
+                is_admin=True,
+                display_name="Administrator",
+            )
+        except ValueError:
+            logger.info("bootstrap admin skipped: user already exists")
+            return None
+        logger.info("bootstrapped admin user_id=%s", identity.user_id)
+        return identity
+
+    async def _allocate_user_id(self, session, username: str) -> str:
+        base = sanitize_user_id(username, max_len=self._max_len)
+        candidate = base
+        for n in range(2, 1000):
+            taken = await session.scalar(select(User.id).where(User.user_id == candidate))
+            if taken is None:
+                return candidate
+            candidate = disambiguate_user_id(base, n, max_len=self._max_len)
+        raise ValueError("could not allocate user_id")
+
+    async def _audit(
+        self,
+        *,
+        actor: str | None,
+        action: str,
+        target: str,
+        touch_login: bool = False,
+    ) -> None:
+        # ``detail`` stays empty: it must never receive a password or token.
+        async with self._db.session_factory() as session:
+            if touch_login and actor is not None:
+                user = await session.scalar(select(User).where(User.user_id == actor))
+                if user is not None:
+                    user.last_login_at = datetime.now(timezone.utc)
+            session.add(
+                AuditLog(
+                    actor_user_id=actor,
+                    action=action,
+                    target=target[:255],
+                    detail=None,
+                )
+            )
+            await session.commit()
+
+
+def _identity(user: User) -> UserIdentity:
+    return UserIdentity(
+        user_id=user.user_id,
+        username=user.username,
+        role=user.role.name,
+        is_admin=bool(user.is_admin),
+    )

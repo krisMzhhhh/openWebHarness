@@ -1,6 +1,6 @@
 ---
 type: log
-updated: 2026-12-04
+updated: 2026-12-05
 ---
 
 # OpenWebHarness 知识库变更时间线（`docs/log.md`）
@@ -32,3 +32,7 @@ updated: 2026-12-04
 ## 2026-12-05 — 完成第 1 层：配置底座、SQLite 与健康探针，评审修复后合入 `main`
 - **交付**：`gateway/` 作为 uv 工作区成员落盘 `config.py`（Pydantic Settings、Cookie 防误配、`MAX_BODY_MB>=300`）、`db/`（SQLAlchemy 2.0 Async + `aiosqlite` WAL，仅 `User` / `Role` / `AuditLog` 三表）、`routes/health.py` 与 `main.py`；`gateway/tests/test_layer1_base.py` 16 项全绿，进度见 [[status]] 与 [[01-03-底座认证与预设注入层]]。
 - **评审修复**：`import docker` 由 `routes/` 移入 `gateway/app/runtime/docker_probe.py`（红线二）；`/readyz` 各项检查并发并共用单一截止时间，Docker 探针自带客户端超时且并发调用共享在途探针——Docker 挂死时 40 个并发探针占住的工作线程由 `32` 降为 `1` `[实测值]`；新增不变量见 [[单Worker防阻塞与背压铁律]]。
+
+## 2026-12-05 — 完成第 2/3 层：解耦认证与角色预设注入，合入 main
+- **交付**：`AuthProvider` / `LocalDBAuth`（`argon2id` 或 `scrypt`，哈希走 `asyncio.to_thread`，`users.is_disabled` 停用不可登录）、不透明会话与 `same_origin` 403；`PresetInjector` 按 [[capacity_and_security]] 生成只读 `cordis.patch.yml` 与 `ContainerLaunchSpec`。`gateway/` 下 `uv run pytest` 45 项全绿。
+- **接力**：[[status]] 转到第 4 层 [[04-06-调度代理与Nginx接入层]]；实现说明见 [[01-03-底座认证与预设注入层]]。

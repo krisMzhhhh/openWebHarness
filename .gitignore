@@ -20,8 +20,11 @@ build/
 .env.local
 .env.lan
 
-# Runtime data (host-mounted volume in production, never committed)
-data/
+# Runtime data (host-mounted volume in production). Seed presets are tracked;
+# SQLite files and generated patches stay local.
+data/*
+!data/presets/
+!data/presets/**
 *.db
 *.db-journal
 *.db-wal

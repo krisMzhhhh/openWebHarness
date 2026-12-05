@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -61,6 +62,19 @@ class Settings(BaseSettings):
         default=None,
         description="Optional DOCKER_HOST override (e.g. socket-proxy URL)",
     )
+
+    # --- auth (layer 2) ---
+    # argon2id preferred after the offline-wheel check; scrypt stays available.
+    password_hasher: Literal["argon2id", "scrypt"] = Field(default="argon2id")
+    bootstrap_admin_username: str | None = Field(default=None)
+    bootstrap_admin_password: str | None = Field(default=None)
+
+    @field_validator("bootstrap_admin_username", "bootstrap_admin_password", mode="before")
+    @classmethod
+    def _blank_bootstrap_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("max_body_mb")
     @classmethod
