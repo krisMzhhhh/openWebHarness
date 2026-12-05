@@ -36,3 +36,9 @@ updated: 2026-12-05
 ## 2026-12-05 — 完成第 2/3 层：解耦认证与角色预设注入，合入 main
 - **交付**：`AuthProvider` / `LocalDBAuth`（`argon2id` 或 `scrypt`，哈希走 `asyncio.to_thread`，`users.is_disabled` 停用不可登录）、不透明会话与 `same_origin` 403；`PresetInjector` 按 [[capacity_and_security]] 生成只读 `cordis.patch.yml` 与 `ContainerLaunchSpec`。`gateway/` 下 `uv run pytest` 45 项全绿。
 - **接力**：[[status]] 转到第 4 层 [[04-06-调度代理与Nginx接入层]]；实现说明见 [[01-03-底座认证与预设注入层]]。
+
+## 2026-12-05 — 完成第 4 层：运行时调度抽象与 `DockerBackend`，合入 main
+- **交付**：`gateway/app/runtime/{base.py, token_extractor.py, docker_backend.py}`（`RuntimeBackend` / `StateStore` 抽象、按用户单飞启动、硬配额与加固、受管标签校验、`host_port` / `docker_network` 双模式）与 `create_app(runtime=...)` 探针替换。`gateway/` 下 `uv run pytest` 150 项通过；opt-in 真机联调 4 项通过。
+- **实测与踩坑**（2026-12-05，Docker `29.8.2` / Windows）：冷启动 `2.4~4.5` 秒、热唤醒 `2.2~2.5` 秒 `[实测值]`；镜像默认 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内、`docker_network` 下 DSH 不信任容器名、握手端点不受 Host 约束等见 [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]；两份契约已追加新不变量。
+- **体检**：`kb.py lint`（降级模式本地规则）0 断链、0 错误，警告 34 条均为规划中路径；Ubuntu 宿主机上的 `docker_network` 模式仍 `[待实测]`。
+- **接力**：[[status]] 转到第 5 层 [[04-06-调度代理与Nginx接入层]]。

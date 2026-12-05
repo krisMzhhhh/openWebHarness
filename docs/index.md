@@ -1,6 +1,6 @@
 ---
 type: index
-updated: 2026-12-04
+updated: 2026-12-05
 ---
 
 # OpenWebHarness 知识库总地图（L0 导航页，`docs/index.md`）
@@ -20,7 +20,7 @@ updated: 2026-12-04
 ## 三、分层开发卡（`wiki/layers/`）
 - [[00-编码前十项实测清单]] — 难度 ⭐⭐ | 编码启动前必须逐项收口的 10 个 `[待实测]` 验证项（全量未测）。`scripts/verify_dsh_contract.py`
 - [[01-03-底座认证与预设注入层]] — 难度 ⭐~⭐⭐ | 第 1 层配置/SQLite/探针、第 2 层解耦认证（可并行）、第 3 层角色预设注入（可并行）。`gateway/app/{config,db,auth,presets}/`
-- [[04-06-调度代理与Nginx接入层]] — 难度 ⭐⭐~⭐⭐⭐⭐ | 第 4 层 Docker 调度、第 5 层 `/u/<user>/` 高保真代理攻坚、第 6 层 Nginx 与主程序装配（首个可用闭环）。`gateway/app/{runtime,proxy,routes,main.py}`, `deploy/nginx/`
+- [[04-06-调度代理与Nginx接入层]] — 难度 ⭐⭐~⭐⭐⭐⭐ | 第 4 层 Docker 调度（已完成）、第 5 层 `/u/<user>/` 高保真代理攻坚、第 6 层 Nginx 与主程序装配（首个可用闭环）。`gateway/app/{runtime,proxy,routes,main.py}`, `deploy/nginx/`
 - [[07-08-回收治理与离线交付层]] — 难度 ⭐⭐⭐ | 第 7 层防误杀 `Reaper` 与最小只读运维视图、第 8 层离线全量镜像、防火墙与断网整包交付。`gateway/app/runtime/{activity,reaper}.py`, `docker/`, `deploy/`, `scripts/`
 - [[99-二期演进扩展槽]] — 二期独立扩展清单（企业 SSO、`/t/<role>/` 模板台、老用户卷插件补装、LRU/预热池、gVisor、`auth_request`/K8s），防一期范围蔓延。
 
