@@ -1,7 +1,10 @@
 [project]
 name = "openwebharness"
 version = "0.1.0"
-description = "Add your description here"
+description = "OpenWebHarness — one native DSH container per user on a LAN"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
+
+[tool.uv.workspace]
+members = ["gateway"]
