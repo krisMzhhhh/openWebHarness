@@ -1,0 +1,84 @@
+services:
+  docker-socket-proxy:
+    image: ${DOCKER_SOCKET_PROXY_IMAGE:-tecnativa/docker-socket-proxy:v0.3.0}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CONTAINERS: "1"
+      POST: "1"
+      ALLOW_START: "1"
+      ALLOW_STOP: "1"
+      ALLOW_RESTARTS: "1"
+      VOLUMES: "1"
+      IMAGES: "1"
+      NETWORKS: "1"
+      INFO: "1"
+      PING: "1"
+      EXEC: "0"
+    networks:
+      - docker_ctl
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: docker/gateway/Dockerfile
+    image: openharness-gateway:dev
+    depends_on:
+      - docker-socket-proxy
+    volumes:
+      - ../data:/data
+    environment:
+      COOKIE_SECURE: "true"
+      MAX_BODY_MB: "300"
+      DATA_DIR: /data
+      HOST_DATA_DIR: ${HOST_DATA_DIR:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://localhost:8443}
+      RUNTIME_NETWORK_MODE: docker_network
+      DOCKER_NETWORK: ${DOCKER_NETWORK:-openharness}
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      OPENHARNESS_LLM_SUBKEY: ${OPENHARNESS_LLM_SUBKEY:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - edge
+      - docker_ctl
+      - openharness
+    restart: unless-stopped
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    depends_on:
+      gateway:
+        condition: service_healthy
+    ports:
+      - "${NGINX_HTTPS_PORT:-8443}:443"
+      - "${NGINX_HTTP_PORT:-8088}:80"
+    volumes:
+      - ./nginx/dsh-portal.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    networks:
+      - edge
+    restart: unless-stopped
+
+networks:
+  edge:
+    driver: bridge
+  docker_ctl:
+    driver: bridge
+    internal: true
+  openharness:
+    name: ${DOCKER_NETWORK:-openharness}
+    driver: bridge

@@ -583,6 +583,7 @@ async def test_a_running_container_that_is_not_ready_yet_is_waited_for(tmp_path:
     rig = make_rig(tmp_path, container_start_timeout_seconds=1.0)
     await rig.launch("alice")
     rig.readiness.ready = False  # the container is up, DSH is still booting
+    rig.backend.invalidate_ready("alice")
     assert await rig.backend.get_endpoint("alice") is not None
     assert await rig.backend.get_ready_endpoint("alice") is None
 
@@ -1537,3 +1538,78 @@ def test_env_example_layer4_defaults_load(
     assert from_example.docker_call_timeout_seconds == 15
     assert from_example.public_origin is None
     assert from_example.container_telemetry_mode == "DISABLED"
+
+
+async def test_ready_cache_hits_expires_and_invalidates(tmp_path: Path) -> None:
+    now = [100.0]
+    engine = FakeEngine()
+    readiness = FakeReadiness()
+    backend = DockerBackend(
+        Settings(data_dir=tmp_path, allow_insecure_cookies=True),
+        client_factory=lambda _timeout: engine,
+        readiness=readiness,
+        secrets=lambda name: KEY if name == KEY_ENV else None,
+        probe=_noop_ping,
+        poll_interval=0.01,
+        ready_cache_ttl=5.0,
+        clock=lambda: now[0],
+    )
+    endpoint = await backend.ensure_running("alice", role="default", spec=make_spec())
+    calls_after_launch = readiness.calls
+    inspects_after_launch = engine.count("containers.get")
+
+    # Cache hit: repeated get_ready_endpoint does zero inspect and zero readiness probes.
+    for _ in range(5):
+        assert await backend.get_ready_endpoint("alice") == endpoint
+    assert readiness.calls == calls_after_launch
+    assert engine.count("containers.get") == inspects_after_launch
+
+    # Cache expiry re-probes and re-populates.
+    now[0] += 5.0
+    assert await backend.get_ready_endpoint("alice") == endpoint
+    assert readiness.calls == calls_after_launch + 1
+    assert engine.count("containers.get") == inspects_after_launch + 1
+
+    # Explicit invalidation forces a fresh probe on the next check.
+    backend.invalidate_ready("alice")
+    assert await backend.get_ready_endpoint("alice") == endpoint
+    assert readiness.calls == calls_after_launch + 2
+
+    # stop() clears the readiness cache even before TTL expires.
+    await backend.stop("alice")
+    assert await backend.get_ready_endpoint("alice") is None
+
+
+def test_host_data_dir_translates_only_mounts_under_data_dir(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    inside = data_dir / "rendered" / "default" / "cordis.patch.yml"
+    outside = tmp_path / "external" / "skills"
+    settings = Settings(
+        data_dir=data_dir,
+        host_data_dir="/opt/openharness/data",
+        allow_insecure_cookies=True,
+    )
+    backend = DockerBackend(
+        settings,
+        client_factory=lambda _timeout: FakeEngine(),
+        readiness=FakeReadiness(),
+        secrets=lambda _name: KEY,
+        probe=_noop_ping,
+    )
+    spec = ContainerLaunchSpec(
+        image=IMAGE,
+        env={"DSH_BUNDLED_SKILL_DIR": SKILLS_MOUNT},
+        mounts=[
+            MountSpec(source=str(outside), target=SKILLS_MOUNT, read_only=True),
+            MountSpec(source=str(inside), target=PATCH_MOUNT, read_only=True),
+        ],
+        patch_yaml="[]\n",
+        patch_path=str(inside),
+        llm_api_key_env=KEY_ENV,
+    )
+    engine = FakeEngine()
+    job = backend._create_job("alice", "default", spec, backend._container_env("alice", spec))
+    job(engine)
+    create_volumes = engine.store["dsh-user-alice"].kwargs["volumes"]
+    assert "/opt/openharness/data/rendered/default/cordis.patch.yml" in create_volumes
+    assert str(outside) in create_volumes

@@ -119,9 +119,33 @@ def effective_browser_host(settings: Settings, headers: Headers, endpoint: Endpo
 
 def is_dsh_auth_set_cookie(header_value: str) -> bool:
     """True when a ``Set-Cookie`` header belongs to DSH's internal auth cookie."""
+    return is_blocked_set_cookie(header_value)
+
+
+def is_blocked_set_cookie(header_value: str, blocked_names: Iterable[str] = ()) -> bool:
+    """True when ``Set-Cookie`` targets DSH auth cookies or a protected portal cookie."""
     first = header_value.split(";", 1)[0]
     name, sep, _value = first.partition("=")
-    return bool(sep) and name.strip().lower().startswith("dsh-auth-")
+    if not sep:
+        return False
+    clean = name.strip().lower()
+    if clean.startswith("dsh-auth-"):
+        return True
+    return clean in {item.strip().lower() for item in blocked_names if item}
+
+
+def _authority_key(authority: str) -> tuple[str, int | None] | None:
+    if not authority:
+        return None
+    try:
+        parsed = urlsplit(f"//{authority}")
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    return hostname.lower(), port
 
 
 def rewrite_location(
@@ -136,13 +160,35 @@ def rewrite_location(
     """Resolve internal redirects against the upstream request and strip launch tokens."""
     prefix = f"/u/{user_id}"
     prefix_slash = f"/u/{user_id}/"
-    parts = urlsplit(location)
-    has_authority = bool(parts.scheme or parts.netloc)
+    try:
+        parts = urlsplit(location)
+    except ValueError:
+        return location
+    if parts.scheme not in {"", "http", "https"}:
+        return location
+    has_authority = bool(parts.netloc)
     if has_authority:
-        if parts.scheme not in {"", "http", "https"} or parts.netloc.lower() not in {
-            dial_authority.lower(), browser_host.lower()
-        }:
+        try:
+            loc_host = parts.hostname
+            loc_port = parts.port
+        except ValueError:
             return location
+        if not loc_host:
+            return location
+        internal_keys = {
+            key
+            for key in (_authority_key(dial_authority), _authority_key(browser_host))
+            if key is not None
+        }
+        if (loc_host.lower(), loc_port) not in internal_keys:
+            return location
+    elif parts.scheme:
+        parts = urlsplit(
+            urljoin(
+                f"http://{dial_authority}{upstream_target}",
+                parts._replace(scheme="").geturl(),
+            )
+        )
     else:
         parts = urlsplit(urljoin(f"http://{dial_authority}{upstream_target}", location))
 
@@ -300,7 +346,7 @@ class HttpProxy:
             )
 
             upstream_resp, error_resp = await self._send_upstream(
-                request.method, upstream_url, upstream_headers, body, abort_state
+                user_id, request.method, upstream_url, upstream_headers, body, abort_state
             )
             if error_resp is not None:
                 return error_resp
@@ -330,7 +376,7 @@ class HttpProxy:
                         (k, cookie if k == "cookie" else v) for k, v in upstream_headers
                     ]
                     upstream_resp, error_resp = await self._send_upstream(
-                        request.method, upstream_url, retry_headers, body, abort_state
+                        user_id, request.method, upstream_url, retry_headers, body, abort_state
                     )
                     if error_resp is not None:
                         return error_resp
@@ -376,10 +422,11 @@ class HttpProxy:
             if not handed_off:
                 self._state.release(user_id)
                 if upstream_resp is not None:
-                    try:
-                        await upstream_resp.aclose()
-                    except BaseException:
-                        pass
+                    with CancelScope(shield=True):
+                        try:
+                            await upstream_resp.aclose()
+                        except Exception:
+                            pass
 
     def _check_content_length(self, request: Request) -> Response | None:
         raw_cl = request.headers.get("content-length")
@@ -476,6 +523,7 @@ class HttpProxy:
 
     async def _send_upstream(
         self,
+        user_id: str,
         method: str,
         url: httpx.URL,
         headers: list[tuple[str, str]],
@@ -498,6 +546,7 @@ class HttpProxy:
                     return None, JSONResponse({"detail": "payload too large"}, status_code=413)
                 if reason == "client_aborted":
                     return None, Response(status_code=499)
+            self._handshake.invalidate_runtime_ready(user_id)
             return None, JSONResponse(
                 {"detail": "upstream unavailable"}, status_code=502, headers=_NO_STORE
             )
@@ -516,13 +565,18 @@ class HttpProxy:
         conn_tokens = _connection_header_tokens(items)
         skip = _HOP_BY_HOP | conn_tokens
 
+        blocked_cookies = (
+            self._settings.effective_cookie_name,
+            self._settings.cookie_name,
+            self._settings.host_cookie_name,
+        )
         filtered: list[tuple[bytes, bytes]] = []
         content_encoding = ""
         for name, value in items:
             lower = name.lower()
             if lower in skip:
                 continue
-            if lower == "set-cookie" and is_dsh_auth_set_cookie(value):
+            if lower == "set-cookie" and is_blocked_set_cookie(value, blocked_cookies):
                 continue
             if lower == "content-encoding":
                 content_encoding = value.strip().lower()

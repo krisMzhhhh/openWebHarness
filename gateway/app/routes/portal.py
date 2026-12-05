@@ -27,6 +27,7 @@ from app.runtime.base import (
     StateStore,
     user_prefix,
 )
+from app.runtime.docker_probe import retrieve_exception
 
 router = APIRouter(tags=["portal"])
 
@@ -80,8 +81,31 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
     injector = getattr(app.state, "preset_injector", None)
     if injector is None:
         raise PresetLoadError("preset injector unavailable")
-    spec = await asyncio.to_thread(injector.render, identity.role)
-    return await runtime.ensure_running(identity.user_id, role=identity.role, spec=spec)
+
+    launches: dict[str, asyncio.Task[Endpoint]] | None = getattr(
+        app.state, "user_launches", None
+    )
+    if launches is None:
+        launches = {}
+        app.state.user_launches = launches
+
+    pending = launches.get(identity.user_id)
+    if pending is None or pending.done():
+        async def _render_and_launch() -> Endpoint:
+            try:
+                spec = await asyncio.to_thread(injector.render, identity.role)
+                return await runtime.ensure_running(
+                    identity.user_id, role=identity.role, spec=spec
+                )
+            finally:
+                if launches.get(identity.user_id) is asyncio.current_task():
+                    del launches[identity.user_id]
+
+        pending = asyncio.create_task(_render_and_launch())
+        launches[identity.user_id] = pending
+        pending.add_done_callback(retrieve_exception)
+
+    return await asyncio.shield(pending)
 
 
 @router.get("/")
@@ -167,7 +191,17 @@ async def container_restart(request: Request) -> JSONResponse:
         )
     handshake = getattr(request.app.state, "handshake", None)
     injector = getattr(request.app.state, "preset_injector", None)
+    launches: dict[str, asyncio.Task[Endpoint]] | None = getattr(
+        request.app.state, "user_launches", None
+    )
     try:
+        if launches is not None:
+            pending = launches.get(identity.user_id)
+            if pending is not None and not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except Exception:  # noqa: BLE001 — stop proceeds based on current runtime state
+                    pass
         await runtime.stop(identity.user_id)
         if handshake is not None:
             handshake.invalidate(identity.user_id)

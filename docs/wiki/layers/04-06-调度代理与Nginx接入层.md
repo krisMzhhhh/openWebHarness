@@ -27,7 +27,12 @@ code_paths:
   - gateway/app/main.py
   - gateway/tests/test_proxy.py
   - gateway/tests/test_proxy_live.py
+  - gateway/tests/test_layer6_assembly.py
+  - gateway/tests/test_layer6_nginx_live.py
   - deploy/nginx/dsh-portal.conf
+  - deploy/docker-compose.dev.yml
+  - docker/gateway/Dockerfile
+  - scripts/gen_self_signed_cert.py
 updated: 2026-12-05
 ---
 
@@ -36,8 +41,8 @@ updated: 2026-12-05
 > 完成第 6 层即跑通**一期首个完整可用闭环**（经 Nginx HTTPS 登录 → 自动起容器 → 100% 原生 DSH 对话与终端可用）。
 
 ## 实现状态
-- **第 4、5 层已合入 `main`**（第 5 层来自分支 `gb/05`）；第 6 层未开始。`gateway/` 下全量 `pytest` 为 162 通过、5 跳过 `[实测值]`（2026-12-05，Windows，含真实 `uvicorn` 回环 SSE 断连测试）。真机端到端代理测试 `OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py -s -v` 在审查修复后重跑通过 `[实测值]`（2026-12-05，Windows，Docker `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`，经真实 `uvicorn` 网关跑通登录 → 启动 → `/u/<uid>/`、`plugins/??...`、`POST /api/session/list`、`WS /api/remote.mux` 与槽位归零）。真机套件不覆盖 SSE。
-- **第 5 层复审遗留**：2 个 P2（上游 `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、无缓存）、若干 P3 与测试缺口均未修，建议第 6 层或扩容前处理，详见 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]]。
+- **第 4、5 层已合入 `main`**（第 5 层来自分支 `gb/05`）；**第 6 层已在分支 `gb/06` 完成**（待合入 `main`）。`gateway/` 下离线全量 `pytest` 为 175 通过、6 跳过 `[实测值]`（2026-12-05，Windows）。真机联调 `OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py tests/test_layer6_nginx_live.py -s -v` 全过（2 通过 `[实测值]`，2026-12-05，Windows，Docker `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5` + `nginx:1.27-alpine`）：经未修改 `deploy/nginx/dsh-portal.conf` 自签 HTTPS 跑通 `nginx -t`、`__Host-openharness_session` 登录、真实 DSH `/u/<uid>/`、`plugins/??...`、`POST /api/session/list`（`result.ok: True`）、`WSS /api/remote.mux` 槽位归零、35 MiB 上传通过、301 MiB 触发 Nginx 413、SSE 无缓冲高速刷屏强断后槽位归零与内存平稳、以及 `/login` 突发限流 429；`openharness-gateway:dev` 镜像基于 `python:3.12-slim` 构建完成并通过 `uvloop` / `argon2` / `app.main` 导入自检 `[实测值]`。
+- **第 5 层复审遗留（PIT-004）**：两个 P2（上游 `Set-Cookie` 覆盖门户会话 Cookie；就绪门控热路径无缓存与并发冷启动重复渲染预设）与多项 P3 及测试缺口已在 `gb/06` 一并修复，剩余少数 P3 项见 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]]。
 - **第 5 层代理要点**：`HandshakeManager` 按 `(user_id, dial_authority, authority_host, proto)` 合并并发握手与 401 单次刷新；`HttpProxy` 字节级透传 `plugins/??...`（仅剥 `token=`）、改写 `Location`、剥离伪造转发头与上游 `dsh-auth-*` `Set-Cookie`、SSE 设 `read=None` + `64` 块有界队列 + `15` 秒 `: keepalive\n\n`、上传超限返回 `413`、客户端断连静默 `499`；`WsProxy` 用拨号地址握手且不转 `Origin`，限 `16 MiB` 单帧与 `FIRST_COMPLETED` 双向清理；`_GuardedStreamingResponse` 与 `WsProxy` 均在 `finally` 首行无 `await` 原子释放槽位。`create_app(runtime=...)` 自动装配 `HandshakeManager`/`HttpProxy`/`WsProxy` 与 `PresetInjector`（`asyncio.to_thread` 渲染预设）。第 6 层只需补齐 `deploy/nginx/dsh-portal.conf` 与 Compose 编排并开启 `COOKIE_SECURE=true` / `PUBLIC_ORIGIN`。
 - **审查修复**：代理和启动页通过 `get_ready_endpoint` 确认 `/favicon.svg` 就绪，并发启动继续复用 `ensure_running`。SSE 只在事件边界插入心跳，上游中断会终止下游传输。内部重定向按上游请求地址解析后移除 `token=`，换取凭证期间抑制可能记录 token 或 Cookie 的客户端日志。
 - **实测基线**（2026-12-05，Docker `29.8.2` Docker Desktop / Windows，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`，加固容器 + 真实 `data/presets/default` 预设）`[实测值]`：冷启动 `2.4~4.5` 秒（首个用户偏慢），热唤醒 `2.2~2.5` 秒，删壳重建 `2.3~2.5` 秒，`docker_network` 模式冷启动约 `3.1` 秒。Ubuntu 生产宿主机上的 `docker_network` 模式仍为 `[待实测]`。
@@ -65,11 +70,11 @@ updated: 2026-12-05
   4. SSE 设 `read=None` + `64` 块 `[上游锁定值]` 有界队列 + 每 `15` 秒 `[上游锁定值]` `: keepalive\n\n`；
   5. WS 单帧 `16 MiB` `[上游默认上限]`、每用户并发 `32` `[上游默认上限]`、`FIRST_COMPLETED` 双向断连清理 + `finally` 无 `await` 原子释放槽位 + 断连静默 `499`。
 
-## 第 6 层：必选接入层 Nginx 与主程序装配（⭐⭐ 中等 · 约 1~1.5 天 `[预估区间]`）
-- **文件**：`gateway/app/main.py`（依赖注入工厂 `create_app()`）、`deploy/nginx/dsh-portal.conf`、`deploy/docker-compose.dev.yml`。
-- **必配项**：启用内网自签 HTTPS `[规划配置值]`（网关配 `COOKIE_SECURE=true`）、`client_max_body_size 300m`（与网关 `MAX_BODY_MB=300` 对齐）、WS `proxy_read_timeout 3600s` `[规划配置值]`、SSE `proxy_buffering off`、`/login` `30` 次/分限流 `[规划配置值]`、透传 `X-Forwarded-Proto` 与 `Host`。
-- **装配要点**：`create_app(runtime=...)` 注入 `DockerBackend` 后，`/readyz` 自动改用后端探针；同时须配置 `PUBLIC_ORIGIN`（须与 Nginx HTTPS 地址一致）与 `DOCKER_HOST`（生产指向 `docker-socket-proxy`）。
-- **过关标准**：经 Nginx HTTPS 原生 DSH 全功能无 `403`/`404`；`> 32 MiB` 文件上传通过；容器高速刷屏强关页面内存平稳回落且槽位归零。
+## 第 6 层：必选接入层 Nginx 与主程序装配（⭐⭐ 中等 · 约 1~1.5 天 `[预估区间]`）— **已完成（gb/06）**
+- **文件**：`gateway/app/main.py`、`gateway/app/config.py`、`deploy/nginx/dsh-portal.conf`、`deploy/docker-compose.dev.yml`、`deploy/.env.dev.example`、`docker/gateway/Dockerfile`、`.dockerignore`、`scripts/gen_self_signed_cert.py`、`gateway/tests/test_layer6_assembly.py`、`gateway/tests/test_layer6_nginx_live.py`。
+- **必配项**：启用内网自签 HTTPS `[规划配置值]`（网关配 `COOKIE_SECURE=true`）、`client_max_body_size 300m`（与网关 `MAX_BODY_MB=300` 对齐）、WS `proxy_read_timeout 3600s` `[规划配置值]`、SSE `proxy_buffering off` 与 `gzip off`、`/login` `30` 次/分限流（`burst=10 -> 429`）`[规划配置值]`、透传 `X-Forwarded-Proto` 与 `Host $http_host`，且 `/u/` 的 `proxy_pass http://openharness_gateway;` **严禁**尾斜杠以免破坏 `plugins/??...`。
+- **装配与 DooD 要点**：`create_app()` 在 `runtime=None` 时自动装配 `DockerBackend`（复用 `DockerProbe`）、`HandshakeManager`、`HttpProxy`、`WsProxy` 与全局异常脱敏处理器（`redact_secrets`）；`Settings.host_data_dir` 支持容器化网关通过 `docker-socket-proxy`（`EXEC=0`）向宿主机映射 `DATA_DIR` 下预设与补丁挂载路径；`deploy/docker-compose.dev.yml` 隔离 `edge`、`docker_ctl`（`internal: true`）与 `openharness` 三网。
+- **过关标准**：经 Nginx HTTPS 原生 DSH 全功能无 `403`/`404`；`> 32 MiB`（`35 MiB`）上传通过、`301 MiB` 报 `413`；高速刷屏强关页面内存平稳回落且槽位归零（已在 `test_layer6_nginx_live.py` 实测通过 `[实测值]`）。
 
 ## 关联笔记
 - [[DSH协议与代理契约]]

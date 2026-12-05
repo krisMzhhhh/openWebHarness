@@ -39,6 +39,13 @@ class Settings(BaseSettings):
         default=Path("data"),
         description="Host-mounted control-plane data directory",
     )
+    host_data_dir: str | None = Field(
+        default=None,
+        description=(
+            "Host path corresponding to DATA_DIR when the gateway runs inside "
+            "a container (DooD)"
+        ),
+    )
     database_url: str | None = Field(
         default=None,
         description="SQLAlchemy async URL; defaults to sqlite under data_dir",
@@ -110,7 +117,9 @@ class Settings(BaseSettings):
     bootstrap_admin_username: str | None = Field(default=None)
     bootstrap_admin_password: str | None = Field(default=None)
 
-    @field_validator("bootstrap_admin_username", "bootstrap_admin_password", mode="before")
+    @field_validator(
+        "bootstrap_admin_username", "bootstrap_admin_password", "host_data_dir", mode="before"
+    )
     @classmethod
     def _blank_bootstrap_is_unset(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():

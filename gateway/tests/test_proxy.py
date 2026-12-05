@@ -99,6 +99,7 @@ class FakeRuntime(RuntimeBackend):
         self.ensure_calls: list[str] = []
         self.stop_calls: list[str] = []
         self.read_log_calls: list[str] = []
+        self.invalidate_ready_calls: list[str] = []
         self.raise_on_ensure: Exception | None = None
 
     async def ensure_running(
@@ -137,6 +138,9 @@ class FakeRuntime(RuntimeBackend):
 
     async def ping(self) -> None:
         return None
+
+    def invalidate_ready(self, user_id: str) -> None:
+        self.invalidate_ready_calls.append(user_id)
 
 
 @dataclass
@@ -1134,3 +1138,247 @@ async def test_portal_launching_status_launch_restart_and_error_mapping(
                 ).status_code == 502
     finally:
         await db.dispose()
+
+
+def test_rewrite_location_handles_malformed_brackets_and_userinfo_bypass() -> None:
+    kw = {
+        "user_id": "alice",
+        "browser_host": "portal.local",
+        "dial_authority": "127.0.0.1:41234",
+        "proto": "https",
+    }
+    # Unmatched brackets in Location must not raise ValueError -> 500.
+    assert rewrite_location("http://[broken/path?token=x", **kw) == "http://[broken/path?token=x"
+    # Userinfo on internal host must still be recognized as internal and stripped of token=.
+    assert (
+        rewrite_location("http://evil@portal.local/chat?token=leak&x=1", **kw)
+        == "https://portal.local/u/alice/chat?x=1"
+    )
+    # Scheme-with-empty-netloc must strip token= and stay under /u/alice/.
+    assert rewrite_location("http:///x?token=leak&ok=1", **kw) == "/u/alice/x?ok=1"
+
+
+@pytest.mark.asyncio
+async def test_upstream_cannot_overwrite_portal_session_cookies(
+    tmp_path: Path, upstream: UpstreamHarness
+) -> None:
+    endpoint = Endpoint("127.0.0.1", upstream.http_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.running["alice"] = endpoint
+    runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=tok1\n"
+
+    def handler(req: RecordedHttpRequest, writer: asyncio.StreamWriter) -> None:
+        if req.raw_target.startswith("/?token="):
+            _write_http_response(
+                writer, 303, "See Other", [("Set-Cookie", "dsh-auth-sid=ok; Path=/")], b""
+            )
+            return
+        _write_http_response(
+            writer,
+            200,
+            "OK",
+            [
+                ("Set-Cookie", "openharness_session=pwned; Path=/"),
+                ("Set-Cookie", "__Host-openharness_session=pwned2; Path=/; Secure"),
+                ("Set-Cookie", "dsh-auth-sid=leak; Path=/"),
+                ("Set-Cookie", "ui-theme=light; Path=/"),
+            ],
+            b"ok",
+        )
+
+    upstream.http_handler = handler
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
+    app = create_app(
+        _settings(tmp_path),
+        database=db,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=InMemoryStateStore(),
+        preset_injector=FakeInjector(),
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await _login(client, "alice")
+                resp = await client.get("/u/alice/check")
+                assert resp.status_code == 200
+                cookies_out = [c.lower() for c in resp.headers.get_list("set-cookie")]
+                assert not any("openharness_session=" in c for c in cookies_out)
+                assert not any("dsh-auth-" in c for c in cookies_out)
+                assert any("ui-theme=light" in c for c in cookies_out)
+                me = await client.get("/api/me")
+                assert me.status_code == 200
+                assert me.json()["user_id"] == "alice"
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_requests_deduplicate_preset_render_and_invalidate_on_502(
+    tmp_path: Path, upstream: UpstreamHarness
+) -> None:
+    endpoint = Endpoint("127.0.0.1", upstream.http_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.wait_for_ready = asyncio.Event()
+    runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=tok1\n"
+    injector = FakeInjector()
+
+    def handler(req: RecordedHttpRequest, writer: asyncio.StreamWriter) -> None:
+        if req.raw_target.startswith("/?token="):
+            _write_http_response(
+                writer, 303, "See Other", [("Set-Cookie", "dsh-auth-sid=ok; Path=/")], b""
+            )
+            return
+        _write_http_response(writer, 200, "OK", [], b"ready")
+
+    upstream.http_handler = handler
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
+    app = create_app(
+        _settings(tmp_path),
+        database=db,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=InMemoryStateStore(),
+        preset_injector=injector,
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await _login(client, "alice")
+                tasks = [asyncio.create_task(client.get(f"/u/alice/p/{i}")) for i in range(5)]
+                async with asyncio.timeout(2):
+                    while not runtime.ensure_calls:
+                        await asyncio.sleep(0.01)
+                runtime.wait_for_ready.set()
+                resps = await asyncio.gather(*tasks)
+                assert [r.status_code for r in resps] == [200] * 5
+                assert len(injector.calls) == 1
+                assert len(runtime.ensure_calls) == 1
+
+                # Point endpoint at a closed port -> 502 invalidates runtime readiness cache.
+                with socket.socket() as closed_sock:
+                    closed_sock.bind(("127.0.0.1", 0))
+                    closed_port = closed_sock.getsockname()[1]
+                runtime.running["alice"] = Endpoint("127.0.0.1", closed_port)
+                bad = await client.get("/u/alice/down")
+                assert bad.status_code == 502
+                assert "alice" in runtime.invalidate_ready_calls
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_streaming_upload_beyond_replay_buffer_and_head_304_no_body(
+    tmp_path: Path, upstream: UpstreamHarness
+) -> None:
+    endpoint = Endpoint("127.0.0.1", upstream.http_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.running["alice"] = endpoint
+    runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=tok1\n"
+
+    def handler(req: RecordedHttpRequest, writer: asyncio.StreamWriter) -> None:
+        if req.raw_target.startswith("/?token="):
+            _write_http_response(
+                writer, 303, "See Other", [("Set-Cookie", "dsh-auth-sid=ok; Path=/")], b""
+            )
+            return
+        if req.method == "HEAD":
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")
+            return
+        if req.raw_target == "/not-modified":
+            writer.write(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n")
+            return
+        _write_http_response(writer, 200, "OK", [], str(len(req.body)).encode("ascii"))
+
+    upstream.http_handler = handler
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
+    app = create_app(
+        _settings(tmp_path),
+        database=db,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=InMemoryStateStore(),
+        preset_injector=FakeInjector(),
+    )
+    app.state.http_proxy._replay_buffer_bytes = 32  # force streaming body past replay buffer
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await _login(client, "alice")
+                payload = b"z" * 1024
+                up = await client.post("/u/alice/upload", content=payload, headers=ORIGIN)
+                assert up.status_code == 200
+                assert up.text == "1024"
+
+                head_resp = await client.head("/u/alice/asset.js")
+                assert head_resp.status_code == 200
+                assert head_resp.content == b""
+
+                nm = await client.get("/u/alice/not-modified")
+                assert nm.status_code == 304
+                assert nm.content == b""
+    finally:
+        await db.dispose()
+
+
+def test_ws_upstream_oversize_reports_1009_and_rehandshake_backend_error_503(
+    tmp_path: Path, upstream: UpstreamHarness
+) -> None:
+    endpoint = Endpoint("127.0.0.1", upstream.ws_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.running["alice"] = endpoint
+    runtime.logs["alice"] = f"dsh web: http://127.0.0.1:{upstream.ws_port}/?token=ws1\n"
+
+    async def ws_big(ws: ServerConnection) -> None:
+        await ws.send("y" * 300)
+        await ws.wait_closed()
+
+    upstream.ws_handler = ws_big
+    store = InMemoryStateStore(in_flight_limit=2)
+    app = create_app(
+        _settings(tmp_path),
+        docker_ping=FakeRuntime().ping,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=store,
+        preset_injector=FakeInjector(),
+    )
+    app.state.ws_proxy = WsProxy(
+        app.state.settings, app.state.handshake, store, max_message_bytes=128
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/login",
+                json={"username": "alice", "password": "secret"},
+                headers=ORIGIN,
+            ).status_code
+            == 200
+        )
+        with client.websocket_connect("/u/alice/api/remote.mux", headers=ORIGIN) as sock:
+            msg = sock.receive()
+            assert msg["type"] == "websocket.close"
+            assert msg["code"] == 1009
+        assert store.in_flight("alice") == 0
+
+        # Force 401 on WS dial, then fail read_tail_logs with BackendError -> 503.
+        app.state.handshake._cache[("alice", endpoint.authority, endpoint.authority, "http")] = (
+            "dsh-auth-ws=stale"
+        )
+
+        async def _boom(_user_id: str, lines: int = 2000) -> str:
+            raise CapacityError("backend down during rehandshake")
+
+        runtime.read_tail_logs = _boom  # type: ignore[method-assign]
+        with pytest.raises(WebSocketDenialResponse) as denied:
+            with client.websocket_connect("/u/alice/api/remote.mux", headers=ORIGIN):
+                pass
+        assert denied.value.status_code == 503
+        assert store.in_flight("alice") == 0

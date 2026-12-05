@@ -78,6 +78,14 @@ class WsProxy:
             await websocket.close(code=1011, reason="too many concurrent connections")
             return
 
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._state.release(user_id)
+
         upstream: ClientConnection | None = None
         try:
             raw_path = build_upstream_raw_path(websocket.scope, user_id, path)
@@ -142,7 +150,18 @@ class WsProxy:
                         stale_cookie=cookie,
                     )
                     upstream = await _dial(cookie)
-            except (HandshakeError, BackendError, InvalidStatus, WebSocketException, OSError, TimeoutError):
+            except BackendError:
+                await websocket.send_denial_response(
+                    JSONResponse({"detail": "upstream unavailable"}, status_code=503)
+                )
+                return
+            except HandshakeError:
+                await websocket.send_denial_response(
+                    JSONResponse({"detail": "upstream handshake failed"}, status_code=502)
+                )
+                return
+            except (InvalidStatus, WebSocketException, OSError, TimeoutError):
+                self._handshake.invalidate_runtime_ready(user_id)
                 await websocket.send_denial_response(
                     JSONResponse({"detail": "upstream unavailable"}, status_code=502)
                 )
@@ -206,6 +225,8 @@ class WsProxy:
                 except ConnectionClosed as exc:
                     if exc.rcvd is not None:
                         upstream_close_code = exc.rcvd.code
+                    elif exc.sent is not None:
+                        upstream_close_code = exc.sent.code
                 except (WebSocketDisconnect, RuntimeError, OSError):
                     return
 
@@ -228,6 +249,9 @@ class WsProxy:
                         task.cancel()
                 await asyncio.gather(c2u, u2c, return_exceptions=True)
 
+            # Release the per-user slot before potentially slow close handshakes.
+            _release_once()
+
             try:
                 await upstream.close(code=_safe_close_code(client_close_code))
             except Exception:
@@ -246,7 +270,7 @@ class WsProxy:
                     pass
         finally:
             # First line in finally, zero await before release.
-            self._state.release(user_id)
+            _release_once()
             if upstream is not None:
                 transport = getattr(upstream, "transport", None)
                 if transport is not None:

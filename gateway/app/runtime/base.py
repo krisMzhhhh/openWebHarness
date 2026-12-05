@@ -237,6 +237,10 @@ class RuntimeBackend(ABC):
     async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         """Endpoint of the user's ready service, or ``None``. Never launches or waits for startup."""
 
+    def invalidate_ready(self, user_id: str) -> None:
+        """Drop any cached readiness entry for ``user_id`` (optional optimization)."""
+        return None
+
     @abstractmethod
     async def read_tail_logs(self, user_id: str, lines: int = LOG_TAIL_LINES) -> str:
         """Last ``lines`` log lines (capped at ``LOG_TAIL_LINES``).

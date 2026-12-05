@@ -24,6 +24,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
 import docker
@@ -72,6 +73,7 @@ Secrets = Callable[[str], str | None]
 # hammering the engine.
 _POLL_INTERVAL_SECONDS = 0.2
 _PROBE_TIMEOUT_SECONDS = 2.0
+_DEFAULT_READY_CACHE_TTL_SECONDS = 5.0
 # ADR-003: container is the boundary — non-root image plus no capabilities.
 _CAP_DROP = ["ALL"]
 _SECURITY_OPT = ["no-new-privileges:true"]
@@ -199,7 +201,11 @@ class DockerBackend(RuntimeBackend):
         secrets: Secrets | None = None,
         probe: Callable[[], Awaitable[None]] | None = None,
         poll_interval: float = _POLL_INTERVAL_SECONDS,
+        ready_cache_ttl: float = _DEFAULT_READY_CACHE_TTL_SECONDS,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        if ready_cache_ttl < 0:
+            raise ValueError("ready_cache_ttl must be >= 0")
         self._settings = settings
         base_url = settings.docker_host
         # Tests inject a factory; it is the only place a docker client is opened.
@@ -211,6 +217,8 @@ class DockerBackend(RuntimeBackend):
         self._readiness = readiness
         self._secrets = secrets if secrets is not None else os.environ.get
         self._poll_interval = poll_interval
+        self._ready_cache_ttl = ready_cache_ttl
+        self._clock = clock or time.monotonic
         # One bounded, shared in-flight ping for concurrent /readyz callers.
         self._ping: Callable[[], Awaitable[None]] = probe or DockerProbe(
             call_timeout=settings.readyz_timeout_seconds, base_url=base_url
@@ -220,6 +228,7 @@ class DockerBackend(RuntimeBackend):
         self._gate: asyncio.Lock | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._launches: dict[str, asyncio.Task[Endpoint]] = {}
+        self._ready_cache: dict[str, tuple[Endpoint, float]] = {}
 
     # --- RuntimeBackend ----------------------------------------------------
 
@@ -242,13 +251,26 @@ class DockerBackend(RuntimeBackend):
             return None
         return self._endpoint_of(attrs)
 
+    def invalidate_ready(self, user_id: str) -> None:
+        self._ready_cache.pop(user_id, None)
+
     async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         self._check_user_id(user_id)
         if user_id in self._launches:
+            self._ready_cache.pop(user_id, None)
             return None
+        if self._ready_cache_ttl > 0:
+            cached = self._ready_cache.get(user_id)
+            if cached is not None:
+                endpoint, expires_at = cached
+                if self._clock() < expires_at:
+                    return endpoint
+                self._ready_cache.pop(user_id, None)
         endpoint = await self.get_endpoint(user_id)
         if endpoint is not None and user_id not in self._launches:
             if await self._readiness(endpoint) and user_id not in self._launches:
+                if self._ready_cache_ttl > 0:
+                    self._ready_cache[user_id] = (endpoint, self._clock() + self._ready_cache_ttl)
                 return endpoint
         return None
 
@@ -267,10 +289,13 @@ class DockerBackend(RuntimeBackend):
 
     async def stop(self, user_id: str) -> None:
         self._check_user_id(user_id)
+        self._ready_cache.pop(user_id, None)
         name = container_name(user_id)
         grace = self._settings.container_stop_timeout_seconds
         await self._settle(user_id)
+        self._ready_cache.pop(user_id, None)
         async with self._lock(user_id):
+            self._ready_cache.pop(user_id, None)
             attrs = await self._inspect(name)
             if attrs is None:
                 return
@@ -286,13 +311,18 @@ class DockerBackend(RuntimeBackend):
                 )
             except NotFoundError:
                 return
+            finally:
+                self._ready_cache.pop(user_id, None)
             logger.info("container stopped user=%s", user_id)
 
     async def remove(self, user_id: str) -> None:
         self._check_user_id(user_id)
+        self._ready_cache.pop(user_id, None)
         name = container_name(user_id)
         await self._settle(user_id)
+        self._ready_cache.pop(user_id, None)
         async with self._lock(user_id):
+            self._ready_cache.pop(user_id, None)
             attrs = await self._inspect(name)
             if attrs is None:
                 return
@@ -300,6 +330,7 @@ class DockerBackend(RuntimeBackend):
             if _state_of(attrs) == "running":
                 raise ContainerStillRunningError(f"container for {user_id} is running; stop it first")
             await self._remove_shell(name)
+            self._ready_cache.pop(user_id, None)
 
     async def list_managed(self) -> list[ManagedContainer]:
         def job(client: Any) -> list[ManagedContainer]:
@@ -326,6 +357,7 @@ class DockerBackend(RuntimeBackend):
     # --- launching -----------------------------------------------------------
 
     async def _launch(self, user_id: str, role: str, spec: ContainerLaunchSpec) -> Endpoint:
+        self._ready_cache.pop(user_id, None)
         try:
             async with self._lock(user_id):
                 return await self._bring_up(user_id, role, spec)
@@ -398,13 +430,33 @@ class DockerBackend(RuntimeBackend):
             env["DSH_TRUSTED_HOSTS"] = ",".join(dict.fromkeys(trusted))
         return env
 
+    def _translate_host_mount(self, source: str) -> str:
+        host_data_dir = self._settings.host_data_dir
+        if not host_data_dir:
+            return source
+        try:
+            rel = Path(source).resolve().relative_to(self._settings.data_dir)
+        except ValueError:
+            return source
+        base = host_data_dir.rstrip("/\\")
+        rel_posix = PurePosixPath(*rel.parts).as_posix()
+        if not rel_posix or rel_posix == ".":
+            return host_data_dir
+        sep = "\\" if ("\\" in base and "/" not in base) else "/"
+        if sep == "\\":
+            return f"{base}\\{'\\'.join(rel.parts)}"
+        return f"{base}/{rel_posix}"
+
     def _create_job(
         self, user_id: str, role: str, spec: ContainerLaunchSpec, env: dict[str, str]
     ) -> Callable[[Any], dict[str, Any]]:
         settings = self._settings
         # docker-py keys this dict by the host side: {source: {bind: target}}.
         volumes = {
-            mount.source: {"bind": mount.target, "mode": "ro" if mount.read_only else "rw"}
+            self._translate_host_mount(mount.source): {
+                "bind": mount.target,
+                "mode": "ro" if mount.read_only else "rw",
+            }
             for mount in spec.mounts
         }
         volumes[volume_name(user_id)] = {"bind": PERSONAL_VOLUME, "mode": "rw"}
@@ -457,6 +509,11 @@ class DockerBackend(RuntimeBackend):
                             endpoint.authority,
                             time.monotonic() - started,
                         )
+                        if self._ready_cache_ttl > 0:
+                            self._ready_cache[user_id] = (
+                                endpoint,
+                                self._clock() + self._ready_cache_ttl,
+                            )
                         return endpoint
                     attrs = await self._inspect(name)
                     if attrs is None:

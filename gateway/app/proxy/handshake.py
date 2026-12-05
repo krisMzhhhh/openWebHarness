@@ -116,6 +116,7 @@ class HandshakeManager:
                     follow_redirects=False,
                 )
             except httpx.HTTPError:
+                self._runtime.invalidate_ready(user_id)
                 # Suppress httpx exception chain because it carries the launch-token URL.
                 raise HandshakeError("upstream handshake request failed") from None
             finally:
@@ -147,3 +148,7 @@ class HandshakeManager:
     ) -> None:
         """Drop a single cached cookie entry."""
         self._cache.pop((user_id, dial_authority, authority_host, proto), None)
+
+    def invalidate_runtime_ready(self, user_id: str) -> None:
+        """Drop any cached runtime readiness entry for ``user_id``."""
+        self._runtime.invalidate_ready(user_id)
