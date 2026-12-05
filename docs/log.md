@@ -42,3 +42,8 @@ updated: 2026-12-05
 - **实测与踩坑**（2026-12-05，Docker `29.8.2` / Windows）：冷启动 `2.4~4.5` 秒、热唤醒 `2.2~2.5` 秒 `[实测值]`；镜像默认 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内、`docker_network` 下 DSH 不信任容器名、握手端点不受 Host 约束等见 [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]；两份契约已追加新不变量。
 - **体检**：`kb.py lint`（降级模式本地规则）0 断链、0 错误，警告 34 条均为规划中路径；Ubuntu 宿主机上的 `docker_network` 模式仍 `[待实测]`。
 - **接力**：[[status]] 转到第 5 层 [[04-06-调度代理与Nginx接入层]]。
+
+## 2026-12-05 — 完成第 5 层：高保真前缀代理 `/u/<user>/`，合入 main
+- **交付**：`gateway/app/proxy/{handshake,http_proxy,ws_proxy}.py`（合并握手与 401 单次刷新、原始 query 字节级透传、Location 改写、SSE 事件边界心跳、WS 双向拆连）与 `gateway/app/routes/{portal,proxy}.py`（就绪门控、透明启动）。`gateway/` 下 `uv run pytest` 162 通过、5 跳过；opt-in 真机端到端 `tests/test_proxy_live.py` 通过 `[实测值]`（2026-12-05，Windows）。
+- **复审遗留**（未修，见 [[04-06-调度代理与Nginx接入层]]「实现状态」）：上游非 `dsh-auth-*` `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、占经网关单请求约 `63%` `[实测值]`（2026-12-05，Windows）；另有 401 重握无冷却等 P3。
+- **接力**：[[status]] 转到第 6 层 [[04-06-调度代理与Nginx接入层]]；`kb.py lint` 0 结构错误，21 条警告均为后续层规划路径。
