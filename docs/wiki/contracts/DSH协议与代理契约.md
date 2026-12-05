@@ -11,11 +11,12 @@ tags: [contract, dsh, proxy, handshake, websocket, sse, session-probe]
 code_paths:
   - docker/dsh/entrypoint.sh
   - gateway/app/runtime/token_extractor.py
+  - gateway/app/runtime/docker_backend.py
   - gateway/app/runtime/activity.py
   - gateway/app/proxy/handshake.py
   - gateway/app/proxy/http_proxy.py
   - gateway/app/proxy/ws_proxy.py
-updated: 2026-12-04
+updated: 2026-12-05
 ---
 
 # DSH 协议与代理契约
@@ -26,15 +27,17 @@ updated: 2026-12-04
 - **端口与版本锁**：DSH Web 监听 `:3080` `[上游锁定值]`，版本与基础镜像 digest 统一锁在 `docker/dsh/versions.env`（`PNPM_VERSION=11.28.5`、`node:24-trixie-slim` `[上游锁定值]`）。
 - **禁止通配符绑定**：DSH 拒绝监听 `0.0.0.0` `[上游源码核实]`，`entrypoint.sh` 须动态探测容器首个非回环 IPv4（`--network none` 诊断时回退 `127.0.0.1`），并显式传入 `--public-url` 与 `--trusted-host`。
 - **就绪探活走 `/favicon.svg`**：未握手前裸访问 `/` 恒返回 `401` `[上游契约核实]`，调度层探活必须轮询 `GET /favicon.svg`（返回 `200` 即就绪）。
+- **telemetry 枚举**：`DSH_TELEMETRY_MODE` 只接受 `FEEDBACK_ONLY` / `DISABLED`。镜像默认的 `OFF` 会让 `session-telemetry-otel` 激活失败（非致命，Web 仍就绪），调度层启动容器时须显式注入 `DISABLED` `[实测值]`（2026-12-05，详见 [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]）。
 
 ## 2. 服务端免密握手（Launch Token → `dsh-auth-*`）
 - **日志抓取**：扫描容器尾部最多 `2000` 行日志 `[上游默认配置]`，按正则 `dsh web:\s+(?P<url>https?://\S+)` 提取**最后一条**匹配中的 `?token=`（防重启命中旧凭证）。
 - **Cookie 换取与隔离**：服务端发起 `GET /?token=...`（禁止自动重定向），提取响应 `Set-Cookie` 中的 `dsh-auth-*` 键值对缓存，并仅由网关注入上游；**浏览器永不接触 launch token 与上游 Cookie**。
 - **401 自动重握**：上游返回 `401` 且命中了旧缓存时，清缓存强制重握并重放一次请求。
+- **握手端点不受 Host 白名单约束**：`GET /?token=` 对任意 `Host`（包括未信任的 `evil.example`）都返回 `303` 并下发 Cookie `[实测值]`（2026-12-05）。`--trusted-host` 保护的是鉴权后的路由，不保护 launch token 换 Cookie 这一步，所以容器端口必须只在回环地址或容器网络内可达。
 
 ## 3. 代理透传三大铁律
 1. **原始 Query 字节级保真**：DSH 合并模块请求形如 `plugins/??@deepseek-ai/dsh-client-modules/client.js`，必须原样按字节透传（仅按 `&` 切分剥离 `token=`），**严禁经过 `parse_qsl`/`urlencode` 重编码**，否则 `?` 变 `%3F` 导致 404 白屏 `[上游源码核实]`。
-2. **HTTP 与 WS 双 Authority 握手**：DSH 将 `dsh-auth-*` Cookie 与握手时的 `Host` 绑定，而 `websockets.connect` 会以拨号地址作为 `Host`；因此 HTTP 通道按浏览器 `Host` 握手缓存，WS 通道（如 `/api/remote.mux`）必须按容器拨号地址 `<ip>:<port>` 单独握手缓存，且不向上游透传 `Origin`（同源校验在网关入口完成）`[上游源码核实]`。
+2. **HTTP 与 WS 双 Authority 握手**：DSH 将 `dsh-auth-*` Cookie 与握手时的 `Host` 绑定，而 `websockets.connect` 会以拨号地址作为 `Host`；因此 HTTP 通道按浏览器 `Host` 握手缓存，WS 通道（如 `/api/remote.mux`）必须按容器拨号地址 `<ip>:<port>` 单独握手缓存，且不向上游透传 `Origin`（同源校验在网关入口完成）`[上游源码核实]`。`docker_network` 模式下拨号地址是容器名 `dsh-user-<uid>:3080`：DSH 自动信任自身监听 IP 但不信任容器名，调度层启动时须把容器名写入 `DSH_TRUSTED_HOSTS`（不支持 CIDR），否则 WS 握手 `403` `[实测值]`（2026-12-05）。
 3. **Host/Origin 协议围栏**：HTTPS 场景下必须透传 `X-Forwarded-Proto: https` 与 `Host`，否则页面能打开但所有 `/api` 与 `remote.mux` 返回 `403` `[上游源码核实]`。
 
 ## 4. SSE 保活与防误杀忙闲探测
@@ -45,4 +48,5 @@ updated: 2026-12-04
 - [[单Worker防阻塞与背压铁律]]
 - [[ADR-002-采用前缀路由与双插槽解耦]]
 - [[PIT-001-上游已知高危暗坑汇总]]
+- [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]
 - [[04-06-调度代理与Nginx接入层]]
