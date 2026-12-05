@@ -48,3 +48,8 @@ updated: 2026-12-05
 - **复审遗留**（未修，见 [[04-06-调度代理与Nginx接入层]]「实现状态」）：上游非 `dsh-auth-*` `Set-Cookie` 可覆盖会话 Cookie；就绪门控每请求 1 次 Docker `inspect` 加 1 次探活、占经网关单请求约 `63%` `[实测值]`（2026-12-05，Windows）；另有 401 重握无冷却等 P3。
 - **接力**：[[status]] 转到第 6 层 [[04-06-调度代理与Nginx接入层]]；`kb.py lint` 0 结构错误，21 条警告均为后续层规划路径。
 - **归档**：上条的复审遗留已从开发卡抽成独立坑笔记 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]]，[[04-06-调度代理与Nginx接入层]] 只留指针。
+
+## 2026-12-05 — 完成第 6 层：Nginx 必选接入层、主程序装配与 PIT-004 核心修复
+- **交付**：新增 `deploy/nginx/dsh-portal.conf`（TLS、`300m` 对齐、`/u/` 禁尾斜杠与关缓冲、`3600s` WS 超时、`/login` `30r/m` 限流）、`scripts/gen_self_signed_cert.py`、`docker/gateway/Dockerfile` 与 `deploy/docker-compose.dev.yml`（三网隔离 + `docker-socket-proxy` `EXEC=0`）；`gateway/app/main.py` 默认装配 `DockerBackend`/代理层并注册全局异常脱敏处理器，`Settings` 新增 `host_data_dir` DooD 挂载映射。
+- **修复与实测**：同步修复 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] 两个 P2（阻断上游覆盖门户会话 Cookie、5s 就绪缓存 + 并发冷启动去重）及主要 P3；离线 `pytest` 175 通过、6 跳过 `[实测值]`，真机 `tests/test_proxy_live.py` + `tests/test_layer6_nginx_live.py` 经真实 `nginx:1.27-alpine` HTTPS 全过（含 35 MiB 上传、301 MiB 413、SSE 刷屏强断槽位归零与 `/login` 429）`[实测值]`；`openharness-gateway:dev` 镜像构建与 `uvloop` 自检通过。
+- **接力**：[[status]] 与 [[index]] 切换至第 7 层 [[07-08-回收治理与离线交付层]]；`kb.py lint` 0 死链、0 结构错误。
