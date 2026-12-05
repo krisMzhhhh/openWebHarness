@@ -1,7 +1,9 @@
 """Liveness and readiness probes.
 
 ``/healthz`` must never touch DB or Docker (avoid orchestrator flap).
-``/readyz`` runs bounded dependency checks within ``readyz_timeout_seconds``.
+``/readyz`` runs the dependency checks concurrently under a single deadline
+of ``readyz_timeout_seconds``. This module never imports ``docker``: the
+default probe lives in ``app.runtime.docker_probe`` and is injected.
 """
 
 from __future__ import annotations
@@ -9,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -18,36 +19,36 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["health"])
 
-DockerPing = Callable[[], Awaitable[None]]
+Check = Callable[[], Awaitable[None]]
 
 
-async def _default_docker_ping() -> None:
-    """Best-effort docker engine / socket-proxy ping via docker-py in a thread."""
+async def _run_checks(checks: dict[str, Check], timeout: float) -> dict[str, str | None]:
+    """Run every check concurrently under one deadline.
 
-    def _ping() -> None:
-        import docker  # local import: Layer 1 has no RuntimeBackend yet
+    Returns a failure reason per check, or ``None`` when it passed. A check
+    still running at the deadline is reported as ``TimeoutError``; asyncio
+    cannot cancel the thread behind a blocking call, so probes must bound
+    themselves too (see ``DockerProbe``).
+    """
+    reasons: dict[str, str | None] = {}
 
-        client = docker.from_env()
+    async def run(name: str, check: Check) -> None:
         try:
-            if not client.ping():
-                raise RuntimeError("docker ping returned false")
-        finally:
-            client.close()
+            await check()
+            reasons[name] = None
+        except Exception as exc:  # noqa: BLE001 — readiness aggregates failures
+            logger.warning("readyz check %s failed: %s: %s", name, type(exc).__name__, exc)
+            reasons[name] = type(exc).__name__
 
-    await asyncio.to_thread(_ping)
-
-
-async def _check_with_timeout(
-    name: str,
-    coro_factory: Callable[[], Awaitable[Any]],
-    timeout: float,
-) -> str | None:
     try:
-        await asyncio.wait_for(coro_factory(), timeout=timeout)
-        return None
-    except Exception as exc:  # noqa: BLE001 — readiness aggregates failures
-        logger.warning("readyz check %s failed: %s", name, exc)
-        return f"{name}: {exc.__class__.__name__}"
+        async with asyncio.timeout(timeout):
+            await asyncio.gather(*(run(name, check) for name, check in checks.items()))
+    except TimeoutError:
+        for name in checks:
+            if name not in reasons:
+                logger.warning("readyz check %s timed out after %.1fs", name, timeout)
+                reasons[name] = "TimeoutError"
+    return reasons
 
 
 @router.get("/healthz")
@@ -59,39 +60,25 @@ async def healthz() -> dict[str, str]:
 @router.get("/readyz")
 async def readyz(request: Request) -> JSONResponse:
     """Bounded readiness: DB readable + Docker engine reachable."""
-    settings = request.app.state.settings
-    timeout = settings.readyz_timeout_seconds
-    database = getattr(request.app.state, "database", None)
-    docker_ping: DockerPing = getattr(
-        request.app.state,
-        "docker_ping",
-        _default_docker_ping,
-    )
+    state = request.app.state
+    reasons: dict[str, str | None] = {}
+    checks: dict[str, Check] = {}
 
-    checks: dict[str, str] = {}
-    failures: list[str] = []
-
+    database = getattr(state, "database", None)
     if database is None:
-        failures.append("database: not_initialized")
-        checks["database"] = "fail"
+        reasons["database"] = "not_configured"
     else:
-        err = await _check_with_timeout("database", database.ping, timeout)
-        if err:
-            failures.append(err)
-            checks["database"] = "fail"
-        else:
-            checks["database"] = "ok"
+        checks["database"] = database.ping
 
-    err = await _check_with_timeout("docker", docker_ping, timeout)
-    if err:
-        failures.append(err)
-        checks["docker"] = "fail"
+    docker_ping = getattr(state, "docker_ping", None)
+    if docker_ping is None:
+        reasons["docker"] = "not_configured"
     else:
-        checks["docker"] = "ok"
+        checks["docker"] = docker_ping
 
-    if failures:
-        return JSONResponse(
-            status_code=503,
-            content={"status": "not_ready", "checks": checks},
-        )
-    return JSONResponse(content={"status": "ready", "checks": checks})
+    reasons.update(await _run_checks(checks, state.settings.readyz_timeout_seconds))
+
+    outcome = {name: "ok" if reason is None else "fail" for name, reason in reasons.items()}
+    if any(reason is not None for reason in reasons.values()):
+        return JSONResponse(status_code=503, content={"status": "not_ready", "checks": outcome})
+    return JSONResponse(content={"status": "ready", "checks": outcome})

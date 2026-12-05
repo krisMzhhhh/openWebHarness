@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from app.config import Settings, get_settings
 from app.db.database import Database, create_database, init_db
 from app.routes import health
-from app.routes.health import _default_docker_ping
+from app.runtime.docker_probe import DockerProbe
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ def create_app(
     database: Database | None = None,
     docker_ping: Callable[[], Awaitable[None]] | None = None,
 ) -> FastAPI:
-    """Application factory (tests inject memory DB / fake docker ping)."""
+    """Application factory (tests inject a temp DB / fake docker ping)."""
 
     cfg = settings or get_settings()
     owns_database = database is None
@@ -42,8 +42,6 @@ def create_app(
         await db.create_all()
         init_db(db)
         app.state.database = db
-        app.state.settings = cfg
-        app.state.docker_ping = docker_ping or _default_docker_ping
         logger.info(
             "gateway ready data_dir=%s max_body_mb=%s cookie_secure=%s",
             cfg.data_dir,
@@ -62,5 +60,9 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = cfg
+    # Tests inject a fake; Layer 4 will inject the RuntimeBackend's probe.
+    app.state.docker_ping = docker_ping or DockerProbe(
+        call_timeout=cfg.readyz_timeout_seconds
+    )
     app.include_router(health.router)
     return app
