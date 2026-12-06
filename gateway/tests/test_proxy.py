@@ -1382,3 +1382,46 @@ def test_ws_upstream_oversize_reports_1009_and_rehandshake_backend_error_503(
                 pass
         assert denied.value.status_code == 503
         assert store.in_flight("alice") == 0
+
+
+@pytest.mark.asyncio
+async def test_upstream_connection_error_returns_502_and_logs_redacted_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with socket.socket() as closed_sock:
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+    endpoint = Endpoint("127.0.0.1", closed_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.running["alice"] = endpoint
+    runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=tok-secret\n"
+
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
+    app = create_app(
+        _settings(tmp_path),
+        database=db,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=InMemoryStateStore(),
+        preset_injector=FakeInjector(),
+    )
+    app.state.handshake._cache[("alice", endpoint.authority, "testserver", "http")] = (
+        "dsh-auth-sid=cookie-secret"
+    )
+    caplog.set_level(logging.WARNING, logger="app.proxy.http_proxy")
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await _login(client, "alice")
+                response = await client.get("/u/alice/down?token=query-secret")
+                assert response.status_code == 502
+                assert response.json() == {"detail": "upstream unavailable"}
+    finally:
+        await db.dispose()
+
+    assert "upstream HTTP error user=alice method=GET exc=ConnectError" in caplog.text
+    assert "cookie-secret" not in caplog.text
+    assert "query-secret" not in caplog.text
+    assert "tok-secret" not in caplog.text

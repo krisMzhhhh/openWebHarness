@@ -836,6 +836,89 @@ async def test_a_stop_makes_readiness_answer_no_at_once_and_a_launch_waits_for_i
     assert again.port != first.port
 
 
+async def test_overlapping_stops_keep_readiness_off_until_the_last_stop_ends(
+    tmp_path: Path,
+) -> None:
+    rig = make_rig(tmp_path)
+    await rig.launch("alice")
+    entered, release, hold = _hold()
+    rig.engine.hooks["containers.get"] = hold
+    stop1 = asyncio.create_task(rig.backend.stop("alice"))
+    await asyncio.to_thread(entered.wait, 5)
+
+    stop2 = asyncio.create_task(rig.backend.stop("alice"))
+    await asyncio.sleep(0.02)
+    stop2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop2
+
+    # The cancelled second stop must not drop the gate while the first still runs.
+    assert await rig.backend.get_ready_endpoint("alice") is None
+    release.set()
+    await asyncio.wait_for(stop1, 5)
+    assert rig.engine.store["dsh-user-alice"].status == "exited"
+
+
+async def test_readiness_probe_racing_a_stop_does_not_repopulate_ready_cache(
+    tmp_path: Path,
+) -> None:
+    rig = make_rig(tmp_path)
+    await rig.launch("alice")
+    rig.backend.invalidate_ready("alice")
+
+    probe_entered = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def slow_readiness(_endpoint: Endpoint) -> bool:
+        probe_entered.set()
+        await probe_release.wait()
+        return True
+
+    rig.backend._readiness = slow_readiness  # type: ignore[method-assign]
+    check = asyncio.create_task(rig.backend.get_ready_endpoint("alice"))
+    await asyncio.wait_for(probe_entered.wait(), 5)
+
+    stop_entered, stop_release, hold = _hold()
+    rig.engine.hooks["containers.get"] = hold
+    stop = asyncio.create_task(rig.backend.stop("alice"))
+    await asyncio.to_thread(stop_entered.wait, 5)
+
+    probe_release.set()
+    assert await asyncio.wait_for(check, 5) is None
+    assert "alice" not in rig.backend._ready_cache
+    stop_release.set()
+    await asyncio.wait_for(stop, 5)
+
+
+async def test_stale_readiness_probe_does_not_repopulate_cache_after_stop_completes(
+    tmp_path: Path,
+) -> None:
+    rig = make_rig(tmp_path)
+    await rig.launch("alice")
+    rig.backend.invalidate_ready("alice")
+
+    probe_entered = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def slow_readiness(_endpoint: Endpoint) -> bool:
+        probe_entered.set()
+        await probe_release.wait()
+        return True
+
+    rig.backend._readiness = slow_readiness  # type: ignore[method-assign]
+    check = asyncio.create_task(rig.backend.get_ready_endpoint("alice"))
+    await asyncio.wait_for(probe_entered.wait(), 5)
+
+    await asyncio.wait_for(rig.backend.stop("alice"), 5)
+    assert rig.backend._stopping == {}
+    assert rig.engine.store["dsh-user-alice"].status == "exited"
+
+    probe_release.set()
+    assert await asyncio.wait_for(check, 5) is None
+    assert "alice" not in rig.backend._ready_cache
+    assert await rig.backend.get_ready_endpoint("alice") is None
+
+
 # --- logs, stop, remove, listing ------------------------------------------------
 
 

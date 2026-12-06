@@ -363,7 +363,11 @@ async def update_user(user_id: str, request: Request) -> Response:
         target=info.username,
         detail="fields=" + ",".join(sorted(changes)),
     )
-    container = await _sleep_after_role_change(request.app, user_id, admin.user_id)
+    container = (
+        await _sleep_after_role_change(request.app, user_id, admin.user_id)
+        if "role" in changes
+        else "none"
+    )
     return JSONResponse({"user": _user_payload(info), "container": container}, headers=_NO_STORE)
 
 

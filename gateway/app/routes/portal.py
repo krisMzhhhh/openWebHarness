@@ -93,14 +93,14 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
     pending = launches.get(identity.user_id)
     if pending is None or pending.done():
         store: StateStore | None = getattr(app.state, "state_store", None)
-        if store is not None:
-            # A launch runs before its request holds an in-flight slot. Stamp
-            # the arrival as activity now, so the reaper does not put to sleep
-            # the very container this request is waking.
-            await store.touch(identity.user_id)
 
         async def _render_and_launch() -> Endpoint:
             try:
+                if store is not None:
+                    # A launch runs before its request holds an in-flight slot.
+                    # Stamp the arrival inside the single-flight task so no
+                    # await sits between checking ``launches`` and storing it.
+                    await store.touch(identity.user_id)
                 spec = await asyncio.to_thread(injector.render, identity.role)
                 endpoint = await runtime.ensure_running(
                     identity.user_id, role=identity.role, spec=spec

@@ -16,6 +16,7 @@ Contracts enforced here:
 from __future__ import annotations
 
 import asyncio
+import logging
 from codecs import BOM_UTF8
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from urllib.parse import quote, unquote_plus, urljoin, urlsplit
@@ -31,6 +32,8 @@ from starlette.types import Receive, Scope, Send
 from app.config import Settings
 from app.proxy.handshake import HandshakeError, HandshakeManager
 from app.runtime.base import BackendError, Endpoint, StateStore
+
+logger = logging.getLogger(__name__)
 
 SSE_QUEUE_MAXSIZE = 64  # [上游锁定值]
 SSE_KEEPALIVE_SECONDS = 15.0  # [上游锁定值]
@@ -539,7 +542,7 @@ class HttpProxy:
             return None, JSONResponse({"detail": "payload too large"}, status_code=413)
         except _ClientAborted:
             return None, Response(status_code=499)
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
             if abort_state:
                 reason = abort_state[-1]
                 if reason == "too_large":
@@ -547,6 +550,12 @@ class HttpProxy:
                 if reason == "client_aborted":
                     return None, Response(status_code=499)
             self._handshake.invalidate_runtime_ready(user_id)
+            logger.warning(
+                "upstream HTTP error user=%s method=%s exc=%s",
+                user_id,
+                method,
+                type(exc).__name__,
+            )
             return None, JSONResponse(
                 {"detail": "upstream unavailable"}, status_code=502, headers=_NO_STORE
             )

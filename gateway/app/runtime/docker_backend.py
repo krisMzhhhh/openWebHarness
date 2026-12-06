@@ -234,8 +234,10 @@ class DockerBackend(RuntimeBackend):
         self._locks: dict[str, asyncio.Lock] = {}
         self._launches: dict[str, asyncio.Task[Endpoint]] = {}
         self._ready_cache: dict[str, tuple[Endpoint, float]] = {}
-        # Users whose stop has begun and not ended; see the class docstring.
-        self._stopping: set[str] = set()
+        self._ready_epoch: dict[str, int] = {}
+        # Users whose stop has begun and not ended; reference-counted so
+        # overlapping stops never drop the gate early.
+        self._stopping: dict[str, int] = {}
 
     # --- RuntimeBackend ----------------------------------------------------
 
@@ -260,13 +262,14 @@ class DockerBackend(RuntimeBackend):
 
     def invalidate_ready(self, user_id: str) -> None:
         self._ready_cache.pop(user_id, None)
+        self._ready_epoch[user_id] = self._ready_epoch.get(user_id, 0) + 1
 
     async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         self._check_user_id(user_id)
         if user_id in self._stopping:
             return None
         if user_id in self._launches:
-            self._ready_cache.pop(user_id, None)
+            self.invalidate_ready(user_id)
             return None
         if self._ready_cache_ttl > 0:
             cached = self._ready_cache.get(user_id)
@@ -275,9 +278,20 @@ class DockerBackend(RuntimeBackend):
                 if self._clock() < expires_at:
                     return endpoint
                 self._ready_cache.pop(user_id, None)
+        epoch = self._ready_epoch.get(user_id, 0)
         endpoint = await self.get_endpoint(user_id)
-        if endpoint is not None and user_id not in self._launches:
-            if await self._readiness(endpoint) and user_id not in self._launches:
+        if (
+            endpoint is not None
+            and self._ready_epoch.get(user_id, 0) == epoch
+            and user_id not in self._launches
+            and user_id not in self._stopping
+        ):
+            if (
+                await self._readiness(endpoint)
+                and self._ready_epoch.get(user_id, 0) == epoch
+                and user_id not in self._launches
+                and user_id not in self._stopping
+            ):
                 if self._ready_cache_ttl > 0:
                     self._ready_cache[user_id] = (endpoint, self._clock() + self._ready_cache_ttl)
                 return endpoint
@@ -300,15 +314,15 @@ class DockerBackend(RuntimeBackend):
         self._check_user_id(user_id)
         # From here until the stop ends, readiness answers "no" without an
         # engine round trip; the launch that follows waits on the user lock.
-        self._stopping.add(user_id)
+        self._stopping[user_id] = self._stopping.get(user_id, 0) + 1
         try:
-            self._ready_cache.pop(user_id, None)
+            self.invalidate_ready(user_id)
             name = container_name(user_id)
             grace = self._settings.container_stop_timeout_seconds
             await self._settle(user_id)
-            self._ready_cache.pop(user_id, None)
+            self.invalidate_ready(user_id)
             async with self._lock(user_id):
-                self._ready_cache.pop(user_id, None)
+                self.invalidate_ready(user_id)
                 attrs = await self._inspect(name)
                 if attrs is None:
                     return
@@ -325,19 +339,23 @@ class DockerBackend(RuntimeBackend):
                 except NotFoundError:
                     return
                 finally:
-                    self._ready_cache.pop(user_id, None)
+                    self.invalidate_ready(user_id)
                 logger.info("container stopped user=%s", user_id)
         finally:
-            self._stopping.discard(user_id)
+            remaining = self._stopping.get(user_id, 0) - 1
+            if remaining <= 0:
+                self._stopping.pop(user_id, None)
+            else:
+                self._stopping[user_id] = remaining
 
     async def remove(self, user_id: str) -> None:
         self._check_user_id(user_id)
-        self._ready_cache.pop(user_id, None)
+        self.invalidate_ready(user_id)
         name = container_name(user_id)
         await self._settle(user_id)
-        self._ready_cache.pop(user_id, None)
+        self.invalidate_ready(user_id)
         async with self._lock(user_id):
-            self._ready_cache.pop(user_id, None)
+            self.invalidate_ready(user_id)
             attrs = await self._inspect(name)
             if attrs is None:
                 return
@@ -345,7 +363,7 @@ class DockerBackend(RuntimeBackend):
             if _state_of(attrs) == "running":
                 raise ContainerStillRunningError(f"container for {user_id} is running; stop it first")
             await self._remove_shell(name)
-            self._ready_cache.pop(user_id, None)
+            self.invalidate_ready(user_id)
 
     async def list_managed(self) -> list[ManagedContainer]:
         def job(client: Any) -> list[ManagedContainer]:
@@ -372,7 +390,7 @@ class DockerBackend(RuntimeBackend):
     # --- launching -----------------------------------------------------------
 
     async def _launch(self, user_id: str, role: str, spec: ContainerLaunchSpec) -> Endpoint:
-        self._ready_cache.pop(user_id, None)
+        self.invalidate_ready(user_id)
         try:
             async with self._lock(user_id):
                 return await self._bring_up(user_id, role, spec)

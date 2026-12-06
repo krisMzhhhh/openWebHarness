@@ -54,7 +54,7 @@ updated: 2026-12-06
 - **根因**：测试里的假上游 `_StreamUpstream` 对握手请求回 `303` 后立刻 `writer.close()`，却没有声明 `Connection: close`。网关的 httpx 连接池把这条连接当成空闲的 keep-alive 连接，紧接着的上传请求复用了它，得到 `httpx.ReadError`。`http_proxy.py` 的 `_send_upstream` 把它映射成 `502 {"detail": "upstream unavailable"}`，而这个分支不写日志，只能靠追踪 `httpx.AsyncClient.send` 看到 `[实测值]`。httpcore 只在分配请求时检查空闲连接是否已被对端关闭，`FIN` 还没到就检查不出来。
 - **修法**：假上游的每个响应都带 `Connection: close`（它们本来都会紧跟着关闭）。真实上游不会这样：DSH `dsh-v0.2.2-rc.5` 的握手响应头是 `connection: keep-alive`、`keep-alive: timeout=5`，80 轮「握手后立即发下一个请求」0 次失败 `[实测值]`（2026-12-06）。修后 15 次运行里再没有出现 httpx 异常 `[实测值]`。
 - **写假上游的规则**：关连接就要声明 `Connection: close`，否则测到的是连接池竞争而不是网关逻辑。
-- **产品侧遗留（未修，待评估）**：DSH 空闲 `5` 秒后关闭连接，与网关连接池复用之间理论上有竞争窗口，窗口很窄；`_send_upstream` 的 `502` 分支既不写日志也不重试。可参考 Nginx `proxy_next_upstream error`：复用连接在收到任何响应字节前失败时，对幂等请求换一条连接重试一次。
+- **产品侧遗留（部分已修，余项待评估）**：DSH 空闲 `5` 秒后关闭连接 `[实测值]`，而 `httpx.Limits()` 默认 `keepalive_expiry` 同为 `5.0` 秒 `[实测值]`，两者刚好重合存在竞争窗口。已在 `gb/06` 将 `gateway/app/main.py` 默认代理客户端的 `keepalive_expiry` 设为 `3.0` 秒（严格小于 DSH 的 5 秒），并在 `gateway/app/proxy/http_proxy.py` 的 `_send_upstream` `502` 分支补了脱敏 `WARNING` 日志（只记 `user_id`、`method` 与异常类型名，不记 URL 或异常文本）。余下未做的是幂等重试：可参考 Nginx `proxy_next_upstream error`，仅在幂等请求且收到任何响应字节前连接出错时换新连接重试一次，留待评估。
 
 ## 关联
 - [[04-06-调度代理与Nginx接入层]]

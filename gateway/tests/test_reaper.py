@@ -903,6 +903,26 @@ async def test_a_request_racing_the_probe_keeps_the_container_alive(make: Make) 
     assert await h.store.last_active("alice") == h.clock.now()
 
 
+async def test_activity_arriving_during_endpoint_lookup_cancels_sleep(make: Make) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    h.clock.advance(minutes=31)
+
+    original_get_endpoint = h.runtime.get_endpoint
+
+    async def lookup_with_request(user_id: str) -> Endpoint | None:
+        h.clock.advance(seconds=1)
+        await h.store.touch(user_id)
+        return await original_get_endpoint(user_id)
+
+    h.runtime.get_endpoint = lookup_with_request  # type: ignore[method-assign]
+    assert await h.reaper.sweep() == SweepReport()
+    assert h.dsh.requests == []
+    assert h.calls("stop") == []
+    assert h.runtime.state("alice") == "running"
+
+
 async def test_a_container_this_process_never_saw_is_adopted_not_stopped(make: Make) -> None:
     h = make()
     h.runtime.add("alice")  # running since before this process, or started outside it
@@ -1538,6 +1558,30 @@ async def test_a_role_change_sleeps_an_idle_container_but_never_a_busy_one(apps:
         assert flags.json()["container"] == "none"
 
 
+async def test_updating_password_or_flags_never_sleeps_a_running_container(apps: Apps) -> None:
+    h = apps(handler=idle)
+    async with running(h.app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        await create(client, "bob", password=BOB_PASSWORD)
+        h.runtime.add("bob")
+        await h.store.touch("bob")
+        h.clock.advance(minutes=31)
+
+        for changes in (
+            {"password": "new-bob-password"},
+            {"is_admin": True},
+            {"is_disabled": True},
+        ):
+            response = await patch(client, "bob", changes)
+            assert response.status_code == 200
+            assert response.json()["container"] == "none"
+
+        assert h.calls("stop") == []
+        assert h.dsh.requests == []
+        assert h.runtime.state("bob") == "running"
+        assert await container_rows(h.app.state.audit) == []
+
+
 async def test_account_endpoints_need_a_provider_that_manages_accounts(apps: Apps) -> None:
     h = apps(auth=AdminWithoutAccounts())
     async with running(h.app) as client:
@@ -1639,7 +1683,7 @@ async def test_create_app_assembles_layer_7_and_starts_the_loop_only_when_enable
     runtime.add("alice")  # left running by the previous gateway process
 
     off = create_app(
-        settings(tmp_path),
+        settings(tmp_path, reaper_enabled=False),
         database=database,
         auth=AdminWithoutAccounts(),
         runtime=runtime,
@@ -1686,6 +1730,22 @@ async def test_create_app_assembles_layer_7_and_starts_the_loop_only_when_enable
         assert probe.closed is False
     finally:
         await client.aclose()
+
+    injected_probe = SessionProbe(FakeCookies())
+    borrowed = create_app(
+        settings(tmp_path, reaper_enabled=False),
+        database=database,
+        auth=AdminWithoutAccounts(),
+        runtime=runtime,
+        state_store=store,
+        session_probe=injected_probe,
+    )
+    try:
+        async with borrowed.router.lifespan_context(borrowed):
+            pass
+        assert injected_probe.closed is False
+    finally:
+        await injected_probe.aclose()
 
 
 def test_the_shared_probe_takes_the_public_scheme(tmp_path: Path) -> None:

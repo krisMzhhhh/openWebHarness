@@ -270,6 +270,9 @@ class Reaper:
         endpoint = await self._runtime.get_endpoint(user_id)
         if endpoint is None:
             return  # it stopped on its own between listing and now
+        idle = await self._tracker.idle_for(user_id)
+        if idle is None or idle < self._idle_after or self._tracker.in_flight(user_id) > 0:
+            return
         verdict = await self._tracker.confirm_idle(user_id, endpoint)
         if not verdict.idle:
             report.skipped += 1
@@ -281,6 +284,9 @@ class Reaper:
                 user_id,
                 _KEPT_BECAUSE[verdict],
             )
+            return
+        idle = await self._tracker.idle_for(user_id)
+        if idle is None or idle < self._idle_after or self._tracker.in_flight(user_id) > 0:
             return
         await self._runtime.stop(user_id)
         await self._tracker.stopped(user_id)

@@ -164,15 +164,21 @@
         const totals = data.totals || {};
         setText("running", totals.running + " / " + data.capacity);
         setText("stopped", String(totals.stopped));
-        const activity = (data.reaper && data.reaper.activity) || {};
-        setText("skips", String(activity.probe_skips));
-        setText(
-          "skips-detail",
-          "任务运行中 " + activity.skips_busy + " · 无法确认 " + activity.skips_unknown +
-            " · 共探测 " + activity.probes + " 次"
-        );
+        const activity = data.reaper && data.reaper.activity;
+        if (activity) {
+          setText("skips", String(activity.probe_skips));
+          setText(
+            "skips-detail",
+            "任务运行中 " + activity.skips_busy + " · 无法确认 " + activity.skips_unknown +
+              " · 共探测 " + activity.probes + " 次"
+          );
+        } else {
+          setText("skips", "—");
+          setText("skips-detail", "");
+        }
         if (!data.reaper) {
           setText("reaper", "未装配");
+          setText("reaper-detail", "");
         } else if (data.reaper.error) {
           setText("reaper", "异常退出");
           setText("reaper-detail", data.reaper.error + " · 重启网关前不会回收任何容器");
@@ -200,7 +206,7 @@
               time(item.last_active),
               duration(item.idle_seconds),
               String(item.in_flight),
-              probe ? PROBE[probe.verdict] + " · " + time(probe.at) : "—",
+              probe ? (PROBE[probe.verdict] || probe.verdict) + " · " + time(probe.at) : "—",
               time(item.created_at),
               time(item.finished_at)
             ];
@@ -224,23 +230,30 @@
       }
 
       async function refresh() {
+        let redirecting = false;
         try {
           const results = await Promise.all([
             getJson("/api/admin/overview"),
             getJson("/api/admin/audit?limit=50")
           ]);
-          if (results[0] === null || results[1] === null) return;
+          if (results[0] === null || results[1] === null) {
+            redirecting = true;
+            return;
+          }
           renderOverview(results[0]);
           renderAudit(results[1]);
           toggle("error", false);
+          setText("meta", "更新于 " + new Date().toLocaleTimeString() + " · 每 10 秒自动刷新");
         } catch (_err) {
           toggle("error", true);
+        } finally {
+          if (!redirecting) {
+            setTimeout(refresh, REFRESH_MS);
+          }
         }
-        setText("meta", "更新于 " + new Date().toLocaleTimeString() + " · 每 10 秒自动刷新");
       }
 
       refresh();
-      setInterval(refresh, REFRESH_MS);
     })();
   </script>
 </body>

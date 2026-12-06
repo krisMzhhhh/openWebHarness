@@ -1,8 +1,9 @@
 """FastAPI entry — settings, SQLite, health probes, and the auth / runtime slots.
 
-Run locally (from ``gateway/``)::
+Run locally (from ``gateway/``; ``--timeout-graceful-shutdown`` prevents
+Windows Proactor ``wait_closed()`` hangs on aborted SSE streams)::
 
-    uv run uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080
+    uv run uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080 --timeout-graceful-shutdown 5
 """
 
 from __future__ import annotations
@@ -113,13 +114,15 @@ def create_app(
         trust_env=False,
         follow_redirects=False,
         timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
-        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
+        # Strictly below DSH's measured 5s keep-alive so idle pooled sockets close locally first.
+        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50, keepalive_expiry=3.0),
     )
     user_launches: dict[str, asyncio.Task[Endpoint]] = {}
     handshake = HandshakeManager(resolved_runtime, proxy_client)
     # The reaper's probe shares the proxy's cookie cache. A background probe
     # has no browser scheme to forward, so it presents the configured public
     # one, exactly as the proxy does on behalf of a browser.
+    owns_probe = session_probe is None
     probe = session_probe or SessionProbe(
         handshake,
         proto=effective_proto(cfg, {}),
@@ -177,7 +180,8 @@ def create_app(
             if owns_proxy_client:
                 await proxy_client.aclose()
             await resolved_runtime.aclose()
-            await probe.aclose()
+            if owns_probe:
+                await probe.aclose()
             if owns_database:
                 await db.dispose()
 
