@@ -12,6 +12,7 @@ import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import datetime
 
 _LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 
@@ -40,6 +41,54 @@ class AuthProvider(ABC):
     @abstractmethod
     async def get_identity(self, user_id: str) -> UserIdentity | None:
         """Resolve a session's ``user_id`` to a current principal."""
+
+
+@dataclass(frozen=True, slots=True)
+class UserInfo:
+    """An account as the admin API lists it. No password hash, no row ids."""
+
+    user_id: str
+    username: str
+    role: str
+    is_admin: bool
+    is_disabled: bool
+    created_at: datetime | None = None
+    last_login_at: datetime | None = None
+
+
+class UsernameTakenError(ValueError):
+    """``create_user`` was asked for a username that already exists."""
+
+
+class UserAdminProvider(ABC):
+    """Optional ``AuthProvider`` extension: local account administration.
+
+    ``routes/admin.py`` manages accounts through this slot only. A provider
+    backed by a company directory (SSO, a trusted header) leaves it out, and
+    the account endpoints then answer ``404``.
+    """
+
+    @abstractmethod
+    async def list_users(self) -> list[UserInfo]:
+        """Every account, ordered by username."""
+
+    @abstractmethod
+    async def create_user(
+        self, *, username: str, password: str, role: str, is_admin: bool = False
+    ) -> UserIdentity:
+        """Insert an account. Raises ``UsernameTakenError`` when the name is taken."""
+
+    @abstractmethod
+    async def update_user(
+        self,
+        user_id: str,
+        *,
+        role: str | None = None,
+        is_admin: bool | None = None,
+        is_disabled: bool | None = None,
+        password: str | None = None,
+    ) -> UserInfo | None:
+        """Change the given fields of an account; ``None`` when ``user_id`` is unknown."""
 
 
 def is_dns1123_label(value: str, *, max_len: int = 59) -> bool:

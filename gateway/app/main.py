@@ -21,20 +21,24 @@ from fastapi.responses import JSONResponse, Response
 from app.auth.base import AuthProvider
 from app.auth.local_db import LocalDBAuth
 from app.auth.session import SameOriginMiddleware, SessionStore
+from app.audit import AuditStore
 from app.config import Settings, get_settings
 from app.db.database import Database, create_database, init_db
 from app.presets.injector import PresetInjector
 from app.presets.manager import PresetManager
 from app.proxy.handshake import HandshakeManager
-from app.proxy.http_proxy import SSE_KEEPALIVE_SECONDS, HttpProxy
+from app.proxy.http_proxy import SSE_KEEPALIVE_SECONDS, HttpProxy, effective_proto
 from app.proxy.ws_proxy import WsProxy
+from app.routes import admin as admin_routes
 from app.routes import auth as auth_routes
 from app.routes import health
 from app.routes import portal as portal_routes
 from app.routes import proxy as proxy_routes
+from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import Endpoint, InMemoryStateStore, RuntimeBackend, StateStore
 from app.runtime.docker_backend import DockerBackend
 from app.runtime.docker_probe import DockerProbe
+from app.runtime.reaper import Reaper
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +71,10 @@ def create_app(
     preset_injector: PresetInjector | None = None,
     proxy_http_client: httpx.AsyncClient | None = None,
     sse_keepalive_seconds: float = SSE_KEEPALIVE_SECONDS,
+    audit: AuditStore | None = None,
+    session_probe: SessionProbe | None = None,
+    activity: ActivityTracker | None = None,
+    reaper: Reaper | None = None,
 ) -> FastAPI:
     """Application factory.
 
@@ -76,6 +84,11 @@ def create_app(
 
     A ``runtime`` backend brings its own ``/readyz`` probe; an explicit
     ``docker_ping`` still wins, and with neither a standalone probe is used.
+
+    Layer 7 is assembled the same way: ``SessionProbe`` (sharing the proxy's
+    handshake cookies), ``ActivityTracker``, ``AuditStore`` and ``Reaper``,
+    all on ``app.state`` before the lifespan runs. Only the loop's start waits
+    for the lifespan, and only when ``REAPER_ENABLED`` is on.
     """
 
     cfg = settings or get_settings()
@@ -103,6 +116,25 @@ def create_app(
         limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
     )
     user_launches: dict[str, asyncio.Task[Endpoint]] = {}
+    handshake = HandshakeManager(resolved_runtime, proxy_client)
+    # The reaper's probe shares the proxy's cookie cache. A background probe
+    # has no browser scheme to forward, so it presents the configured public
+    # one, exactly as the proxy does on behalf of a browser.
+    probe = session_probe or SessionProbe(
+        handshake,
+        proto=effective_proto(cfg, {}),
+        timeout=cfg.session_probe_timeout_seconds,
+    )
+    tracker = activity if activity is not None else ActivityTracker(store, probe)
+    # With a database handed in the audit trail exists at once. Otherwise the
+    # lifespan opens one and attaches it to the reaper it finds without.
+    resolved_audit = audit if audit is not None else (
+        AuditStore(database) if database is not None else None
+    )
+    owns_reaper = reaper is None
+    resolved_reaper = reaper if reaper is not None else Reaper(
+        resolved_runtime, tracker, cfg, audit=resolved_audit
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -114,6 +146,10 @@ def create_app(
         await db.create_all()
         init_db(db)
         app.state.database = db
+        if resolved_audit is None:
+            app.state.audit = AuditStore(db)
+            if owns_reaper:
+                resolved_reaper.attach_audit(app.state.audit)
         if injected_auth is None:
             local = LocalDBAuth(db, cfg)
             await local.warmup()
@@ -127,9 +163,13 @@ def create_app(
             cfg.max_body_mb,
             cfg.cookie_secure,
         )
+        if cfg.reaper_enabled:
+            resolved_reaper.start()
         try:
             yield
         finally:
+            # First, so the reaper cannot begin a stop while the runtime closes.
+            await resolved_reaper.aclose()
             for task in list(user_launches.values()):
                 task.cancel()
             if user_launches:
@@ -137,6 +177,7 @@ def create_app(
             if owns_proxy_client:
                 await proxy_client.aclose()
             await resolved_runtime.aclose()
+            await probe.aclose()
             if owns_database:
                 await db.dispose()
 
@@ -152,8 +193,11 @@ def create_app(
     app.state.state_store = store
     app.state.preset_injector = injector
     app.state.user_launches = user_launches
-    handshake = HandshakeManager(resolved_runtime, proxy_client)
     app.state.handshake = handshake
+    app.state.session_probe = probe
+    app.state.activity = tracker
+    app.state.audit = resolved_audit
+    app.state.reaper = resolved_reaper
     app.state.http_proxy = HttpProxy(
         cfg,
         handshake,
@@ -191,4 +235,5 @@ def create_app(
     app.include_router(auth_routes.router)
     app.include_router(portal_routes.router)
     app.include_router(proxy_routes.router)
+    app.include_router(admin_routes.router)
     return app

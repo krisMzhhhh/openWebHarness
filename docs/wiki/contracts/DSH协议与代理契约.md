@@ -16,7 +16,8 @@ code_paths:
   - gateway/app/proxy/handshake.py
   - gateway/app/proxy/http_proxy.py
   - gateway/app/proxy/ws_proxy.py
-updated: 2026-12-05
+  - gateway/tests/test_reaper_live.py
+updated: 2026-12-06
 ---
 
 # DSH 协议与代理契约
@@ -33,20 +34,29 @@ updated: 2026-12-05
 - **日志抓取**：扫描容器尾部最多 `2000` 行日志 `[上游默认配置]`，按正则 `dsh web:\s+(?P<url>https?://\S+)` 提取**最后一条**匹配中的 `?token=`（防重启命中旧凭证）。
 - **Cookie 换取与隔离**：服务端发起 `GET /?token=...`（禁止自动重定向），提取响应 `Set-Cookie` 中的 `dsh-auth-*` 键值对缓存，并仅由网关注入上游；**浏览器永不接触 launch token 与上游 Cookie**。
 - **401 自动重握**：上游返回 `401` 且命中了旧缓存时，清缓存强制重握并重放一次请求。
+- **握手即激活，之后不验 Cookie**：一次成功的 `GET /?token=` 之后，DSH 对**不带 Cookie** 的 `GET /` 与 `POST /api/session/list` 同样放行，只有携带错误的 `dsh-auth-*` 才返回 `401` `[实测值]`（2026-12-05，`dsh-v0.2.2-rc.5`）。所以容器端口本身就是鉴权边界：网关注入 Cookie 是为了激活与兼容上游，不是为了挡人。§1 的「未握手前 `/` 恒 `401`」只描述激活之前的状态，详见 [[PIT-005-DSH握手激活后免Cookie放行]]。
 - **握手端点不受 Host 白名单约束**：`GET /?token=` 对任意 `Host`（包括未信任的 `evil.example`）都返回 `303` 并下发 Cookie `[实测值]`（2026-12-05）。`--trusted-host` 保护的是鉴权后的路由，不保护 launch token 换 Cookie 这一步，所以容器端口必须只在回环地址或容器网络内可达。
 
 ## 3. 代理透传三大铁律
 1. **原始 Query 字节级保真**：DSH 合并模块请求形如 `plugins/??@deepseek-ai/dsh-client-modules/client.js`，必须原样按字节透传（仅按 `&` 切分剥离 `token=`），**严禁经过 `parse_qsl`/`urlencode` 重编码**，否则 `?` 变 `%3F` 导致 404 白屏 `[上游源码核实]`。
 2. **HTTP 与 WS 双 Authority 握手**：DSH 将 `dsh-auth-*` Cookie 与握手时的 `Host` 绑定，而 `websockets.connect` 会以拨号地址作为 `Host`；因此 HTTP 通道按浏览器 `Host` 握手缓存，WS 通道（如 `/api/remote.mux`）必须按容器拨号地址 `<ip>:<port>` 单独握手缓存，且不向上游透传 `Origin`（同源校验在网关入口完成）`[上游源码核实]`。`docker_network` 模式下拨号地址是容器名 `dsh-user-<uid>:3080`：DSH 自动信任自身监听 IP 但不信任容器名，调度层启动时须把容器名写入 `DSH_TRUSTED_HOSTS`（不支持 CIDR），否则 WS 握手 `403` `[实测值]`（2026-12-05）。
 3. **Host/Origin 协议围栏**：HTTPS 场景下必须透传 `X-Forwarded-Proto: https` 与 `Host`，否则页面能打开但所有 `/api` 与 `remote.mux` 返回 `403` `[上游源码核实]`。
+4. **JSON 接口必须带 `Content-Type: application/json`**：`POST /api/session/list` 缺省该头时，已激活的容器返回 `415`；未激活时先返回 `401`（鉴权先于请求体校验）`[实测值]`（2026-12-05）。网关的探测请求自己带头；浏览器经代理的请求原样透传。
 
 ## 4. SSE 保活与防误杀忙闲探测
 - **SSE 流式保活**：读超时设 `read=None`；对无 `Content-Length` 的 `text/event-stream` 走上限 `64` 块 `[上游锁定值]` 的有界队列，每 `15` 秒 `[上游锁定值]` 补发 `: keepalive\n\n` 注释帧。
-- **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`（超时 `5` 秒 `[上游默认配置]`；2026-12-04 实测确认省略 `_request` 仍返 HTTP `200`，但包络内 `result.ok: false` 报 `gateway/arguments-invalid: missing "_request"` `[实测值]`，详见 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]）。返回 `running: true` 或 `result.ok !== true` / 探测异常 / 格式未知时一律按“忙”跳过（Fail-Closed）。
+- **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`。2026-12-04 实测确认省略 `_request` 仍返 HTTP `200`，但包络内 `result.ok: false` 报 `gateway/arguments-invalid: missing "_request"` `[实测值]`，详见 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]。
+  - **判定（Fail-Closed）**：`result.ok` 严格为 `true`、`value.items` 为列表、且每个会话的 `running` 都是布尔值，才算读到了答案。任一 `running: true` 为「忙」；其余一切（超时、报错、非 `200`、结构不认识）都是「未知」。忙与未知一律跳过本轮休眠。实现是 `gateway/app/runtime/activity.py` 的 `parse_session_list`。
+  - **探测通道没有浏览器 `Host`**：与 WS 通道一致，用容器拨号地址作 `Host` 握手并请求，`X-Forwarded-Proto` 取网关对外 scheme（`PUBLIC_ORIGIN` → `COOKIE_SECURE` → `http`）。`docker_network` 模式下拨号地址就是容器名 `dsh-user-<uid>:3080`，已在 Docker 网络内用网关自身的 `SessionProbe` + `HandshakeManager` 实测返回空闲，约 `0.04` 秒 `[实测值]`（2026-12-05，Docker Desktop / Windows）。各 `Host` / `X-Forwarded-*` 组合下该接口均未被 Host 白名单拦截 `[实测值]`。
+  - **预算**：`SESSION_PROBE_TIMEOUT_SECONDS=5` `[上游默认配置]` 覆盖「读日志取令牌 + 握手 + POST」整体，不只是 POST；超时按未知处理。首次探测约 `0.03` 秒，Cookie 命中缓存后低于 `1` 毫秒 `[实测值]`（2026-12-05）。
+  - **`401`**：丢弃该缓存项，本轮按未知跳过，下一轮巡检重新握手。
+  - **尚未实测**：真实智能体长任务运行时该接口返回 `running: true` 的端到端场景（需要内网模型网关），目前只有 2026-12-04 实测的包络形状与据此编写的离线单测 `[待实测]`。
 
 ## 关联笔记
 - [[单Worker防阻塞与背压铁律]]
 - [[ADR-002-采用前缀路由与双插槽解耦]]
 - [[PIT-001-上游已知高危暗坑汇总]]
 - [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]
+- [[PIT-005-DSH握手激活后免Cookie放行]]
 - [[04-06-调度代理与Nginx接入层]]
+- [[07-08-回收治理与离线交付层]]

@@ -75,10 +75,12 @@ updated: 2026-12-05
 - **必配项**：启用内网自签 HTTPS `[规划配置值]`（网关配 `COOKIE_SECURE=true`）、`client_max_body_size 300m`（与网关 `MAX_BODY_MB=300` 对齐）、WS `proxy_read_timeout 3600s` `[规划配置值]`、SSE `proxy_buffering off` 与 `gzip off`、`/login` `30` 次/分限流（`burst=10 -> 429`）`[规划配置值]`、透传 `X-Forwarded-Proto` 与 `Host $http_host`，且 `/u/` 的 `proxy_pass http://openharness_gateway;` **严禁**尾斜杠以免破坏 `plugins/??...`。
 - **装配与 DooD 要点**：`create_app()` 在 `runtime=None` 时自动装配 `DockerBackend`（复用 `DockerProbe`）、`HandshakeManager`、`HttpProxy`、`WsProxy` 与全局异常脱敏处理器（`redact_secrets`）；`Settings.host_data_dir` 支持容器化网关通过 `docker-socket-proxy`（`EXEC=0`）向宿主机映射 `DATA_DIR` 下预设与补丁挂载路径；`deploy/docker-compose.dev.yml` 隔离 `edge`、`docker_ctl`（`internal: true`）与 `openharness` 三网。
 - **过关标准**：经 Nginx HTTPS 原生 DSH 全功能无 `403`/`404`；`> 32 MiB`（`35 MiB`）上传通过、`301 MiB` 报 `413`；高速刷屏强关页面内存平稳回落且槽位归零（已在 `test_layer6_nginx_live.py` 实测通过 `[实测值]`）。
+- **真机测试的两个时序坑（2026-12-06 在 `gb/06` 修复）**：Windows 上 SSE 洪峰强断会让 uvicorn 关闭挂死，测试里的假上游还会与连接池复用竞争造成偶发 `502`；修后 15 次运行全部通过 `[实测值]`。写新的真机测试前先看 [[PIT-006-第6层Nginx真机测试的关闭挂死与假上游竞争]]。
 
 ## 关联笔记
 - [[DSH协议与代理契约]]
 - [[单Worker防阻塞与背压铁律]]
 - [[PIT-001-上游已知高危暗坑汇总]]
 - [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]
+- [[PIT-006-第6层Nginx真机测试的关闭挂死与假上游竞争]]
 - [[07-08-回收治理与离线交付层]]

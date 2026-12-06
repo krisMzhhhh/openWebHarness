@@ -5,14 +5,27 @@ One rule lives here: a test that builds a ``Database`` disposes it before it end
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import pytest
 from sqlalchemy import event
 
+from app.config import Settings
 from app.db import database as database_module
 from app.db.database import Database
+
+# Tests must not depend on a developer's gateway/.env (PUBLIC_ORIGIN,
+# BOOTSTRAP_ADMIN_*, ...), which Settings would otherwise pick up silently from
+# the working directory. No env file for the whole run; a test that wants one
+# passes ``_env_file=...`` explicitly.
+Settings.model_config["env_file"] = None
+
+# The background Reaper lists containers the moment an app starts. Tests drive
+# it explicitly (tests/test_reaper.py); every other test gets an app whose
+# lifespan leaves the loop off, so no unit test ever touches a real engine.
+os.environ.setdefault("REAPER_ENABLED", "false")
 
 # Databases built by tests (or by an app lifespan) whose engine is still undisposed.
 _live: list[Database] = []

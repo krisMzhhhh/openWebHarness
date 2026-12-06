@@ -33,6 +33,7 @@ packages = ["app"]
 "app/templates/login.html" = "app/templates/login.html"
 "app/templates/launching.html" = "app/templates/launching.html"
 "app/templates/error.html" = "app/templates/error.html"
+"app/templates/admin_readonly.html" = "app/templates/admin_readonly.html"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

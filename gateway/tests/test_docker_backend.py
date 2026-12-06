@@ -803,6 +803,39 @@ async def test_stop_waits_for_a_launch_that_is_still_in_flight(tmp_path: Path) -
     assert rig.engine.stops == [("dsh-user-alice", 10)]
 
 
+async def test_a_stop_makes_readiness_answer_no_at_once_and_a_launch_waits_for_it(
+    tmp_path: Path,
+) -> None:
+    """The reaper may stop a container at any moment; a request arriving then must not suffer."""
+    rig = make_rig(tmp_path)
+    await rig.launch("alice")
+    first = await rig.backend.get_ready_endpoint("alice")
+    assert first is not None
+    entered, release, hold = _hold()
+    rig.engine.hooks["containers.get"] = hold  # parks the stop's inspect in its thread
+    stop = asyncio.create_task(rig.backend.stop("alice"))
+    await asyncio.to_thread(entered.wait, 5)
+
+    # Not ready without asking the engine: nothing is proxied into a dying container.
+    rig.engine.calls.clear()
+    assert await rig.backend.get_ready_endpoint("alice") is None
+    assert rig.engine.operations() == []
+
+    # A launch that arrives now queues behind the stop, then wakes the same shell.
+    relaunch = asyncio.create_task(
+        rig.backend.ensure_running("alice", role="default", spec=make_spec())
+    )
+    await asyncio.sleep(0.02)
+    assert not relaunch.done()
+    release.set()
+    again = await asyncio.wait_for(relaunch, 5)
+    await asyncio.wait_for(stop, 5)
+    assert rig.engine.store["dsh-user-alice"].status == "running"
+    assert again == await rig.backend.get_ready_endpoint("alice")
+    # A fresh port, as after any start: it really went down and came back.
+    assert again.port != first.port
+
+
 # --- logs, stop, remove, listing ------------------------------------------------
 
 

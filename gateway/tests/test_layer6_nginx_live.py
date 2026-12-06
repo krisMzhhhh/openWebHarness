@@ -270,11 +270,15 @@ class _StreamUpstream:
                     total_body += len(data)
                     await reader.readexactly(2)
 
+            # Every response is followed by ``writer.close()``, so each one announces
+            # ``Connection: close``. Otherwise the gateway's HTTP client pools the connection
+            # and may hand the next request (the upload, right after the handshake) to one
+            # this server has just closed: a spurious 502.
             if target.startswith("/?token="):
                 writer.write(
                     b"HTTP/1.1 303 See Other\r\n"
                     b"Set-Cookie: dsh-auth-sid=stream-ok; Path=/\r\n"
-                    b"Location: /\r\nContent-Length: 0\r\n\r\n"
+                    b"Location: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
                 await writer.drain()
                 writer.close()
@@ -284,7 +288,7 @@ class _StreamUpstream:
                 payload = json.dumps({"bytes": total_body}).encode("utf-8")
                 writer.write(
                     f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
                     + payload
                 )
                 await writer.drain()
@@ -295,7 +299,7 @@ class _StreamUpstream:
                 writer.write(
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: text/event-stream\r\n"
-                    b"Cache-Control: no-cache\r\n\r\n"
+                    b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
                 )
                 await writer.drain()
                 self.sse_started.set()
@@ -312,7 +316,7 @@ class _StreamUpstream:
                     writer.close()
                 return
 
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             await writer.drain()
             writer.close()
 
@@ -391,6 +395,12 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
             port=8080,
             log_level="warning",
             access_log=False,
+            # Windows only (PIT-006): a peer whose FIN is followed at once by an RST, which
+            # is what Nginx sends when the client aborts the SSE flood below, can make the
+            # stdlib skip a connection's detach from the server. uvicorn would then wait in
+            # ``wait_closed()`` forever; this bound turns that into a logged error and a
+            # normal shutdown.
+            timeout_graceful_shutdown=5,
         )
     )
     serve_task = asyncio.create_task(server.serve())
@@ -576,7 +586,11 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
                 nginx_container.remove(force=True)
             except NotFound:
                 pass
+        # Bounded, so that a shutdown that does hang fails the test instead of blocking the run.
         server.should_exit = True
-        await serve_task
-        stream_upstream.stop()
-        await db.dispose()
+        try:
+            async with asyncio.timeout(30):
+                await serve_task
+        finally:
+            stream_upstream.stop()
+            await db.dispose()

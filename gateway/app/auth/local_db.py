@@ -18,13 +18,16 @@ from sqlalchemy.orm import selectinload
 
 from app.auth.base import (
     AuthProvider,
+    UserAdminProvider,
     UserIdentity,
+    UserInfo,
+    UsernameTakenError,
     disambiguate_user_id,
     sanitize_user_id,
 )
 from app.auth.passwords import PasswordHasher, build_hasher
 from app.config import Settings
-from app.db.database import Database
+from app.db.database import Database, as_utc
 from app.db.models import AuditLog, Role, User
 
 logger = logging.getLogger(__name__)
@@ -36,7 +39,7 @@ _PASSWORD_MAX = 1024
 _PASSWORD_HASH_CONCURRENCY = 4
 
 
-class LocalDBAuth(AuthProvider):
+class LocalDBAuth(AuthProvider, UserAdminProvider):
     """SQLite (or any SQLAlchemy async URL) username/password provider."""
 
     def __init__(
@@ -150,13 +153,60 @@ class LocalDBAuth(AuthProvider):
                 await session.commit()
             except IntegrityError as exc:
                 await session.rollback()
-                raise ValueError("username already exists") from exc
+                raise UsernameTakenError("username already exists") from exc
         return UserIdentity(
             user_id=user_id,
             username=username,
             role=role,
             is_admin=is_admin,
         )
+
+    async def list_users(self) -> list[UserInfo]:
+        async with self._db.session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(User).options(selectinload(User.role)).order_by(User.username)
+                )
+            ).all()
+            return [_info(row) for row in rows]
+
+    async def update_user(
+        self,
+        user_id: str,
+        *,
+        role: str | None = None,
+        is_admin: bool | None = None,
+        is_disabled: bool | None = None,
+        password: str | None = None,
+    ) -> UserInfo | None:
+        if role is not None and (not role or len(role) > _USERNAME_MAX):
+            raise ValueError("role is required")
+        if password is not None and (not password or len(password) > _PASSWORD_MAX):
+            raise ValueError("password is required")
+        # Hash off the event loop and before the transaction opens.
+        password_hash = await self._hash(password) if password is not None else None
+        async with self._db.session_factory() as session:
+            user = await session.scalar(
+                select(User).where(User.user_id == user_id).options(selectinload(User.role))
+            )
+            if user is None:
+                return None
+            if role is not None and role != user.role.name:
+                role_row = await session.scalar(select(Role).where(Role.name == role))
+                if role_row is None:
+                    role_row = Role(name=role, display_name=role, description="")
+                    session.add(role_row)
+                    await session.flush()
+                user.role_id = role_row.id
+            if is_admin is not None:
+                user.is_admin = is_admin
+            if is_disabled is not None:
+                user.is_disabled = is_disabled
+            if password_hash is not None:
+                user.password_hash = password_hash
+            await session.commit()
+            # ``user.role`` still points at the row loaded before the change.
+            return _info(user, role=role)
 
     async def bootstrap_admin(self) -> UserIdentity | None:
         """Create the first admin when both bootstrap settings are set and the table is empty."""
@@ -228,4 +278,16 @@ def _identity(user: User) -> UserIdentity:
         username=user.username,
         role=user.role.name,
         is_admin=bool(user.is_admin),
+    )
+
+
+def _info(user: User, *, role: str | None = None) -> UserInfo:
+    return UserInfo(
+        user_id=user.user_id,
+        username=user.username,
+        role=role if role is not None else user.role.name,
+        is_admin=bool(user.is_admin),
+        is_disabled=bool(user.is_disabled),
+        created_at=as_utc(user.created_at),
+        last_login_at=as_utc(user.last_login_at),
     )

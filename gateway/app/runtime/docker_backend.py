@@ -190,6 +190,11 @@ class DockerBackend(RuntimeBackend):
     additionally single-flight: concurrent ``ensure_running`` calls for the
     same user join one task, and that task outlives a cancelled caller so a
     half-started container is never left behind.
+
+    While a user's container is stopping, ``get_ready_endpoint`` reports it
+    not ready. A request arriving mid-stop (the reaper may be the one
+    stopping) then queues a launch behind the stop instead of being proxied
+    into a container that is about to exit.
     """
 
     def __init__(
@@ -229,6 +234,8 @@ class DockerBackend(RuntimeBackend):
         self._locks: dict[str, asyncio.Lock] = {}
         self._launches: dict[str, asyncio.Task[Endpoint]] = {}
         self._ready_cache: dict[str, tuple[Endpoint, float]] = {}
+        # Users whose stop has begun and not ended; see the class docstring.
+        self._stopping: set[str] = set()
 
     # --- RuntimeBackend ----------------------------------------------------
 
@@ -256,6 +263,8 @@ class DockerBackend(RuntimeBackend):
 
     async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         self._check_user_id(user_id)
+        if user_id in self._stopping:
+            return None
         if user_id in self._launches:
             self._ready_cache.pop(user_id, None)
             return None
@@ -289,31 +298,37 @@ class DockerBackend(RuntimeBackend):
 
     async def stop(self, user_id: str) -> None:
         self._check_user_id(user_id)
-        self._ready_cache.pop(user_id, None)
-        name = container_name(user_id)
-        grace = self._settings.container_stop_timeout_seconds
-        await self._settle(user_id)
-        self._ready_cache.pop(user_id, None)
-        async with self._lock(user_id):
+        # From here until the stop ends, readiness answers "no" without an
+        # engine round trip; the launch that follows waits on the user lock.
+        self._stopping.add(user_id)
+        try:
             self._ready_cache.pop(user_id, None)
-            attrs = await self._inspect(name)
-            if attrs is None:
-                return
-            _require_managed(attrs, user_id)
-            if _state_of(attrs) != "running":
-                return
-            try:
-                # The daemon gets ``grace`` seconds for SIGTERM before SIGKILL;
-                # the client waits a little longer than that.
-                await self._docker(
-                    lambda client: client.containers.get(name).stop(timeout=grace),
-                    timeout=grace + self._settings.docker_call_timeout_seconds,
-                )
-            except NotFoundError:
-                return
-            finally:
+            name = container_name(user_id)
+            grace = self._settings.container_stop_timeout_seconds
+            await self._settle(user_id)
+            self._ready_cache.pop(user_id, None)
+            async with self._lock(user_id):
                 self._ready_cache.pop(user_id, None)
-            logger.info("container stopped user=%s", user_id)
+                attrs = await self._inspect(name)
+                if attrs is None:
+                    return
+                _require_managed(attrs, user_id)
+                if _state_of(attrs) != "running":
+                    return
+                try:
+                    # The daemon gets ``grace`` seconds for SIGTERM before SIGKILL;
+                    # the client waits a little longer than that.
+                    await self._docker(
+                        lambda client: client.containers.get(name).stop(timeout=grace),
+                        timeout=grace + self._settings.docker_call_timeout_seconds,
+                    )
+                except NotFoundError:
+                    return
+                finally:
+                    self._ready_cache.pop(user_id, None)
+                logger.info("container stopped user=%s", user_id)
+        finally:
+            self._stopping.discard(user_id)
 
     async def remove(self, user_id: str) -> None:
         self._check_user_id(user_id)

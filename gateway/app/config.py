@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     stopped_remove_hours: int = Field(default=24, ge=1)  # [规划配置值]
     reaper_interval_seconds: int = Field(default=60, ge=1)  # [规划配置值]
     audit_retention_days: int = Field(default=30, ge=1)  # [规划配置值]
+    # Off = every container keeps running until it is stopped by hand. This is
+    # the degrade switch for a DSH whose session/list answer the gateway cannot
+    # parse: the reaper then never sleeps anything (Fail-Closed), and turning it
+    # off saves the probe entirely.
+    reaper_enabled: bool = Field(default=True)
+    # Bound on one POST /api/session/list, the cookie handshake included.
+    session_probe_timeout_seconds: float = Field(default=5.0, gt=0)  # [上游默认配置]
     docker_concurrency: int = Field(default=4, ge=1)  # [规划配置值]
     docker_host: str | None = Field(
         default=None,

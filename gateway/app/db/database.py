@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
@@ -42,6 +43,19 @@ class Database:
     async def ping(self) -> None:
         async with self.session_factory() as session:
             await session.execute(text("SELECT 1"))
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """Read a ``DateTime(timezone=True)`` column as aware UTC.
+
+    SQLite has no zone: ``CURRENT_TIMESTAMP`` and anything bound from Python
+    are stored as bare UTC wall-clock text and come back naive.
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def create_database(database_url: str, *, echo: bool = False) -> Database:

@@ -1,7 +1,7 @@
 """Portal landing page, container launch/status/restart APIs, and error views.
 
 Strictly decoupled: talks only to ``AuthProvider`` (via ``resolve_identity``),
-``PresetInjector``, ``RuntimeBackend``, and ``StateStore``.
+``PresetInjector``, ``RuntimeBackend``, ``StateStore`` and ``AuditStore``.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from app.auth.base import UserIdentity
+from app.audit import record_audit
 from app.presets.manager import PresetLoadError
 from app.routes.auth import resolve_identity
 from app.runtime.base import (
@@ -91,12 +92,27 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
 
     pending = launches.get(identity.user_id)
     if pending is None or pending.done():
+        store: StateStore | None = getattr(app.state, "state_store", None)
+        if store is not None:
+            # A launch runs before its request holds an in-flight slot. Stamp
+            # the arrival as activity now, so the reaper does not put to sleep
+            # the very container this request is waking.
+            await store.touch(identity.user_id)
+
         async def _render_and_launch() -> Endpoint:
             try:
                 spec = await asyncio.to_thread(injector.render, identity.role)
-                return await runtime.ensure_running(
+                endpoint = await runtime.ensure_running(
                     identity.user_id, role=identity.role, spec=spec
                 )
+                # One row per launch, not per request waiting on it.
+                await record_audit(
+                    getattr(app.state, "audit", None),
+                    actor=identity.user_id,
+                    action="container.launch",
+                    target=identity.user_id,
+                )
+                return endpoint
             finally:
                 if launches.get(identity.user_id) is asyncio.current_task():
                     del launches[identity.user_id]
@@ -194,6 +210,7 @@ async def container_restart(request: Request) -> JSONResponse:
     launches: dict[str, asyncio.Task[Endpoint]] | None = getattr(
         request.app.state, "user_launches", None
     )
+    state_store: StateStore = request.app.state.state_store
     try:
         if launches is not None:
             pending = launches.get(identity.user_id)
@@ -202,6 +219,10 @@ async def container_restart(request: Request) -> JSONResponse:
                     await asyncio.shield(pending)
                 except Exception:  # noqa: BLE001 — stop proceeds based on current runtime state
                     pass
+        # The restart is user activity, and it holds no in-flight slot while
+        # it stops the container. Stamp the clock first, or the reaper may
+        # mistake the about-to-restart container for an idle one.
+        await state_store.touch(identity.user_id)
         await runtime.stop(identity.user_id)
         if handshake is not None:
             handshake.invalidate(identity.user_id)
@@ -212,8 +233,13 @@ async def container_restart(request: Request) -> JSONResponse:
     except (BackendError, PresetLoadError) as exc:
         status_code, _title, message = map_launch_error(exc)
         return JSONResponse({"detail": message}, status_code=status_code, headers=_NO_STORE)
-    state_store: StateStore = request.app.state.state_store
     await state_store.touch(identity.user_id)
+    await record_audit(
+        getattr(request.app.state, "audit", None),
+        actor=identity.user_id,
+        action="container.restart",
+        target=identity.user_id,
+    )
     return JSONResponse(
         {
             "status": "running",
