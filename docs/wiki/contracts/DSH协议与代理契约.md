@@ -28,7 +28,7 @@ updated: 2026-12-06
 - **端口与版本锁**：DSH Web 监听 `:3080` `[上游锁定值]`，版本与基础镜像 digest 统一锁在 `docker/dsh/versions.env`（`PNPM_VERSION=11.28.5`、`node:24-trixie-slim` `[上游锁定值]`）。
 - **禁止通配符绑定**：DSH 拒绝监听 `0.0.0.0` `[上游源码核实]`，`entrypoint.sh` 须动态探测容器首个非回环 IPv4（`--network none` 诊断时回退 `127.0.0.1`），并显式传入 `--public-url` 与 `--trusted-host`。
 - **就绪探活走 `/favicon.svg`**：未握手前裸访问 `/` 恒返回 `401` `[上游契约核实]`，调度层探活必须轮询 `GET /favicon.svg`（返回 `200` 即就绪）。
-- **telemetry 枚举**：`DSH_TELEMETRY_MODE` 只接受 `FEEDBACK_ONLY` / `DISABLED`。镜像默认的 `OFF` 会让 `session-telemetry-otel` 激活失败（非致命，Web 仍就绪），调度层启动容器时须显式注入 `DISABLED` `[实测值]`（2026-12-05，详见 [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]）。
+- **telemetry 枚举**：`DSH_TELEMETRY_MODE` 只接受 `FEEDBACK_ONLY` / `DISABLED`。镜像默认的 `OFF` 会让 `session-telemetry-otel` 激活失败（非致命，Web 仍就绪），调度层启动容器时须显式注入 `DISABLED` `[实测值]`（2026-12-05，详见 [[PIT-013-Telemetry枚举非法]]）。
 
 ## 2. 服务端免密握手（Launch Token → `dsh-auth-*`）
 - **日志抓取**：扫描容器尾部最多 `2000` 行日志 `[上游默认配置]`，按正则 `dsh web:\s+(?P<url>https?://\S+)` 提取**最后一条**匹配中的 `?token=`（防重启命中旧凭证）。
@@ -45,7 +45,7 @@ updated: 2026-12-06
 
 ## 4. SSE 保活与防误杀忙闲探测
 - **SSE 流式保活**：读超时设 `read=None`；对无 `Content-Length` 的 `text/event-stream` 走上限 `64` 块 `[上游锁定值]` 的有界队列，每 `15` 秒 `[上游锁定值]` 补发 `: keepalive\n\n` 注释帧。
-- **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`。2026-12-04 实测确认省略 `_request` 仍返 HTTP `200`，但包络内 `result.ok: false` 报 `gateway/arguments-invalid: missing "_request"` `[实测值]`，详见 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]。
+- **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`。2026-12-04 实测确认省略 `_request` 仍返 HTTP `200`，但包络内 `result.ok: false` 报 `gateway/arguments-invalid: missing "_request"` `[实测值]`，详见 [[PIT-011-session-list缺request仍返200]]。
   - **判定（Fail-Closed）**：`result.ok` 严格为 `true`、`value.items` 为列表、且每个会话的 `running` 都是布尔值，才算读到了答案。任一 `running: true` 为「忙」；其余一切（超时、报错、非 `200`、结构不认识）都是「未知」。忙与未知一律跳过本轮休眠。实现是 `gateway/app/runtime/activity.py` 的 `parse_session_list`。
   - **探测通道没有浏览器 `Host`**：与 WS 通道一致，用容器拨号地址作 `Host` 握手并请求，`X-Forwarded-Proto` 取网关对外 scheme（`PUBLIC_ORIGIN` → `COOKIE_SECURE` → `http`）。`docker_network` 模式下拨号地址就是容器名 `dsh-user-<uid>:3080`，已在 Docker 网络内用网关自身的 `SessionProbe` + `HandshakeManager` 实测返回空闲，约 `0.04` 秒 `[实测值]`（2026-12-05，Docker Desktop / Windows）。各 `Host` / `X-Forwarded-*` 组合下该接口均未被 Host 白名单拦截 `[实测值]`。
   - **预算**：`SESSION_PROBE_TIMEOUT_SECONDS=5` `[上游默认配置]` 覆盖「读日志取令牌 + 握手 + POST」整体，不只是 POST；超时按未知处理。首次探测约 `0.03` 秒，Cookie 命中缓存后低于 `1` 毫秒 `[实测值]`（2026-12-05）。
@@ -56,7 +56,10 @@ updated: 2026-12-06
 - [[单Worker防阻塞与背压铁律]]
 - [[ADR-002-采用前缀路由与双插槽解耦]]
 - [[PIT-001-上游已知高危暗坑汇总]]
-- [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]
+- [[PIT-011-session-list缺request仍返200]]
+- [[PIT-013-Telemetry枚举非法]]
+- [[PIT-014-容器名不被信任与CIDR]]
+- [[PIT-015-握手端点不受Host约束]]
 - [[PIT-005-DSH握手激活后免Cookie放行]]
 - [[04-06-调度代理与Nginx接入层]]
 - [[07-08-回收治理与离线交付层]]

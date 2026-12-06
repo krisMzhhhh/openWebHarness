@@ -23,16 +23,35 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
+from datetime import date
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, NamedTuple, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VAULT_ROOT = REPO_ROOT / "docs"
 WIKI_ROOT = VAULT_ROOT / "wiki"
 INDEX_FILE = VAULT_ROOT / "index.md"
 INDEX_MAX_LINES = 100
+# Past this many live notes a category gets its own ``索引-*.md`` page instead of
+# the map. For pitfalls ``sync`` creates that page; lint only warns for the others.
+CATEGORY_INDEX_MAX = 20
+CATEGORY_INDEX_PREFIX = "索引-"
+# AGENTS.md + docs/status.md + docs/index.md are read at every cold start.
+COLD_START_MAX_CHARS = 5000
+COLD_START_FILES = (REPO_ROOT / "AGENTS.md", VAULT_ROOT / "status.md", INDEX_FILE)
+SEVERITY_LABELS = {"high": "高", "medium": "中", "low": "低"}  # most severe first
+SEVERITY_ORDER = {key: rank for rank, key in enumerate(SEVERITY_LABELS)}
+# ``sync`` renders the pit table and every card's “动手前必读的坑” list from pit
+# Frontmatter between these markers; ``lint`` reports a block left stale.
+PIT_CATEGORY_PAGE = WIKI_ROOT / "pitfalls" / f"{CATEGORY_INDEX_PREFIX}踩坑.md"
+PIT_TABLE_START = "<!-- kb:pit-table:start -->"
+PIT_TABLE_END = "<!-- kb:pit-table:end -->"
+PITS_START = re.compile(r'^<!-- kb:pits:start layers="([^"]*)" -->$')
+PITS_END = "<!-- kb:pits:end -->"
 
 REQUIRED_WIKI_KEYS = ("type", "layer", "status", "sources", "tags", "code_paths", "updated")
+PITFALL_KEYS = ("error_sig", "affects", "severity")
 CLI_UNAVAILABLE_MARKERS = (
     "unable to find obsidian",
     "command line interface is not enabled",
@@ -357,14 +376,272 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return result
 
 
+def _frontmatter_list(value: str) -> list[str]:
+    """Items of a Frontmatter list, inline (``[a, b]``) or one ``- item`` per line."""
+    items = re.split(r"[,\n]+", value.strip().strip("[]")) if value.strip() else []
+    return [item.strip().strip("'\"") for item in items if item.strip().strip("'\"")]
+
+
+def _format_affects(numbers: Iterable[int]) -> str:
+    """``04、05、10`` style used by the pit table; runs of 3+ collapse to ``09~13``."""
+    ordered = sorted(numbers)
+    labels: list[str] = []
+    start = 0
+    while start < len(ordered):
+        end = start
+        while end + 1 < len(ordered) and ordered[end + 1] == ordered[end] + 1:
+            end += 1
+        if end - start >= 2:
+            labels.append(f"{ordered[start]:02d}~{ordered[end]:02d}")
+        else:
+            labels.extend(f"{number:02d}" for number in ordered[start : end + 1])
+        start = end + 1
+    return "、".join(labels)
+
+
+def _rel(path: Path) -> str:
+    return path.relative_to(REPO_ROOT).as_posix()
+
+
+def _read_lines(path: Path) -> tuple[list[str], bool]:
+    """``(lines, crlf)``; ``lines`` keeps a trailing ``""`` after the final newline."""
+    raw = path.read_bytes().decode("utf-8")
+    return raw.replace("\r\n", "\n").split("\n"), "\r\n" in raw
+
+
+def _write_lines(path: Path, lines: list[str], crlf: bool = False) -> None:
+    with path.open("w", encoding="utf-8", newline="\r\n" if crlf else "\n") as handle:
+        handle.write("\n".join(lines))
+
+
+def _is_category_index(md: Path) -> bool:
+    return md.stem.startswith(CATEGORY_INDEX_PREFIX)
+
+
+def _layer_numbers(values: list[str]) -> set[int]:
+    """Layer ids such as ``04-runtime`` as their two-digit numbers."""
+    return {int(value[:2]) for value in values if value[:2].isdigit()}
+
+
+def _card_marker(card: Path) -> list[str] | None:
+    """Layer ids in the card's ``kb:pits`` marker; ``None`` when it has no block."""
+    match = next((found for line in _read_lines(card)[0] if (found := PITS_START.match(line))), None)
+    return match.group(1).split() if match else None
+
+
+def _layer_ids() -> set[str]:
+    """Layer ids the cards declare: in their ``kb:pits`` marker or, for a card that
+    carries none (a pre-check list, a roadmap), in ``layer``. ``affects`` must use these.
+    """
+    ids = {"cross-cutting"}
+    for card in sorted((WIKI_ROOT / "layers").glob("*.md")):
+        own = _parse_frontmatter(card.read_text(encoding="utf-8")).get("layer", "")
+        declared = _card_marker(card)
+        ids |= set(declared) if declared else {own} - {""}
+    return ids
+
+
+class _Pit(NamedTuple):
+    stem: str
+    title: str  # the H1 without its ``PIT-NNN：`` prefix
+    rank: int  # high = 0
+    severity: str
+    affects: frozenset[int]
+    number: int
+
+
+def _pit_notes() -> list[tuple[Path, str, dict[str, str]]]:
+    """``(path, text, Frontmatter)`` of every ``PIT-*.md`` note."""
+    notes: list[tuple[Path, str, dict[str, str]]] = []
+    for md in sorted((WIKI_ROOT / "pitfalls").glob("PIT-*.md")):
+        text = md.read_text(encoding="utf-8")
+        notes.append((md, text, _parse_frontmatter(text)))
+    return notes
+
+
+def _is_superseded(fm: dict[str, str]) -> bool:
+    return fm.get("status") == "superseded"
+
+
+def _is_retired(fm: dict[str, str]) -> bool:
+    """A note nobody has to read any more: ``superseded`` (replaced, kept for old
+    links) or ``resolved`` (no longer applies, e.g. fixed upstream).
+    """
+    return fm.get("status") in ("superseded", "resolved")
+
+
+def _pit_entries() -> list[_Pit]:
+    """Pit notes that still describe a pit to beware of, most severe first, then by number.
+
+    Retired notes are left out: they are not must-read and do not count.
+    """
+    entries: list[_Pit] = []
+    for md, text, fm in _pit_notes():
+        if _is_retired(fm):
+            continue
+        heading = next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), md.stem)
+        number = re.match(r"PIT-(\d+)", md.stem)
+        severity = fm.get("severity", "")
+        entries.append(
+            _Pit(
+                stem=md.stem,
+                title=heading.partition("：")[2].strip() or heading,
+                rank=SEVERITY_ORDER.get(severity, len(SEVERITY_ORDER)),
+                severity=SEVERITY_LABELS.get(severity, severity),
+                affects=frozenset(_layer_numbers(_frontmatter_list(fm.get("affects", "")))),
+                number=int(number.group(1)) if number else 10**6,
+            )
+        )
+    entries.sort(key=lambda entry: (entry.rank, entry.number))
+    return entries
+
+
+def _render_pit_table(pits: list[_Pit]) -> list[str]:
+    """Map lines for every pit still to beware of, then the retired notes, which stay
+    on the map only so that their old links resolve."""
+    lines = ["| 坑 | 严重度 | 影响层 |", "| :--- | :---: | :--- |"]
+    lines += [f"| [[{pit.stem}]] | {pit.severity} | {_format_affects(pit.affects)} |" for pit in pits]
+    retired = (("resolved", "已修复或不再适用（`status: resolved`）："), ("superseded", "已取代（只留作旧链接的跳转）："))
+    for status, lead in retired:
+        stems = [md.stem for md, _, fm in _pit_notes() if fm.get("status") == status]
+        if stems:
+            lines += ["", lead + "、".join(f"[[{stem}]]" for stem in stems)]
+    return lines
+
+
+def _render_layer_pits(pits: list[_Pit], layers: list[str]) -> list[str]:
+    """Card lines for the pits that touch any of ``layers``."""
+    wanted = _layer_numbers(layers)
+    return [f"- [[{pit.stem}]] — {pit.title}" for pit in pits if pit.affects & wanted]
+
+
+def _pit_category_page() -> Path:
+    """The pitfalls category page: the one a person made by hand, or the canonical name."""
+    pages = sorted((WIKI_ROOT / "pitfalls").glob(f"{CATEGORY_INDEX_PREFIX}*.md"))
+    return pages[0] if len(pages) == 1 else PIT_CATEGORY_PAGE
+
+
+def _pit_table_targets(pits: list[_Pit]) -> list[tuple[Path, list[str]]]:
+    """``(file, generated lines)`` for the pit table: on the map until the category
+    outgrows it, then on the category page with a one-line pointer on the map.
+    The page, once there, is never folded back.
+    """
+    page = _pit_category_page()
+    if not page.exists() and len(pits) <= CATEGORY_INDEX_MAX:
+        return [(INDEX_FILE, _render_pit_table(pits))]
+    return [
+        (page, _render_pit_table(pits)),
+        (INDEX_FILE, [f"- [[{page.stem}]]：全部坑笔记的坑表（{len(pits)} 篇）"]),
+    ]
+
+
+def _card_blocks(pits: list[_Pit]) -> list[tuple[Path, int, list[str]]]:
+    """``(card, index of its ``kb:pits`` marker line, generated lines)`` per card."""
+    blocks = []
+    for card in sorted((WIKI_ROOT / "layers").glob("*.md")):
+        for index, line in enumerate(_read_lines(card)[0]):
+            match = PITS_START.match(line)
+            if match:
+                blocks.append((card, index, _render_layer_pits(pits, match.group(1).split())))
+                break
+    return blocks
+
+
+def _block_end(lines: list[str], first: int, end_marker: str) -> int:
+    """Index of the ``end_marker`` line after ``first``; ``-1`` when it is missing."""
+    try:
+        return lines.index(end_marker, first + 1)
+    except ValueError:
+        return -1
+
+
+def _splice(lines: list[str], first: int, end_marker: str, body: list[str]) -> list[str] | None:
+    """``lines`` with whatever sits after line ``first`` up to ``end_marker`` replaced by ``body``."""
+    last = _block_end(lines, first, end_marker)
+    if last == -1:
+        return None
+    return lines[: first + 1] + body + lines[last:]
+
+
+def _new_category_page() -> list[str]:
+    return [
+        "---",
+        "type: index",
+        f"updated: {date.today().isoformat()}",
+        "---",
+        "",
+        "# 踩坑索引（`wiki/pitfalls/`）",
+        "",
+        "> 由 `python scripts/kb.py sync` 生成，不要手工编辑；新增或改动坑笔记后重新运行它。",
+        "",
+        PIT_TABLE_START,
+        PIT_TABLE_END,
+        "",
+    ]
+
+
+def cmd_sync(_args: argparse.Namespace) -> int:
+    """Rewrite every ``kb:`` block from pit Frontmatter; prints each file it changes."""
+    pits = _pit_entries()
+    targets = _pit_table_targets(pits)
+    changed: list[str] = []
+
+    for card, first, body in _card_blocks(pits):
+        lines, crlf = _read_lines(card)
+        new_lines = _splice(lines, first, PITS_END, body)
+        if new_lines is not None and new_lines != lines:
+            _write_lines(card, new_lines, crlf)
+            changed.append(_rel(card))
+
+    if len(targets) == 2:  # the table lives on the category page
+        page = _pit_category_page()
+        created = not page.exists()
+        if created:
+            _write_lines(page, _new_category_page())
+        lines, crlf = _read_lines(page)
+        if PIT_TABLE_START in lines:
+            new_lines = _splice(lines, lines.index(PIT_TABLE_START), PIT_TABLE_END, targets[0][1])
+        else:  # a hand-written page gets the block appended
+            while lines and lines[-1] == "":
+                lines.pop()
+            new_lines = lines + ["", PIT_TABLE_START, *targets[0][1], PIT_TABLE_END, ""]
+        page_changed = new_lines != lines
+        if page_changed:
+            today = date.today().isoformat()
+            new_lines = [f"updated: {today}" if line.startswith("updated:") else line for line in new_lines]
+            _write_lines(page, new_lines, crlf)
+        if created or page_changed:
+            changed.append(_rel(page) + ("（新建）" if created else ""))
+
+    if not INDEX_FILE.exists():
+        print(f"[ERROR] 缺少 {_rel(INDEX_FILE)}", file=sys.stderr)
+        return 1
+    lines, crlf = _read_lines(INDEX_FILE)
+    if PIT_TABLE_START not in lines:
+        print(f"[ERROR] {_rel(INDEX_FILE)} 缺少 `{PIT_TABLE_START}` 标记", file=sys.stderr)
+        return 1
+    new_lines = _splice(lines, lines.index(PIT_TABLE_START), PIT_TABLE_END, targets[-1][1])
+    if new_lines is not None and new_lines != lines:
+        _write_lines(INDEX_FILE, new_lines, crlf)
+        changed.append(_rel(INDEX_FILE))
+
+    if changed:
+        print("已更新：" + "、".join(changed))
+    else:
+        print("已是最新：地图坑表与各开发卡的“动手前必读的坑”都与坑笔记的 Frontmatter 一致。")
+    return 0
+
+
 def _local_lint_checks() -> tuple[list[str], list[str], dict[str, int]]:
     """Run structural checks that Obsidian CLI alone does not cover (frontmatter, L0 cap, [待实测])."""
     errors: list[str] = []
     warnings: list[str] = []
 
-    wiki_files = sorted(WIKI_ROOT.rglob("*.md")) if WIKI_ROOT.exists() else []
+    all_files = sorted(WIKI_ROOT.rglob("*.md")) if WIKI_ROOT.exists() else []
+    # A category index page (``索引-*.md``) is a map page like index.md, not a note.
+    notes = [md for md in all_files if not _is_category_index(md)]
     stats = {
-        "wiki_total": len(wiki_files),
+        "wiki_total": len(notes),
         "pitfalls_total": 0,
         "pending_markers": 0,
         "index_lines": 0,
@@ -377,14 +654,28 @@ def _local_lint_checks() -> tuple[list[str], list[str], dict[str, int]]:
         if index_lines > INDEX_MAX_LINES:
             errors.append(
                 f"docs/index.md 超出 L0 封顶预算：{index_lines} 行 > {INDEX_MAX_LINES} 行"
-                "（请勿将海量 pitfalls/ 细粒度笔记逐条堆入 index.md）"
+                f"（某一类超过 {CATEGORY_INDEX_MAX} 篇时，拆出该类的 `{CATEGORY_INDEX_PREFIX}*.md` 索引页）"
             )
     else:
         index_text = ""
         errors.append("缺少 docs/index.md")
 
-    core_categories = {"contracts", "decisions", "layers"}
-    for md in wiki_files:
+    # A category index page (``索引-*.md``) carries its category's entries once that
+    # category outgrows the map; a note is on the map when either one links it.
+    category_indexes: dict[Path, str] = {}
+    for page in sorted(WIKI_ROOT.rglob(f"{CATEGORY_INDEX_PREFIX}*.md")):
+        category_indexes[page.parent] = (
+            category_indexes.get(page.parent, "") + page.read_text(encoding="utf-8")
+        )
+        if f"[[{page.stem}]]" not in index_text:
+            warnings.append(f"{_rel(page)}: 类索引页未在地图登记 `[[{page.stem}]]`")
+
+    # A layer id exists once a card declares it; anything else in ``layer`` or
+    # ``affects`` is a typo that would silently drop a pit from a card's list.
+    layer_ids = _layer_ids()
+
+    live_per_category: dict[Path, int] = {}
+    for md in notes:
         rel = md.relative_to(VAULT_ROOT).as_posix()
         text = md.read_text(encoding="utf-8")
         fm = _parse_frontmatter(text)
@@ -392,17 +683,35 @@ def _local_lint_checks() -> tuple[list[str], list[str], dict[str, int]]:
         if missing:
             errors.append(f"{rel}: 缺少必填 Frontmatter 字段 {missing}")
 
-        if "pitfalls" in md.parts:
+        # A retired note (superseded or resolved) is kept only as a target for old links.
+        retired = _is_retired(fm)
+        if not retired:
+            live_per_category[md.parent] = live_per_category.get(md.parent, 0) + 1
+
+        if "pitfalls" in md.parts and not retired:
             stats["pitfalls_total"] += 1
-            if "error_sig" not in fm:
-                warnings.append(f"{rel}: 建议补充 `error_sig` 字段以便千篇级踩坑库精准召回")
+            lacking = [key for key in PITFALL_KEYS if not fm.get(key)]
+            if lacking:
+                warnings.append(
+                    f"{rel}: 坑笔记缺少 `{lacking}`（按报错检索、按层召回与地图登记都靠它们）"
+                )
+            severity = fm.get("severity", "")
+            if severity and severity not in SEVERITY_LABELS:
+                warnings.append(f"{rel}: `severity: {severity}` 应为 high / medium / low")
+            unknown = [value for value in _frontmatter_list(fm.get("affects", "")) if value not in layer_ids]
+            if unknown:
+                warnings.append(f"{rel}: `affects` 里的 {unknown} 不是任何开发卡声明的层 id，这些层将看不到这篇")
+
+        if fm.get("layer") and fm["layer"] not in layer_ids:
+            warnings.append(f"{rel}: `layer: {fm['layer']}` 不是任何开发卡声明的层 id")
 
         stats["pending_markers"] += text.count("[待实测]")
 
-        # Core skeleton notes should be reachable from L0 index.md
-        cat = md.parent.name
-        if cat in core_categories and f"[[{md.stem}]]" not in index_text:
-            warnings.append(f"{rel}: 核心骨架笔记未在 docs/index.md 登记 `[[{md.stem}]]`")
+        if f"[[{md.stem}]]" not in index_text and f"[[{md.stem}]]" not in category_indexes.get(md.parent, ""):
+            warnings.append(
+                f"{rel}: 未在地图登记 `[[{md.stem}]]`"
+                f"（docs/index.md 或本目录的 `{CATEGORY_INDEX_PREFIX}*.md`）"
+            )
 
         # Validate code_paths format (report only if repo already has code directories)
         if (REPO_ROOT / "gateway").exists() and fm.get("code_paths"):
@@ -411,6 +720,72 @@ def _local_lint_checks() -> tuple[list[str], list[str], dict[str, int]]:
                 if cp_clean and not any(ch in cp_clean for ch in "*{}"):
                     if not (REPO_ROOT / cp_clean).exists():
                         warnings.append(f"{rel}: code_paths 指向路径尚不存在 `{cp_clean}`")
+
+    for directory, count in sorted(live_per_category.items()):
+        if count > CATEGORY_INDEX_MAX and directory not in category_indexes:
+            how = "（`python scripts/kb.py sync` 会自动建）" if directory.name == "pitfalls" else ""
+            warnings.append(
+                f"{directory.relative_to(VAULT_ROOT).as_posix()}: 已有 {count} 篇，超过 "
+                f"{CATEGORY_INDEX_MAX} 篇，应拆出 `{CATEGORY_INDEX_PREFIX}*.md` 索引页{how}"
+            )
+
+    # What ``sync`` generates must equal what it would render from Frontmatter now.
+    pits = _pit_entries()
+    stale = "与坑笔记的 `severity` / `affects` 对不上，运行 `python scripts/kb.py sync`"
+    for card, first, body in _card_blocks(pits):
+        lines = _read_lines(card)[0]
+        last = _block_end(lines, first, PITS_END)
+        if last == -1 or lines[first + 1 : last] != body:
+            warnings.append(f"{_rel(card)}: “动手前必读的坑”清单{stale}")
+    for target, body in _pit_table_targets(pits):
+        if not target.exists():
+            continue
+        lines = _read_lines(target)[0]
+        first = lines.index(PIT_TABLE_START) if PIT_TABLE_START in lines else -1
+        last = _block_end(lines, first, PIT_TABLE_END) if first != -1 else -1
+        if last == -1 or lines[first + 1 : last] != body:
+            warnings.append(f"{_rel(target)}: 坑表{stale}")
+
+    # Two branches can each claim the next free number.
+    numbers: dict[str, list[str]] = {}
+    for md, _, _ in _pit_notes():
+        number = re.match(r"PIT-(\d+)", md.stem)
+        if number:
+            numbers.setdefault(number.group(1), []).append(md.stem)
+    for stems in numbers.values():
+        if len(stems) > 1:
+            warnings.append(f"PIT 编号重复：{stems}（后来者用 `python scripts/kb.py rename` 改号，再运行 `sync`）")
+
+    for card in sorted((WIKI_ROOT / "layers").glob("*.md")):
+        marker = _card_marker(card)
+        numbered = re.match(r"(\d{2})(?:-(\d{2}))?", card.stem)
+        development = numbered is not None and numbered.group(1) not in ("00", "99")
+        if marker is None:
+            if development:
+                warnings.append(
+                    f"{_rel(card)}: 开发卡缺少 `kb:pits` 标记块"
+                    "（照其他开发卡的“动手前必读的坑”补上，再运行 `python scripts/kb.py sync`）"
+                )
+        elif numbered and _layer_numbers(marker) != set(
+            range(int(numbered.group(1)), int(numbered.group(2) or numbered.group(1)) + 1)
+        ):
+            warnings.append(
+                f"{_rel(card)}: 标记块的 layers 与文件名不一致"
+                f"（文件名覆盖第 {numbered.group(0)} 层，标记里是 \"{' '.join(marker)}\"）"
+            )
+
+    cold_start_chars = sum(
+        len(re.sub(r"\s", "", path.read_text(encoding="utf-8")))
+        for path in COLD_START_FILES
+        if path.exists()
+    )
+    stats["cold_start_chars"] = cold_start_chars
+    if cold_start_chars > COLD_START_MAX_CHARS:
+        names = "、".join(path.relative_to(REPO_ROOT).as_posix() for path in COLD_START_FILES)
+        warnings.append(
+            f"冷启动文件（{names}）共 {cold_start_chars} 个非空白字符，"
+            f"超过 {COLD_START_MAX_CHARS}"
+        )
 
     return errors, warnings, stats
 
@@ -599,7 +974,8 @@ def cmd_lint(args: argparse.Namespace) -> int:
     print(
         f"Wiki 笔记总数: {stats['wiki_total']} (其中 pitfalls: {stats['pitfalls_total']}) | "
         f"index.md 行数: {stats['index_lines']}/{INDEX_MAX_LINES} | "
-        f"待实测标注数: {stats['pending_markers']}"
+        f"待实测标注数: {stats['pending_markers']} | "
+        f"冷启动三文件: {stats['cold_start_chars']}/{COLD_START_MAX_CHARS} 字符"
     )
 
     if cli_bin and vault and not err:
@@ -691,6 +1067,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rename.add_argument("name")
 
     sub.add_parser("lint", help="执行全库图谱与结构体检（断链/孤立页/死胡同/Frontmatter/L0 行数预算）")
+
+    sub.add_parser(
+        "sync",
+        help="按坑笔记的 Frontmatter 重新生成地图坑表与各开发卡的“动手前必读的坑”（不依赖 Obsidian CLI）",
+    )
     return p
 
 
@@ -749,6 +1130,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_obsidian_passthrough(args, ["rename", f"path={args.path}", f"name={args.name}"])
     if args.command == "lint":
         return cmd_lint(args)
+    if args.command == "sync":
+        return cmd_sync(args)
     return 2
 
 

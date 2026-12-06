@@ -4,13 +4,13 @@
 
 ---
 
-## 一、冷启动必读（仅读 3 个文件，< 1,500 Token）
+## 一、冷启动必读（仅读 3 个文件，合计约 3,800 个非空白字符，上限 5,000）
 0. 只在自己分支commit，不merge到main、不rebase别人的分支
 1. 本文件 `AGENTS.md`（协作底线与红线）
-2. `docs/status.md`（当前进度与下一步精确接手入口）
-3. `docs/index.md`（L0 总导航页，永久封顶 <= 100 行）
+2. `docs/status.md`（当前进度与下一步）
+3. `docs/index.md`（知识库地图，列出每一篇笔记，100 行以内）
 
-> **注意**：`docs/raw/` 为只读原始归档区——**禁止**开局通读其中的万字原稿，也**不要**把 `docs/raw/` 中新增的文档编译进 `docs/wiki/`；仅在确需溯源时按笔记的 `sources` 字段定点回查。
+> **注意**：`docs/raw/` 是只读的方案原文——**禁止**开局通读，也不主动把 raw 编译进 `docs/wiki/`，只有用户明确要求时才新增 raw 文件；仅在确需溯源时按笔记的 `sources` 字段定点回查。
 
 ---
 
@@ -27,4 +27,4 @@
 ## 三、知识库操作唯一规范（Obsidian CLI 优先）
 
 - **防断链铁律**：**严禁**对任何 `docs/wiki/` 笔记使用系统 `mv`/`ren` 直接重命名或移动（会破坏全库 `[[双链]]`），必须走 `python scripts/kb.py move/rename`。
-- **操作手册指针**：所有知识库检索（`scripts/kb.py` / Obsidian CLI）、任务收尾双分支写回、YAML Frontmatter 规范、并行单写者防冲突、防断链重构与全库体检（`lint`），**统一按 `.agents/skills/openharness-kb/SKILL.md` 执行**（不支持自动加载 Skill 的 Agent，请直接读取该文件）。
+- **操作手册指针**：知识库的每份文档回答什么问题、检索、收尾写回（谁完成谁刷新）、Frontmatter 规范、坑笔记写法、防断链重构与体检（`lint`），**统一按 `.agents/skills/openharness-kb/SKILL.md` 执行**（不支持自动加载 Skill 的 Agent，请直接读取该文件）。

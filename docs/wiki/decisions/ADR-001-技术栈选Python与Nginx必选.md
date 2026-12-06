@@ -12,7 +12,7 @@ code_paths:
   - gateway/pyproject.toml
   - docker/gateway/Dockerfile
   - deploy/nginx/dsh-portal.conf
-updated: 2026-12-04
+updated: 2026-12-06
 ---
 
 # ADR-001：技术栈坚持 Python 3.12 + `uvloop`，Nginx 升级必选，网关容器化交付
@@ -42,4 +42,4 @@ updated: 2026-12-04
 
 ## 已知局限与千人级演进后路
 - **局限**：1000 连接瞬时重连风暴下，单线程 Python 会出现 `65` 个失败 `[实测值]`；且单 Worker 下同步阻塞调用会卡全站（由 [[单Worker防阻塞与背压铁律]] 兜底）。
-- **二期后路**：规模突破千人级时，将热路径数据面下沉至多进程 **Nginx `auth_request`**（1 worker 实测 `33,100` 帧/秒 `[实测值]`），Python 退回专职做控制面（见 [[99-二期演进扩展槽]]）。
+- **三期后路（模块 F）**：规模突破千人级时，将热路径数据面下沉至多进程 **Nginx `auth_request`**（1 worker 实测 `33,100` 帧/秒 `[实测值]`），Python 退回专职做控制面（见 [[99-三期选装模块路由]]）。

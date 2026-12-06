@@ -1,6 +1,6 @@
 """Phase-2 placeholder: trust a header injected by an authenticating reverse proxy.
 
-Not wired in phase 1. See ``docs/wiki/layers/99-二期演进扩展槽.md``.
+Not wired in phase 1. See ``docs/wiki/layers/99-三期选装模块路由.md``.
 """
 
 from __future__ import annotations

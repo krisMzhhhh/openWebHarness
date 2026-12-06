@@ -10,7 +10,10 @@ code_paths:
   - gateway/app/presets/schemas.py
   - gateway/app/presets/injector.py
   - gateway/app/runtime/docker_backend.py
+  - gateway/app/auth/session.py
   - gateway/app/main.py
+  - docker/gateway/Dockerfile
+  - deploy/docker-compose.dev.yml
 updated: 2026-12-06
 ---
 
@@ -19,22 +22,35 @@ updated: 2026-12-06
 > 可与 [[10-本地伴侣反向WSS与标准MCP层]] 并行推进，难易度 ⭐⭐⭐，预估工期 `3~4` 天 `[预估区间]`。
 
 ## 1. 核心架构与前置条件
-- **规划新增路径**：`gateway/app/llm_proxy/`（虚拟子令牌池、OpenAI 兼容 SSE 流式代理、配额检查器与优雅排水器），挂载于内部路由 `/internal/llm/v1/...`。
+- **规划新增路径**：`gateway/app/llm_proxy/`（虚拟子令牌池、OpenAI 兼容 SSE 流式代理、配额检查器与优雅排水器），挂载于内部路由 `/internal/llm/v1/...`；容器的 `baseURL` 规划经 `cordis.patch.yml` 改指向本路由（P2-5 先把它指向本地测试桩验证）。
 - **单一协议简化**：现有预设 Schema 仅开放 `api: openai-completions`（`gateway/app/presets/schemas.py`），代理层仅需适配单一标准流式/非流式协议。
+- **内部端点的三个前提（与第 10 层共用）**：只在 `RUNTIME_NETWORK_MODE=docker_network` 下提供；容器里填的是单独配置的容器内可达网关地址，不是 `PUBLIC_ORIGIN`；内部路由从同源校验里豁免，改用令牌加源 IP 校验（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
 - **上线强制动作（轮换旧子 Key）**：一期曾将真实受限子 Key 注入容器环境，老用户个人卷可能留存该值；切入本层前必须在内网模型网关轮换吊销旧子 Key，确保所有容器流量强制经本层计量。
 
 ## 2. 转发、记账与排水四条铁律
-1. **内存虚拟子 Token 零查库鉴权**：容器启动时 `DockerBackend` 在内存注册 `oh-vtok-<random> -> (user_id, role, source_type)`（区分 `user` 员工容器与 `template` 模板容器），容器停止或删壳立即注销，热路径鉴权零 SQLite 查询。
+1. **虚拟子 Token 零查库鉴权，网关重启不失效**：令牌由网关密钥对 `(user_id, role, source_type, 建壳标识)` 做 HMAC 派生（区分 `user` 员工容器与 `template` 模板容器），建壳时经环境变量注入，热路径鉴权零 SQLite 查询。环境变量在建壳后就固定 `[实测值]`，所以不能用只存在内存的随机值——那样网关一重启，所有在跑和休眠的容器都会鉴权失败，直到挨个换壳；删壳或轮换密钥后旧值自然失效（见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 1）。
 2. **只读旁路提取、严禁篡改响应流**：`dsh-llm-pi-ai` 已内置 `stream_options.include_usage` 解析 `[实测值]`；代理仅在请求 `stream: true` 且未带该选项时按需补齐，响应块按字节原样透传，仅在流结束旁路提取 `prompt_tokens`、`completion_tokens`、`cached_tokens`、`total_tokens` 异步写入 `llm_usage_events`（见 [[ADR-004-内置LLM计量代理与纯文本预设快照]]）。客户端断连立即取消上游连接节省算力。
 3. **日 / 月配额软硬拦截**：转发前核对 `token_quotas`（个人覆盖额度优先于角色默认额度），超限直接返回 OpenAI 标准错误结构 `HTTP 429` 中文提示（前端展示形态由 [[09-二期前置实测与数据弹性底座层]] P2-5 收口 `[待实测]`）。
-4. **网关重启有界优雅排水**：`main.py` lifespan 停机阶段拒绝新开模型流，并在 `stop_grace_period: 20s` `[规划配置值]` 窗口内等待在途流自然收尾落账，减少升级重启导致的对话截断。
+4. **网关重启有界优雅排水**：排水靠 uvicorn 的 `--timeout-graceful-shutdown`，不是 lifespan——它先等在途连接自然结束，到点就取消全部未完成的请求任务，之后才进入 lifespan 停机 `[实测值]`（见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 1）。规划把镜像里的 `10` 秒 `[实测值]` 调到 `15` 秒 `[规划配置值]`；lifespan 里落完已结束轮次的用量、停回收器、关运行时，自限 `3` 秒 `[规划配置值]`；加上余量须小于 `stop_grace_period: 20s` `[规划配置值]`。到点被取消的流拿不到流尾 `usage`，不入账。
 
 ## 3. 过关标准
 - 真实 DSH 流式长对话响应无缓冲延迟，单轮结束精准写入 1 条 `llm_usage_events`；
-- 达到个人或角色日/月上限后新请求稳定返回 `429`；客户端中途断连不泄漏上游连接槽位。
+- 达到个人或角色日/月上限后新请求稳定返回 `429`；客户端中途断连不泄漏上游连接槽位；
+- 网关重启后，不换壳的容器仍能通过鉴权；带在途流重启网关，`20` 秒内退出且已结束轮次的用量全部落账。
+
+## 动手前必读的坑
+<!-- kb:pits:start layers="11-metering" -->
+- [[PIT-005-DSH握手激活后免Cookie放行]] — DSH 的鉴权由启动握手「激活」，之后不带 Cookie 也放行
+- [[PIT-008-补丁整段替换config]] — `cordis.patch.yml` 对同 `id` 节点是整段替换 `config`，不是深度合并
+- [[PIT-015-握手端点不受Host约束]] — 握手端点 `GET /?token=` 不受 Host 白名单约束
+- [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] — 第 5 层代理合入前复审的遗留问题（P2 与主要 P3 已修复）
+- [[PIT-019-uvicorn关闭挂死]] — Windows 上对端 `FIN` 紧跟 `RST`，会让 uvicorn 关闭挂死
+- [[PIT-020-假上游keep-alive竞争]] — 握手后立刻断开的假上游，会让下一个请求偶发 `502`
+<!-- kb:pits:end -->
 
 ## 关联笔记
 - [[ADR-004-内置LLM计量代理与纯文本预设快照]]
+- [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]
 - [[单Worker防阻塞与背压铁律]]
 - [[安全边界与个人卷红线]]
 - [[09-二期前置实测与数据弹性底座层]]

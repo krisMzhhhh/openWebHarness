@@ -1,6 +1,8 @@
 ---
 type: pitfall
 layer: 05-proxy
+affects: [04-runtime, 05-proxy, 07-reaper, 08-offline, 09-base-v2, 10-companion, 11-metering, 13-ops-template]
+severity: high
 status: active
 error_sig: [401, unauthorized, 200, 415, dsh-auth, session/list]
 sources:

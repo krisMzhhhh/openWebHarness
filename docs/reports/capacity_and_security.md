@@ -3,7 +3,7 @@ type: report
 updated: 2026-12-04
 ---
 
-# 编码前十项契约、容量与安全实测报告（`docs/capacity_and_security.md`）
+# 编码前十项契约、容量与安全实测报告（`docs/reports/capacity_and_security.md`）
 
 - **实测日期**：2026-12-04
 - **实测环境**：Docker Engine `29.8.2`（Docker Desktop Linux VM，内核 `6.18.58.1-microsoft-standard-WSL2`，`32` 逻辑核，`15.5 GiB` 可用内存）`[实测值]`
