@@ -32,8 +32,8 @@ updated: 2026-12-06
 - **规划新增路径**：`gateway/app/companion/`（配对鉴权、WSS 会话表、`streamable-http` 适配器）与顶层 `companion/`（极薄客户端转发壳）。
 - **网关侧核心逻辑**：
   1. 员工登录后签发/刷新配对令牌（持久化哈希至 `companion_devices`），客户端主动外呼连接 `WSS /api/companion/ws`（单活绑定、心跳保活、断连清槽）；
-  2. 暴露内部端点 `/internal/mcp/companion/{user_id}/{slot}`，**强制同时校验每容器令牌与请求源 IP == `DockerBackend` 当前记录的该用户容器 IP**；令牌由网关密钥派生，网关重启后不换壳也有效（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）；伴侣未在线时返回可读引导说明，不中断对话；
-  3. `DockerBackend` 向容器注入每用户独立的伴侣地址与派生令牌；对应的 MCP 条目优先由网关按用户渲染进补丁，`entrypoint.sh` 合并只是 P2-6 结论要求时的备选 `[待实测]`（见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2）。
+  2. 暴露内部端点 `/internal/mcp/companion/{user_id}/{slot}`，**强制同时校验每容器令牌与请求源 IP == `DockerBackend` 当前记录的该用户容器 IP**；令牌由网关密钥派生，网关重启后不换壳也有效（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）；伴侣未在线时返回可读引导说明，不中断对话——探针原型上已实测：工具结果为 `Error: 本地伴侣未连接：…`（`isError: true`），本轮对话照常结束 `[实测值]`（2026-12-06，P2-4）；
+  3. `DockerBackend` 向容器注入每用户独立的派生令牌（环境变量）；伴侣地址与 MCP 条目由网关按用户渲染成 `insert` 静态 `dsh-mcp-client` 行，补丁里用 `!!js` 表达式从环境变量取令牌，不在 `entrypoint.sh` 里合并 `[实测值]`（2026-12-06，P2-6；见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2）。每条静态行都要带 `startupTimeoutMs`（规划 `4000` `[规划配置值]`），网关端点对未配对的用户要立刻拒绝，否则会拖住容器启动（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）。
 - **客户端与写文件护栏**：托管 `server-filesystem` 锁死员工授权目录；对 `.bat`/`.cmd`/`.exe`/`.ps1`/`.sh` 等可执行或脚本扩展名写入强制默认拦截或弹窗人工确认，并支持全局快捷键一键急停（Panic Stop）。护栏覆盖所有会在磁盘上产生或改变文件的工具——`move_file` 的目标路径、`edit_file`、浏览器下载都算，按规范化后的最终路径判定（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
 
 ## 3. 子阶段 10b：本机 Playwright 浏览器自动化与离线便携包（约 `2.5~3` 天 `[预估区间]`）
@@ -49,7 +49,11 @@ updated: 2026-12-06
 - [[PIT-008-补丁整段替换config]] — `cordis.patch.yml` 对同 `id` 节点是整段替换 `config`，不是深度合并
 - [[PIT-014-容器名不被信任与CIDR]] — `docker_network` 模式下 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
 - [[PIT-015-握手端点不受Host约束]] — 握手端点 `GET /?token=` 不受 Host 白名单约束
+- [[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]] — 静态 `dsh-mcp-client` 行不写 `startupTimeoutMs`，DSH 启动会一直等端点应答
+- [[PIT-028-补丁独占条目时设置写入覆盖个人行]] — `--patch` 独占某条目的 `config` 后，Settings 写入要么被拒，要么把补丁值写回个人卷
 - [[PIT-018-docker-py易错点]] — docker-py `7.2.0` 的四个易错点
+- [[PIT-027-容器内YAML往返丢js标签]] — 在容器里把补丁 YAML 读一遍再写出来会弄坏 `!!js` 标签
+- [[PIT-029-原生界面没有MCP配置入口]] — `dsh-v0.2.2-rc.5` 的原生网页界面没有添加 MCP 服务器的入口
 - [[PIT-013-Telemetry枚举非法]] — 镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 <!-- kb:pits:end -->
 

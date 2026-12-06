@@ -33,7 +33,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote_plus, urlsplit
 
 DEFAULT_IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
-SOCKET_PROXY_IMAGE = "tecnativa/docker-socket-proxy:latest"
+# deploy/docker-compose.dev.yml and docker/dsh/versions.env pin the proxy; both scripts take an override.
+SOCKET_PROXY_IMAGE = "tecnativa/docker-socket-proxy:lts@sha256:2f1c79c16e1fb537eefaa200fb0a849a2c0356b73222f94cde252fa9de8dcfc4"
 DSH_WEB_LINE_RE = re.compile(r"dsh web:\s+(?P<url>https?://\S+)")
 
 
@@ -55,7 +56,8 @@ def run_cmd(cmd: list[str], timeout: int = 120, check: bool = False) -> subproce
 
 def docker_rm_force(*names: str) -> None:
     for name in names:
-        run_cmd(["docker", "rm", "-f", name], timeout=30)
+        # -v drops the anonymous volume the image's `VOLUME /home/node/.dsh` creates (PIT-017); named volumes stay.
+        run_cmd(["docker", "rm", "-f", "-v", name], timeout=30)
 
 
 def docker_vol_rm(*vols: str) -> None:
@@ -290,7 +292,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify 10 DSH pre-coding contracts & capacity baselines")
     parser.add_argument("--image", default=DEFAULT_IMAGE, help="DSH container image to verify")
     parser.add_argument("--json-out", default="", help="Optional path to write structured JSON report")
+    parser.add_argument("--socket-proxy-image", default="",
+                        help="docker-socket-proxy image for check 10 (default: the tag deploy/ pins)")
     args = parser.parse_args()
+    global SOCKET_PROXY_IMAGE
+    SOCKET_PROXY_IMAGE = args.socket_proxy_image or SOCKET_PROXY_IMAGE
 
     image = args.image
     results: dict[str, object] = {"image": image, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "checks": {}}

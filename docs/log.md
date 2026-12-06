@@ -81,3 +81,22 @@ updated: 2026-12-06
 - **起因**：在临时副本上逐条试规则的失败路径，六种输入错误 `lint` 全部放行——`affects` 的层 id 写错（这篇坑会从那一层的必读清单里消失）、`severity` 拼错、`layer` 写错、两篇坑同号、开发卡标记块与文件名不一致、坑笔记标 `resolved` 后仍被列为必读（与 `status` 的语义矛盾）。
 - **修复**：`scripts/kb.py` 里，已 `resolved` 的笔记与 `superseded` 一样退出坑表、必读清单和篇数，只在地图上各留一行；`lint` 新增五项检查（`affects` 与 `layer` 只认开发卡声明过的层 id、`severity` 取值、PIT 编号重复、标记块与文件名一致）。`SKILL.md` 补上对应规则：生成块冲突怎么解、撞号怎么处理、`resolved` 与 `affects` 的约束。回归测试增至 18 例。
 - **核对**：真实仓库 `lint` 无误报，在线与降级模式均 0 错 0 警；全量 `288` 通过、`11` 跳过 `[实测值]`。
+
+
+
+## 2026-12-06 — 二期第 0 步：六项增量探针收口
+- **新增**：`scripts/verify_v2_contracts.py`（纯标准库、零外网依赖，P2-1 ~ P2-6 共 `49` 条断言）与实测报告 [[phase2_precheck_contracts]]。最终版连跑两遍六项全 `PASS`，单遍约 `2` 分钟 `[实测值]`（Windows / Docker `29.8.2`，镜像 `dsh-v0.2.2-rc.5`）；另用应用内浏览器看了真实前端的配额提示与设置页。
+- **收口**：[[09-二期前置实测与数据弹性底座层]] 的六项 `[待实测]` 全部改为 `[实测值]`；[[DSH协议与代理契约]] 新增 §5（`remote.mux` 与终端控制器）、§6（配置分层与 Settings 写入），并收口了「运行期间 `session/list` 返回 `running: true`」；[[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2 按 P2-1 / P2-6 定案（网关按用户渲染 `insert` 静态 MCP 行，`mcp-manager` 留给个人层，不在 `entrypoint.sh` 合并），决策 1 补配额响应形状；[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 补握手序列、重连策略、离线表现与工具名；[[安全边界与个人卷红线]] 补「开关挡路径不挡动作」；第 10、11、13 与 07-08 卡同步了引用探针结论的行。
+- **新坑**：PIT-021 ~ PIT-029 共 9 篇——普通 `429` 被当限流重试五次、静态 MCP 行缺 `startupTimeoutMs` 拖住启动、锁定开关仍放行删卷、卷占用不随卷接口返回、Docker Desktop 的 `statvfs` 报虚拟机磁盘、socket-proxy 默认标签拉不到、容器内 YAML 往返丢 `!!js`、补丁独占条目时设置写入覆盖个人行、原生界面没有 MCP 配置入口。在册坑达 `26` 篇，`kb.py sync` 把坑表拆到 [[索引-踩坑]]。
+- **没有做的**：没有改任何网关代码、编排文件或镜像；第 13a 层紧急终端按 P2-2 的结论具备选装条件，做不做留给排期。
+- **核对**：`kb.py lint` 0 死链、0 孤立页、0 结构错误；`gateway/` 离线全量 `pytest` `287` 通过、`11` 跳过 `[实测值]`。上一条记录写的是 `288` 通过，与当前收集到的 `298` 个用例对不上——网关测试文件自那次提交后未改动，以这次的数字为准。
+
+
+## 2026-12-06 — 六项待定事项拍板并写回；socket-proxy 镜像改为固定标签加 digest
+- **拍板（用户决定）**：① 平台与伴侣 MCP 走 `insert` 静态行、不在 `entrypoint.sh` 合并，静态行统一加 `platform-` / `companion-` 前缀并强制写 `startupTimeoutMs`（[[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2、[[09-二期前置实测与数据弹性底座层]]）；② 二期不做员工自建个人 MCP 的门户页面，只保留底层能力（[[PIT-029-原生界面没有MCP配置入口]]）；③ socket-proxy 锁固定标签，不用裸 `latest`；④ 二期不在代理层封 `DELETE /volumes/`，改为在 `RuntimeBackend` 里把删卷收口成唯一带校验的方法并用单测锁死（[[PIT-023-锁定开关仍放行删除卷]]、[[13-受控运维面板与模板工作台层]]）；⑤ 第 13a 层紧急终端为低优先级选装，放二期最后；⑥ `docs/raw/` 保持只读，不同步。
+- **镜像标签**：`deploy/docker-compose.dev.yml` 与 `docker/dsh/versions.env` 的默认值由拉不到的 `tecnativa/docker-socket-proxy:v0.3.0` 改为 `v0.5.0@sha256:1f5038b5…`（HAProxy `3.4.2`）。在该镜像上重跑 `scripts/verify_dsh_contract.py` 十项全过（`EXEC` 拦截 `403`）与 P2-3（`DELETE /volumes` 仍 `204`、`/system/df` 锁定开关下 `403`、辅助容器量 `5` 万文件 `390 ms`）`[实测值]`。两个脚本新增/默认使用这个标签：`verify_dsh_contract.py` 加 `--socket-proxy-image`，`verify_v2_contracts.py` 的默认值同步。[[PIT-026-socket-proxy默认标签拉不到]] 标为已解决。
+- **核对**：见下一条本日收尾记录。
+
+
+- **更正（同一日稍后）**：上一条的镜像标签改为 `tecnativa/docker-socket-proxy:lts@sha256:2f1c79c1…`（HAProxy `3.4.9`）。上游编号标签最高只到 `v0.5.0`，`latest` 与 `lts` 是同一条每日重建的浮动线、没有与原实测镜像同版本的编号标签，所以按用户意见锁 LTS 线的 digest；`compose`、`versions.env` 与两个脚本同步。在该镜像上重跑：二期六项 `49` 条断言全过、一期十项全过（`EXEC` 拦截 `403`）`[实测值]`。同时给 `verify_dsh_contract.py` 的 `docker_rm_force` 加上 `-v`（[[PIT-017-匿名卷泄漏]]），重跑后零匿名卷残留；`kb.py lint` 0 错 0 警，`pytest` `287` 通过、`11` 跳过 `[实测值]`。
+- **过程中的一次失误**：收尾时一条检查命令误带了 `git stash`，把当时已跟踪文件的改动暂存走，随后恢复（`stash pop`）并复核；期间 `log.md` 一度多出一段重复的旧条目，已删除，现在只追加不重复。

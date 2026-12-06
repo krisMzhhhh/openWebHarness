@@ -84,6 +84,7 @@ updated: 2026-12-06
 - [[PIT-012-EXEC拦截点在exec-start]] — `docker-socket-proxy` 设 `EXEC=0` 时，拦截点在 `/exec/<id>/start`
 - [[PIT-014-容器名不被信任与CIDR]] — `docker_network` 模式下 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
 - [[PIT-015-握手端点不受Host约束]] — 握手端点 `GET /?token=` 不受 Host 白名单约束
+- [[PIT-023-锁定开关仍放行删除卷]] — `docker-socket-proxy` 的 `VOLUMES=1` 连 `DELETE /volumes/<name>` 一起放行，能删掉个人卷
 - [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] — 第 5 层代理合入前复审的遗留问题（P2 与主要 P3 已修复）
 - [[PIT-016-随机端口漂移]] — `host_port` 模式的随机宿主端口每次启动都会变，启动即崩的容器没有端口
 - [[PIT-017-匿名卷泄漏]] — 镜像声明了 `VOLUME /home/node/.dsh`，删容器不带 `-v` 会泄漏匿名卷

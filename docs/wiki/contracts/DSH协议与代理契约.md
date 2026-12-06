@@ -7,22 +7,26 @@ sources:
   - docs/raw/openWebHarness-v1.md#4.5
   - docs/raw/openWebHarness-v1.md#4.6
   - docs/raw/openWebHarness-v1.md#4.7
-tags: [contract, dsh, proxy, handshake, websocket, sse, session-probe]
+  - docs/reports/capacity_and_security.md
+  - docs/reports/phase2_precheck_contracts.md
+tags: [contract, dsh, proxy, handshake, websocket, sse, session-probe, remote-mux, settings]
 code_paths:
   - docker/dsh/entrypoint.sh
   - gateway/app/runtime/token_extractor.py
   - gateway/app/runtime/docker_backend.py
   - gateway/app/runtime/activity.py
+  - gateway/app/presets/injector.py
   - gateway/app/proxy/handshake.py
   - gateway/app/proxy/http_proxy.py
   - gateway/app/proxy/ws_proxy.py
   - gateway/tests/test_reaper_live.py
+  - scripts/verify_v2_contracts.py
 updated: 2026-12-06
 ---
 
 # DSH 协议与代理契约
 
-> 基于上游 `sredevopsorg/deepseek-kubernetes-sandbox`（commit `28a93cc`）与 `DSH dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）源码核实，升级 DSH 版本前须先经 [[00-编码前十项实测清单]] 复验。
+> 基于上游 `sredevopsorg/deepseek-kubernetes-sandbox`（commit `28a93cc`）与 `DSH dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）源码核实，升级 DSH 版本前须先经 [[00-编码前十项实测清单]] 复验，并重跑 `scripts/verify_v2_contracts.py`（§4 末条、§5、§6 由它固定）。
 
 ## 1. 启动、监听与就绪探活
 - **端口与版本锁**：DSH Web 监听 `:3080` `[上游锁定值]`，版本与基础镜像 digest 统一锁在 `docker/dsh/versions.env`（`PNPM_VERSION=11.28.5`、`node:24-trixie-slim` `[上游锁定值]`）。
@@ -50,7 +54,22 @@ updated: 2026-12-06
   - **探测通道没有浏览器 `Host`**：与 WS 通道一致，用容器拨号地址作 `Host` 握手并请求，`X-Forwarded-Proto` 取网关对外 scheme（`PUBLIC_ORIGIN` → `COOKIE_SECURE` → `http`）。`docker_network` 模式下拨号地址就是容器名 `dsh-user-<uid>:3080`，已在 Docker 网络内用网关自身的 `SessionProbe` + `HandshakeManager` 实测返回空闲，约 `0.04` 秒 `[实测值]`（2026-12-05，Docker Desktop / Windows）。各 `Host` / `X-Forwarded-*` 组合下该接口均未被 Host 白名单拦截 `[实测值]`。
   - **预算**：`SESSION_PROBE_TIMEOUT_SECONDS=5` `[上游默认配置]` 覆盖「读日志取令牌 + 握手 + POST」整体，不只是 POST；超时按未知处理。首次探测约 `0.03` 秒，Cookie 命中缓存后低于 `1` 毫秒 `[实测值]`（2026-12-05）。
   - **`401`**：丢弃该缓存项，本轮按未知跳过，下一轮巡检重新握手。
-  - **尚未实测**：真实智能体长任务运行时该接口返回 `running: true` 的端到端场景（需要内网模型网关），目前只有 2026-12-04 实测的包络形状与据此编写的离线单测 `[待实测]`。
+  - **运行期间如实返回 `running: true`**：2026-12-06 用本地测试桩模型实测 `[实测值]`——一轮对话处在重试退避里的 `16` 秒内，`session/list` 对该会话返回 `running: true`；本轮一结束就返回 `false`。真实模型下带工具调用的长任务仍未端到端验证 `[待实测]`。
+- **防重试等待**：DSH 对 `RATE_LIMIT` 自动重试 `5` 次（约 `16` 秒），这期间会话是「忙」，回收器不会误判为空闲；但配额超限若没被识别成 `QUOTA`，用户也要白等这 `16` 秒（见 [[PIT-021-普通429被当限流重试五次]]）。
+
+## 5. `/api/remote.mux` 流式端点与终端控制器（`[实测值]`，2026-12-06，`dsh-v0.2.2-rc.5`）
+- **一元接口**：`POST /api/<method>`，请求 `{"type":"client-request","rpcId":…,"method":…,"payload":{"args":{…}}}`，应答 `{"type":"server-response","rpcId":…,"result":{"ok":true,"value":…}}` 或 `{"ok":false,"error":{code,message,details}}`——与 `session/list` 同一种包络，判定一律先看 `result.ok`。参数形状不合是 `gateway/arguments-invalid`：`session/list` 必须带 `_request`，`settings/describe` 则不能带。
+- **流式接口**：一条 WS 上多路复用。客户端帧 `open{streamId,endpoint,payload{args}}` / `item{streamId,value}` / `end{streamId}` / `cancel{streamId}`；服务端帧 `item{streamId,value}` / `error{streamId,error}` / `end{streamId}`。
+- **心跳**：服务端每 `2` 秒发一个 ping，连续 `2` 个周期收不到 pong 就断开（实测约 `5` 秒）；正常回 pong 的连接空闲多久都在。网关转发这条 WS 时，要保证 pong 在 `2` 个周期内回到 DSH（透传或代答都行）。
+- **协议围栏**：同一 `streamId` 重复 `open` → 整条 socket 以 `1008` 关闭；`end` 之后再发该流的 `item` → `gateway/protocol`（`Remote stream uplink item after end`），只废这一条流。
+- **终端控制器**（`terminal/*`；会话在线路上的字段名是 `agentId`）：`environment` → `{cwd: /home/node/.dsh/workspace, maxInputBytes: 65536, maxBufferedBytes: 2097152, maxCols: 500, maxRows: 200, scrollback: 1000}`；shell 为 `/bin/bash -i`；`create` 幂等；每会话最多 `8` 个，第 `9` 个 → `terminal/limit-reached {limit: 8}`；终端以容器用户 `uid 1000` 运行，无沙箱、无审批。归属校验：未知会话 → `session/not-found`；跨会话改名或附着 → `terminal/unavailable`；非法 id → `gateway/internal`；已关闭的 id 不能再附着或重建。
+- **附着流**：首帧 `{type: snapshot, sequence, screen, info, writable: true, inputWindow}`；上行 `{type: write | resize, sequence, …}` 回 `{type: ack, sequence}`；输出 `{type: output, data}`；关闭后先收 `{type: state, …, writable: false}` 再收 `end`。
+
+## 6. 配置分层与 Settings 写入（`[实测值]`，2026-12-06）
+- **分层从低到高**：各 bundle 层 → 个人卷 `profiles/web/cordis.patch.yml`（Settings 的写入目标）→ home 级 `$DSH_HOME/cordis.patch.yml` → `--patch`。同一 `id` 的 `config` 整段替换（见 [[PIT-008-补丁整段替换config]]）；`--dump-config` 在每行上方标出是哪几层补丁改过它。
+- **`insert` 行不构成独占**：补丁里「不带 `insert` 且带 `config`」的行才让该条目变成「员工不可改」；`insert` 静态行与个人层互不干扰。
+- **被独占的条目**：`settings/update` 与 `settings/mutate` 返回 `settings/rejected`；写入内容等于补丁值时被接受，并把个人层的那一行覆盖掉（[[PIT-028-补丁独占条目时设置写入覆盖个人行]]）。`settings/describe` 不标记「已被独占」。
+- **规则**：平台补丁不得独占需要留给员工自建的条目（当前是 `mcp-manager`）；平台与伴侣 MCP 走 `insert` 静态行（见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2）。
 
 ## 关联笔记
 - [[单Worker防阻塞与背压铁律]]
@@ -61,5 +80,11 @@ updated: 2026-12-06
 - [[PIT-014-容器名不被信任与CIDR]]
 - [[PIT-015-握手端点不受Host约束]]
 - [[PIT-005-DSH握手激活后免Cookie放行]]
+- [[PIT-021-普通429被当限流重试五次]]
+- [[PIT-028-补丁独占条目时设置写入覆盖个人行]]
+- [[phase2_precheck_contracts]]
+- [[ADR-004-内置LLM计量代理与纯文本预设快照]]
 - [[04-06-调度代理与Nginx接入层]]
 - [[07-08-回收治理与离线交付层]]
+- [[09-二期前置实测与数据弹性底座层]]
+- [[13-受控运维面板与模板工作台层]]

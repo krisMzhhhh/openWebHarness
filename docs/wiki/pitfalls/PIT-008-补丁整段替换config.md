@@ -34,7 +34,7 @@ updated: 2026-12-06
 - 每个 `- id: <target>` 补丁必须完整声明其 `config` 对象；`llm-pi-ai` 的 `providers` 必须按路由名作字典 Key。
 - 严禁直接 patch `preset-standard` 来改 Skills 目录（会冲掉 180 行内置工具树），统一改用环境变量 `DSH_BUNDLED_SKILL_DIR=/etc/openharness/skills` 只读挂载 `[实测值]`。
 - 现有实现：`gateway/app/presets/injector.py` 的 `render_cordis_patch` 一次输出全部段落，每段都是完整的 `config`。
-- 二期注意：个人 MCP、伴侣 MCP 要与平台条目合并时，合并的粒度是整个 `servers` 映射；个人配置与 `--patch` 谁覆盖谁尚未实测 `[待实测]`（[[09-二期前置实测与数据弹性底座层]] 的 P2-1）。
+- 二期注意（2026-12-06 实测，[[phase2_precheck_contracts]] P2-1）：补丁与个人配置谁覆盖谁已有定论——分层从低到高是 bundle 层 → 个人卷 profile 补丁 → home 级补丁 → `--patch`，补丁独占 `mcp-manager.config` 后个人条目全部失效、写入被拒。所以平台 MCP 改走 `insert` 静态行，不去合并 `servers` 映射；详见 [[PIT-028-补丁独占条目时设置写入覆盖个人行]]。
 
 ## 关联笔记
 - [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]
