@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from urllib.parse import quote
 
@@ -23,6 +24,7 @@ from app.runtime.token_extractor import extract_launch_token
 
 TOKEN_RETRY_ATTEMPTS = 6
 TOKEN_RETRY_DELAY_SECONDS = 0.25
+REHANDSHAKE_COOLDOWN_SECONDS = 2.0
 
 _CacheKey = tuple[str, str, str, str]
 _in_token_exchange = ContextVar("in_dsh_token_exchange", default=False)
@@ -67,17 +69,46 @@ class HandshakeManager:
         *,
         token_retry_attempts: int = TOKEN_RETRY_ATTEMPTS,
         token_retry_delay: float = TOKEN_RETRY_DELAY_SECONDS,
+        rehandshake_cooldown_seconds: float = REHANDSHAKE_COOLDOWN_SECONDS,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if token_retry_attempts < 1:
             raise ValueError("token_retry_attempts must be >= 1")
         if token_retry_delay < 0:
             raise ValueError("token_retry_delay must be >= 0")
+        if rehandshake_cooldown_seconds < 0:
+            raise ValueError("rehandshake_cooldown_seconds must be >= 0")
         self._runtime = runtime
         self._client = client
         self._token_retry_attempts = token_retry_attempts
         self._token_retry_delay = token_retry_delay
+        self._rehandshake_cooldown = rehandshake_cooldown_seconds
+        self._clock = clock or time.monotonic
         self._cache: dict[_CacheKey, str] = {}
         self._locks: dict[_CacheKey, asyncio.Lock] = {}
+        self._cooldown_until: dict[_CacheKey, float] = {}
+
+    def is_in_cooldown(
+        self,
+        user_id: str,
+        dial_authority: str,
+        authority_host: str,
+        proto: str,
+        rejected_cookie: str,
+    ) -> bool:
+        """True when a repeat 401 for ``rejected_cookie`` is still within cooldown."""
+        if self._rehandshake_cooldown <= 0:
+            return False
+        key: _CacheKey = (user_id, dial_authority, authority_host, proto)
+        if self._cache.get(key) != rejected_cookie:
+            return False
+        until = self._cooldown_until.get(key)
+        if until is None:
+            return False
+        if self._clock() < until:
+            return True
+        self._cooldown_until.pop(key, None)
+        return False
 
     async def get_cookie(
         self,
@@ -100,6 +131,10 @@ class HandshakeManager:
             if cached is not None and cached != stale_cookie:
                 return cached
             if stale_cookie is not None and cached == stale_cookie:
+                if self._rehandshake_cooldown > 0 and self._clock() < self._cooldown_until.get(
+                    key, 0.0
+                ):
+                    return cached
                 self._cache.pop(key, None)
 
             token = await self._poll_launch_token(user_id)
@@ -126,6 +161,10 @@ class HandshakeManager:
             if not cookie:
                 raise HandshakeError("upstream did not issue dsh-auth cookie")
             self._cache[key] = cookie
+            if stale_cookie is not None and cookie == stale_cookie and self._rehandshake_cooldown > 0:
+                self._cooldown_until[key] = self._clock() + self._rehandshake_cooldown
+            else:
+                self._cooldown_until.pop(key, None)
             return cookie
 
     async def _poll_launch_token(self, user_id: str) -> str:
@@ -142,12 +181,16 @@ class HandshakeManager:
         """Drop every cached cookie for ``user_id`` (e.g. on container stop/restart)."""
         for key in [k for k in self._cache if k[0] == user_id]:
             self._cache.pop(key, None)
+        for key in [k for k in self._cooldown_until if k[0] == user_id]:
+            self._cooldown_until.pop(key, None)
 
     def invalidate_entry(
         self, user_id: str, dial_authority: str, authority_host: str, proto: str
     ) -> None:
         """Drop a single cached cookie entry."""
-        self._cache.pop((user_id, dial_authority, authority_host, proto), None)
+        key: _CacheKey = (user_id, dial_authority, authority_host, proto)
+        self._cache.pop(key, None)
+        self._cooldown_until.pop(key, None)
 
     def invalidate_runtime_ready(self, user_id: str) -> None:
         """Drop any cached runtime readiness entry for ``user_id``."""

@@ -363,6 +363,12 @@ async def update_user(user_id: str, request: Request) -> Response:
         target=info.username,
         detail="fields=" + ",".join(sorted(changes)),
     )
+    if "password" in changes or changes.get("is_disabled") is True:
+        current_token = request.cookies.get(request.app.state.settings.effective_cookie_name)
+        request.app.state.sessions.revoke_user(
+            user_id,
+            keep_token=current_token if user_id == admin.user_id else None,
+        )
     container = (
         await _sleep_after_role_change(request.app, user_id, admin.user_id)
         if "role" in changes

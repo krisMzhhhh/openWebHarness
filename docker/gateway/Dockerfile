@@ -14,4 +14,4 @@ RUN pip install --no-cache-dir /app/gateway
 WORKDIR /app/gateway
 EXPOSE 8080
 
-CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--loop", "uvloop", "--no-access-log"]
+CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--loop", "uvloop", "--no-access-log", "--timeout-graceful-shutdown", "10"]

@@ -73,6 +73,17 @@ class SessionStore:
         if token:
             self._items.pop(token, None)
 
+    def revoke_user(self, user_id: str, *, keep_token: str | None = None) -> int:
+        """Revoke every session belonging to ``user_id`` (optionally sparing ``keep_token``)."""
+        targets = [
+            token
+            for token, (owner, _expires_at) in self._items.items()
+            if owner == user_id and token != keep_token
+        ]
+        for token in targets:
+            self._items.pop(token, None)
+        return len(targets)
+
 
 def attach_session_cookie(response: Response, settings: Settings, token: str) -> None:
     """Set the session cookie. ``__Host-`` cookies are ``Secure`` + ``Path=/`` and have no ``Domain``."""

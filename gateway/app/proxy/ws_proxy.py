@@ -44,6 +44,12 @@ def _safe_close_code(code: int | None, default: int = 1000) -> int:
     return default
 
 
+async def _deny(websocket: WebSocket, status_code: int, detail: str) -> None:
+    await websocket.send_denial_response(
+        JSONResponse({"detail": detail}, status_code=status_code)
+    )
+
+
 class WsProxy:
     """Bidirectional WebSocket proxy with bounded frames and immediate cleanup."""
 
@@ -99,14 +105,10 @@ class WsProxy:
                     user_id, endpoint, endpoint.authority, proto
                 )
             except HandshakeError:
-                await websocket.send_denial_response(
-                    JSONResponse({"detail": "upstream handshake failed"}, status_code=502)
-                )
+                await _deny(websocket, 502, "upstream handshake failed")
                 return
             except BackendError:
-                await websocket.send_denial_response(
-                    JSONResponse({"detail": "upstream unavailable"}, status_code=503)
-                )
+                await _deny(websocket, 503, "upstream unavailable")
                 return
 
             raw_subprotocols = websocket.headers.get("sec-websocket-protocol")
@@ -142,6 +144,10 @@ class WsProxy:
                 except InvalidStatus as exc:
                     if exc.response.status_code != 401:
                         raise
+                    if self._handshake.is_in_cooldown(
+                        user_id, endpoint.authority, endpoint.authority, proto, cookie
+                    ):
+                        raise
                     cookie = await self._handshake.get_cookie(
                         user_id,
                         endpoint,
@@ -151,20 +157,14 @@ class WsProxy:
                     )
                     upstream = await _dial(cookie)
             except BackendError:
-                await websocket.send_denial_response(
-                    JSONResponse({"detail": "upstream unavailable"}, status_code=503)
-                )
+                await _deny(websocket, 503, "upstream unavailable")
                 return
             except HandshakeError:
-                await websocket.send_denial_response(
-                    JSONResponse({"detail": "upstream handshake failed"}, status_code=502)
-                )
+                await _deny(websocket, 502, "upstream handshake failed")
                 return
             except (InvalidStatus, WebSocketException, OSError, TimeoutError):
                 self._handshake.invalidate_runtime_ready(user_id)
-                await websocket.send_denial_response(
-                    JSONResponse({"detail": "upstream unavailable"}, status_code=502)
-                )
+                await _deny(websocket, 502, "upstream unavailable")
                 return
 
             accepted_subprotocol = upstream.subprotocol

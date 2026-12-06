@@ -1758,3 +1758,31 @@ def test_the_shared_probe_takes_the_public_scheme(tmp_path: Path) -> None:
     for overrides, proto in cases:
         app = create_app(settings(tmp_path, **overrides))
         assert app.state.session_probe.proto == proto, overrides
+
+
+async def test_password_reset_revokes_other_sessions_but_keeps_admins_own(apps: Apps) -> None:
+    h = apps()
+    async with running(h.app) as admin_client:
+        await login(admin_client, "admin", ADMIN_PASSWORD)
+        await create(admin_client, "bob", password=BOB_PASSWORD)
+
+        # Bob logs in on his own client, then admin resets Bob's password.
+        async with AsyncClient(
+            transport=ASGITransport(app=h.app), base_url="http://testserver"
+        ) as bob_client:
+            await login(bob_client, "bob", BOB_PASSWORD)
+            assert (await bob_client.get("/api/me")).status_code == 200
+            reset = await patch(admin_client, "bob", {"password": "bob-new-password"})
+            assert reset.status_code == 200
+            assert (await bob_client.get("/api/me")).status_code == 401
+
+        # A second admin session is revoked on self-password change; current one stays alive.
+        async with AsyncClient(
+            transport=ASGITransport(app=h.app), base_url="http://testserver"
+        ) as other_admin:
+            await login(other_admin, "admin", ADMIN_PASSWORD)
+            assert (await other_admin.get("/api/me")).status_code == 200
+            self_reset = await patch(admin_client, "admin", {"password": "admin-new-password"})
+            assert self_reset.status_code == 200
+            assert (await admin_client.get("/api/me")).status_code == 200
+            assert (await other_admin.get("/api/me")).status_code == 401

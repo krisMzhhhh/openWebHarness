@@ -693,6 +693,7 @@ async def test_sse_keepalive_and_slot_release_on_completion_and_cancel(
     runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=sse1\n"
 
     observed_in_flight: list[int] = []
+    upstream_closed = threading.Event()
     store = InMemoryStateStore()
 
     async def handler(req: RecordedHttpRequest, writer: asyncio.StreamWriter) -> bool:
@@ -711,8 +712,19 @@ async def test_sse_keepalive_and_slot_release_on_completion_and_cancel(
         )
         await writer.drain()
         if req.raw_target == "/events-cancel":
-            # Leave the upstream open past the client's disconnect deadline.
-            await asyncio.sleep(5)
+            # Leave the upstream open past the client's disconnect deadline and
+            # detect when the gateway closes the upstream socket.
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.06)
+                    writer.write(b": upstream-ping\n\n")
+                    await writer.drain()
+                    if writer.is_closing():
+                        break
+            except (ConnectionError, OSError):
+                pass
+            finally:
+                upstream_closed.set()
             return False
         await asyncio.sleep(0.12)
         writer.write(b"\xef")
@@ -744,7 +756,9 @@ async def test_sse_keepalive_and_slot_release_on_completion_and_cancel(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        server = uvicorn.Server(
+            uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=5)
+        )
         serving = asyncio.create_task(server.serve(sockets=[sock]))
         try:
             async with asyncio.timeout(2):
@@ -759,8 +773,14 @@ async def test_sse_keepalive_and_slot_release_on_completion_and_cancel(
                 combined = b"".join(chunks)
                 assert observed_in_flight == [1]
                 assert SSE_KEEPALIVE_FRAME in combined
-                assert b"data: hello\r\n\r\n" in combined
-                assert b"data: after\n\n" in combined
+                hello_idx = combined.index(b"data: hello\r\n\r\n")
+                after_idx = combined.index(b"data: after\n\n")
+                assert hello_idx < after_idx
+                assert SSE_KEEPALIVE_FRAME in combined[:hello_idx]
+                assert (
+                    SSE_KEEPALIVE_FRAME
+                    in combined[hello_idx + len(b"data: hello\r\n\r\n") : after_idx]
+                )
                 assert store.in_flight("alice") == 0
 
                 # Close the real downstream socket while the upstream is still open.
@@ -768,8 +788,8 @@ async def test_sse_keepalive_and_slot_release_on_completion_and_cancel(
                     assert resp2.status_code == 200
                     assert await anext(resp2.aiter_bytes()) == SSE_KEEPALIVE_FRAME
                     assert store.in_flight("alice") == 1
-                async with asyncio.timeout(1):
-                    while store.in_flight("alice"):
+                async with asyncio.timeout(2):
+                    while store.in_flight("alice") or not upstream_closed.is_set():
                         await asyncio.sleep(0.01)
         finally:
             server.should_exit = True
@@ -1425,3 +1445,113 @@ async def test_upstream_connection_error_returns_502_and_logs_redacted_warning(
     assert "cookie-secret" not in caplog.text
     assert "query-secret" not in caplog.text
     assert "tok-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_persistent_401_rehandshake_cooldown_prevents_log_storm(
+    tmp_path: Path, upstream: UpstreamHarness
+) -> None:
+    endpoint = Endpoint("127.0.0.1", upstream.http_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.running["alice"] = endpoint
+    runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=tok1\n"
+
+    def handler(req: RecordedHttpRequest, writer: asyncio.StreamWriter) -> None:
+        if req.raw_target.startswith("/?token="):
+            _write_http_response(
+                writer, 303, "See Other", [("Set-Cookie", "dsh-auth-sid=v1; Path=/")], b""
+            )
+            return
+        _write_http_response(writer, 401, "Unauthorized", [], b"always-401")
+
+    upstream.http_handler = handler
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
+    app = create_app(
+        _settings(tmp_path),
+        database=db,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=InMemoryStateStore(),
+        preset_injector=FakeInjector(),
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await _login(client, "alice")
+                # 4 persistent 401 GETs: 1 initial handshake + 1 re-handshake, then cooled down.
+                for i in range(4):
+                    r = await client.get(f"/u/alice/keep-401/{i}")
+                    assert r.status_code == 401
+                assert len(upstream.handshake_requests) == 2
+                assert len(runtime.read_log_calls) == 2
+
+                # Explicit invalidation (e.g. restart) clears cooldown immediately.
+                app.state.handshake.invalidate("alice")
+                r_after = await client.get("/u/alice/keep-401/after")
+                assert r_after.status_code == 401
+                assert len(upstream.handshake_requests) == 4
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_idempotent_get_retries_once_on_stale_pool_connection_but_post_does_not(
+    tmp_path: Path,
+) -> None:
+    endpoint = Endpoint("127.0.0.1", 39999)
+    runtime = FakeRuntime(endpoint)
+    runtime.running["alice"] = endpoint
+    runtime.logs["alice"] = "dsh web: http://127.0.0.1/?token=tok1\n"
+
+    attempts = {"get": 0, "post": 0}
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/" and "token=" in request.url.query.decode("latin-1"):
+            return httpx.Response(
+                303, headers=[("Set-Cookie", "dsh-auth-sid=v1; Path=/")]
+            )
+        if request.method == "GET":
+            attempts["get"] += 1
+            if attempts["get"] == 1:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return httpx.Response(200, stream=httpx.ByteStream(b"recovered-get"))
+        attempts["post"] += 1
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    proxy_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(transport_handler),
+        trust_env=False,
+        follow_redirects=False,
+    )
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 't.db').as_posix()}")
+    store = InMemoryStateStore()
+    app = create_app(
+        _settings(tmp_path),
+        database=db,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=store,
+        preset_injector=FakeInjector(),
+        proxy_http_client=proxy_client,
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await _login(client, "alice")
+                ok = await client.get("/u/alice/ping")
+                assert ok.status_code == 200
+                assert ok.content == b"recovered-get"
+                assert attempts["get"] == 2
+                assert store.in_flight("alice") == 0
+
+                bad = await client.post("/u/alice/submit", content=b"x", headers=ORIGIN)
+                assert bad.status_code == 502
+                assert attempts["post"] == 1
+                assert store.in_flight("alice") == 0
+    finally:
+        await proxy_client.aclose()
+        await db.dispose()

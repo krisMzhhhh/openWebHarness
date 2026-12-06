@@ -235,7 +235,11 @@ def test_nginx_and_compose_dev_static_contracts() -> None:
     assert str(gw_env["COOKIE_SECURE"]).lower() == "true"
     assert str(gw_env["MAX_BODY_MB"]) == "300"
     assert gw_env["RUNTIME_NETWORK_MODE"] == "docker_network"
+    assert compose["services"]["gateway"]["stop_grace_period"] == "20s"
     assert compose["networks"]["docker_ctl"]["internal"] is True
+
+    dockerfile = (REPO_ROOT / "docker" / "gateway" / "Dockerfile").read_text(encoding="utf-8")
+    assert "--timeout-graceful-shutdown" in dockerfile
 
 
 def test_gen_self_signed_cert_generates_san_and_respects_existing(tmp_path: Path) -> None:

@@ -53,6 +53,8 @@ _HOP_BY_HOP = frozenset(
     }
 )
 _STRIP_REQUEST_EXACT = frozenset({"cookie", "host", "content-length", "forwarded", "x-real-ip"})
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_RETRYABLE_POOL_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 _NO_STORE = {"cache-control": "no-store"}
 _EOF = object()
 
@@ -357,33 +359,36 @@ class HttpProxy:
 
             if upstream_resp.status_code == 401:
                 if isinstance(body, bytes):
-                    await upstream_resp.aclose()
-                    upstream_resp = None
-                    try:
-                        cookie = await self._handshake.get_cookie(
-                            user_id, endpoint, browser_host, proto, stale_cookie=cookie
+                    if not self._handshake.is_in_cooldown(
+                        user_id, endpoint.authority, browser_host, proto, cookie
+                    ):
+                        await upstream_resp.aclose()
+                        upstream_resp = None
+                        try:
+                            cookie = await self._handshake.get_cookie(
+                                user_id, endpoint, browser_host, proto, stale_cookie=cookie
+                            )
+                        except HandshakeError:
+                            return JSONResponse(
+                                {"detail": "upstream handshake failed"},
+                                status_code=502,
+                                headers=_NO_STORE,
+                            )
+                        except BackendError:
+                            return JSONResponse(
+                                {"detail": "upstream unavailable"},
+                                status_code=503,
+                                headers=_NO_STORE,
+                            )
+                        retry_headers = [
+                            (k, cookie if k == "cookie" else v) for k, v in upstream_headers
+                        ]
+                        upstream_resp, error_resp = await self._send_upstream(
+                            user_id, request.method, upstream_url, retry_headers, body, abort_state
                         )
-                    except HandshakeError:
-                        return JSONResponse(
-                            {"detail": "upstream handshake failed"},
-                            status_code=502,
-                            headers=_NO_STORE,
-                        )
-                    except BackendError:
-                        return JSONResponse(
-                            {"detail": "upstream unavailable"},
-                            status_code=503,
-                            headers=_NO_STORE,
-                        )
-                    retry_headers = [
-                        (k, cookie if k == "cookie" else v) for k, v in upstream_headers
-                    ]
-                    upstream_resp, error_resp = await self._send_upstream(
-                        user_id, request.method, upstream_url, retry_headers, body, abort_state
-                    )
-                    if error_resp is not None:
-                        return error_resp
-                    assert upstream_resp is not None
+                        if error_resp is not None:
+                            return error_resp
+                        assert upstream_resp is not None
                 else:
                     self._handshake.invalidate_entry(
                         user_id, endpoint.authority, browser_host, proto
@@ -534,31 +539,36 @@ class HttpProxy:
         abort_state: list[str],
     ) -> tuple[httpx.Response | None, Response | None]:
         content: bytes | AsyncIterator[bytes] | None = body if body != b"" else None
-        req = self._client.build_request(method, url, headers=headers, content=content)
-        try:
-            resp = await self._client.send(req, stream=True)
-            return resp, None
-        except _PayloadTooLarge:
-            return None, JSONResponse({"detail": "payload too large"}, status_code=413)
-        except _ClientAborted:
-            return None, Response(status_code=499)
-        except httpx.HTTPError as exc:
-            if abort_state:
-                reason = abort_state[-1]
-                if reason == "too_large":
-                    return None, JSONResponse({"detail": "payload too large"}, status_code=413)
-                if reason == "client_aborted":
-                    return None, Response(status_code=499)
-            self._handshake.invalidate_runtime_ready(user_id)
-            logger.warning(
-                "upstream HTTP error user=%s method=%s exc=%s",
-                user_id,
-                method,
-                type(exc).__name__,
-            )
-            return None, JSONResponse(
-                {"detail": "upstream unavailable"}, status_code=502, headers=_NO_STORE
-            )
+        can_retry = method.upper() in _IDEMPOTENT_METHODS and isinstance(body, bytes)
+        for attempt in range(2):
+            req = self._client.build_request(method, url, headers=headers, content=content)
+            try:
+                resp = await self._client.send(req, stream=True)
+                return resp, None
+            except _PayloadTooLarge:
+                return None, JSONResponse({"detail": "payload too large"}, status_code=413)
+            except _ClientAborted:
+                return None, Response(status_code=499)
+            except httpx.HTTPError as exc:
+                if abort_state:
+                    reason = abort_state[-1]
+                    if reason == "too_large":
+                        return None, JSONResponse({"detail": "payload too large"}, status_code=413)
+                    if reason == "client_aborted":
+                        return None, Response(status_code=499)
+                if attempt == 0 and can_retry and isinstance(exc, _RETRYABLE_POOL_ERRORS):
+                    continue
+                self._handshake.invalidate_runtime_ready(user_id)
+                logger.warning(
+                    "upstream HTTP error user=%s method=%s exc=%s",
+                    user_id,
+                    method,
+                    type(exc).__name__,
+                )
+                return None, JSONResponse(
+                    {"detail": "upstream unavailable"}, status_code=502, headers=_NO_STORE
+                )
+        raise AssertionError("unreachable")
 
     def _filter_response_headers(
         self,
