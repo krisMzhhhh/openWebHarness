@@ -1,6 +1,6 @@
 ---
 type: log
-updated: 2026-12-05
+updated: 2026-12-06
 ---
 
 # OpenWebHarness 知识库变更时间线（`docs/log.md`）
@@ -53,3 +53,7 @@ updated: 2026-12-05
 - **交付**：新增 `deploy/nginx/dsh-portal.conf`（TLS、`300m` 对齐、`/u/` 禁尾斜杠与关缓冲、`3600s` WS 超时、`/login` `30r/m` 限流）、`scripts/gen_self_signed_cert.py`、`docker/gateway/Dockerfile` 与 `deploy/docker-compose.dev.yml`（三网隔离 + `docker-socket-proxy` `EXEC=0`）；`gateway/app/main.py` 默认装配 `DockerBackend`/代理层并注册全局异常脱敏处理器，`Settings` 新增 `host_data_dir` DooD 挂载映射。
 - **修复与实测**：同步修复 [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] 两个 P2（阻断上游覆盖门户会话 Cookie、5s 就绪缓存 + 并发冷启动去重）及主要 P3；离线 `pytest` 175 通过、6 跳过 `[实测值]`，真机 `tests/test_proxy_live.py` + `tests/test_layer6_nginx_live.py` 经真实 `nginx:1.27-alpine` HTTPS 全过（含 35 MiB 上传、301 MiB 413、SSE 刷屏强断槽位归零与 `/login` 429）`[实测值]`；`openharness-gateway:dev` 镜像构建与 `uvloop` 自检通过。
 - **接力**：[[status]] 与 [[index]] 切换至第 7 层 [[07-08-回收治理与离线交付层]]；`kb.py lint` 0 死链、0 结构错误。
+
+## 2026-12-06 — 完成第 7 层与一期遗留收口，并完成二期/三期立项与知识库增量编译
+- **一期收口**：完成第 7 层防误杀 `Reaper`、最小只读运维视图、[[PIT-005-DSH握手激活后免Cookie放行]] 与 [[PIT-006-第6层Nginx真机测试的关闭挂死与假上游竞争]]，并收尾补齐 401 重握冷却、幂等连接单次重试、改密/停用即时吊销活跃会话与容器优雅停机时限（`gateway/` 离线 `pytest` `270` 通过、`11` 跳过 `[实测值]`）；原第 8 层因暂无 Ubuntu 生产机后移入三期模块 B/C。
+- **二期/三期立项与编译**：落盘原始基线 [[openWebHarness-v2]]、[[openWebHarness-v2-dev-order]]、[[openWebHarness-v3-roadmap]]（全栈锁定仅支持 Windows 与 Linux，剔除 macOS），按一层一篇增量编译 [[ADR-004-内置LLM计量代理与纯文本预设快照]]、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 及第 `09`~`13` 层开发卡、刷新 [[99-二期演进扩展槽]] / [[index]] / [[status]]，并通过 `kb.py lint` 全库零死链、零孤立页、零结构错误体检。

@@ -1,36 +1,29 @@
 ---
 type: status
-current_step: 07-reaper
-updated: 2026-12-05
+current_step: 09-base-v2
+updated: 2026-12-06
 ---
 
 # 项目实时接力看板（`docs/status.md`）
 
-> 本文件保持 **50 行以内**。并行分支禁止修改，合入 `main` 时由单写者统一刷新。
+> 本文件严格保持 **50 行以内**。全栈平台边界已锁定为**仅支持 Windows 与 Linux（不含 macOS）**。
 
 ## 当前状态
-- **当前所处阶段**：**第 6 层（Nginx 接入、主程序装配与 PIT-004 核心修复）已完成，一期首个可用闭环跑通，下一入口是第 7 层防误杀回收治理与只读运维视图**
-- **前置实测与镜像**：已构建锁定镜像 `openharness-dsh:dsh-v0.2.2-rc.5`（`docker/dsh/`）与 `openharness-gateway:dev`（`docker/gateway/`），跑通 `scripts/verify_dsh_contract.py` 全 10 项验证并产出 [[capacity_and_security]] 与 [[PIT-002-Cordis补丁整段替换与权限预设校验崩溃]]。
-- **网关与接入层就绪**：`gateway/` 下离线 `pytest` 175 通过、6 跳过 `[实测值]`；真机联调 `OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py tests/test_layer6_nginx_live.py -s -v` 全过（2 通过 `[实测值]`），`deploy/nginx/dsh-portal.conf`、`deploy/docker-compose.dev.yml` 与 `scripts/gen_self_signed_cert.py` 已就绪。
-
-## 已拍板前提（2026-12-04 确认）
-1. **目标同时在线人数**：当前测试阶段同时在线 `5` 人 `[规划配置值]`（`MAX_RUNNING_CONTAINERS=5`，实测 `15.5 GiB` 宿主机安全上限约 `17` 台 `[实测值]`）
-2. **局域网模型网关鉴权**：提供**受限专用子 Key** `[规划配置值]`（禁高权总 Key，见 [[安全边界与个人卷红线]]）
-3. **内网自签 HTTPS**：**启用** `[规划配置值]`（Nginx 终结自签 TLS + `COOKIE_SECURE=true`，见 [[ADR-001-技术栈选Python与Nginx必选]]）
-4. **审计留存与预设维护**：操作审计日志留存 `30` 天 `[规划配置值]`（见 [[07-08-回收治理与离线交付层]]；岗位预设默认由平台管理员兼任）
+- **当前所处阶段**：**一期第 0~7 层已全部闭环收口（原第 8 层随 Ubuntu 生产机延后并入三期）；二期/三期立项基线与知识库已编译完成，下一入口为二期第 0 步（六项增量契约探针）与第 9 层数据弹性底座**。
+- **一期代码与测试基线**：`gateway/` 下离线全量 `pytest` **270 通过、11 跳过** `[实测值]`；真机联调（`test_proxy_live.py`、`test_layer6_nginx_live.py`、`test_reaper_live.py`）全绿 `[实测值]`，且已补齐 401 重握冷却、幂等连接重试、改密/停用即时吊销活跃会话与容器优雅停机时限。
+- **镜像盘点收口（2026-12-06）**：锁定镜像 `openharness-dsh:dsh-v0.2.2-rc.5` 已确认内置 `dsh-mcp-manager`（`streamable-http` + `headers`）与 `dsh-llm-pi-ai`（引用 `include_usage`），不含 `dsh-browser-use` / `@playwright/mcp` `[实测值]`，本地伴侣正式定案走纯标准开源 MCP 桥接（[[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
 
 ## 下一位 Agent 的精确接手入口
-- **推荐动作**：按 [[07-08-回收治理与离线交付层]] 实现 **第 7 层（`gateway/app/runtime/{activity,reaper}.py`、`gateway/app/routes/admin.py`、`gateway/app/templates/admin_readonly.html`、`gateway/tests/test_reaper.py`）**。
-- **核心契约与注意点**：空闲休眠前必经 `POST /api/session/list`（带 `args: {"_request": {}}`，5 秒超时，Fail-Closed，见 [[DSH协议与代理契约]]）；`Reaper` 仅调 `RuntimeBackend` 与 `StateStore` 抽象，且须补齐网关重启对账防僵尸；[[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] 的 2 个 P2 与主要 P3 已在第 6 层修复，仅剩少量 P3 项。
-- **现有底座**：`gateway/app/main.py` 默认装配 `DockerBackend`、代理层与异常脱敏处理器；`DockerBackend` 已带 5s 就绪缓存、`invalidate_ready` 与 `HOST_DATA_DIR` DooD 映射。
+- **推荐动作**：按 [[09-二期前置实测与数据弹性底座层]] 编写并执行二期编码前六项增量探针（P2-1 ~ P2-6），将 `[待实测]` 收口为 `[实测值]` 后立即开发 **第 9 层**（`PRAGMA user_version` 幂等迁移、`container_runs` 运行时长、Fail-Closed LRU 安全腾位、`preset_hash` 换壳与 `entrypoint.sh` 个人 MCP 合并）。
+- **核心红线提醒**：① 切入第 11 层内置计量前必须提醒轮换一期旧模型子 Key（[[ADR-004-内置LLM计量代理与纯文本预设快照]]）；② 第 10 层伴侣内部端点必做「源容器 IP + 内存随机令牌」双重校验，且共享网桥非受信多租户上线须以三期模块 B（[[99-二期演进扩展槽]]）为硬闸门。
 
-## 一期分层进度总览
-- [x] 第 0 步：编码前十项实测清单（[[00-编码前十项实测清单]] · 报告见 [[capacity_and_security]]）
-- [x] 第 1 层：配置、SQLite 底座与健康探针（[[01-03-底座认证与预设注入层]]）
-- [x] 第 2 层：解耦认证授权层 `AuthProvider`（[[01-03-底座认证与预设注入层]]）
-- [x] 第 3 层：角色预设与配置注入层 `PresetInjector`（[[01-03-底座认证与预设注入层]]）
-- [x] 第 4 层：运行时调度抽象与 `DockerBackend`（[[04-06-调度代理与Nginx接入层]]）
-- [x] 第 5 层：高保真前缀透明代理层 `/u/<user>/`（[[04-06-调度代理与Nginx接入层]]）
-- [x] 第 6 层：必选接入层 Nginx + 主程序装配（[[04-06-调度代理与Nginx接入层]]）
-- [ ] 第 7 层：防误杀回收治理与最小只读运维视图（[[07-08-回收治理与离线交付层]]）
-- [ ] 第 8 层：离线全量镜像、安全边界与断网交付（[[07-08-回收治理与离线交付层]]）
+## 一期与二期分层进度总览
+- [x] 一期第 0~3 层：前置十项实测（[[capacity_and_security]]）、配置/SQLite/探针、认证 `AuthProvider`、预设 `PresetInjector`（[[01-03-底座认证与预设注入层]]）
+- [x] 一期第 4~6 层：`DockerBackend`、`/u/<user>/` 高保真代理、Nginx HTTPS 接入与总装配（[[04-06-调度代理与Nginx接入层]]）
+- [x] 一期第 7 层：防误杀 `Reaper`、最小只读运维视图与一期遗留细节收口（[[07-08-回收治理与离线交付层]]）
+- [ ] 二期第 0 步 & 第 9 层：六项增量探针 + SQLite 迁移、运行时长、LRU 腾位与预设合并（[[09-二期前置实测与数据弹性底座层]]）
+- [ ] 二期第 10 层【核心亮点】：本地伴侣反向 WSS 标准 MCP 桥接 — 10a 文件 + 10b 浏览器（[[10-本地伴侣反向WSS与标准MCP层]]）
+- [ ] 二期第 11 层：网关内置 LLM 流式计量转发、配额拦截与重启排水（[[11-内置LLM计量与配额治理层]]）
+- [ ] 二期第 12 层：门户焕新 + 零构建统一管理后台（容器 / Token / 账号与纯文本预设发版）（[[12-门户焕新与统一管理后台层]]）
+- [ ] 二期第 13 层：13a 受控运维面板（日志/重置配置/清卷审计/磁盘告警/可选终端）+ 13b `/t/<role>/` 模板台（[[13-受控运维面板与模板工作台层]]）
+- [ ] 三期选装槽（模块 A~F）：伴侣单包开关与桌面驱动拆包、Ubuntu 安全与离线整包、Verdaccio、SSO、变体镜像/gVisor、千人扩容（[[99-二期演进扩展槽]]）
