@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app.db.migrations import run_migrations
 from app.db.models import Base
 
 
@@ -33,9 +34,11 @@ class Database:
     engine: AsyncEngine
     session_factory: async_sessionmaker[AsyncSession]
 
+    async def migrate(self) -> int:
+        return await run_migrations(self.engine)
+
     async def create_all(self) -> None:
-        async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await self.migrate()
 
     async def dispose(self) -> None:
         await self.engine.dispose()

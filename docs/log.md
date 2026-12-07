@@ -100,3 +100,16 @@ updated: 2026-12-06
 
 - **更正（同一日稍后）**：上一条的镜像标签改为 `tecnativa/docker-socket-proxy:lts@sha256:2f1c79c1…`（HAProxy `3.4.9`）。上游编号标签最高只到 `v0.5.0`，`latest` 与 `lts` 是同一条每日重建的浮动线、没有与原实测镜像同版本的编号标签，所以按用户意见锁 LTS 线的 digest；`compose`、`versions.env` 与两个脚本同步。在该镜像上重跑：二期六项 `49` 条断言全过、一期十项全过（`EXEC` 拦截 `403`）`[实测值]`。同时给 `verify_dsh_contract.py` 的 `docker_rm_force` 加上 `-v`（[[PIT-017-匿名卷泄漏]]），重跑后零匿名卷残留；`kb.py lint` 0 错 0 警，`pytest` `287` 通过、`11` 跳过 `[实测值]`。
 - **过程中的一次失误**：收尾时一条检查命令误带了 `git stash`，把当时已跟踪文件的改动暂存走，随后恢复（`stash pop`）并复核；期间 `log.md` 一度多出一段重复的旧条目，已删除，现在只追加不重复。
+
+## 2026-12-07 — 完成第 9 层：二期 SQLite 迁移器、运行时长、Fail-Closed LRU 腾位与静态 MCP 按用户渲染
+- **交付**：`gateway/app/db/{models.py, migrations.py, database.py}` 新增 `container_runs`、`llm_usage_events`、`token_quotas`、`companion_devices` 四表与基于 `PRAGMA user_version=2` 的事务化幂等迁移器；`gateway/app/runtime/duration.py` 持久化容器启停区间并接入启动、`reconcile`、空闲休眠、LRU 腾位、手动重启与改角色休眠，`/api/admin/overview` 同步输出 `current_run_seconds`、`total_run_seconds`、`preset_hash` 与 `lru_evictions_total`；`DockerBackend` 落地 `openharness.preset_hash` 换壳与满载 Fail-Closed LRU 腾位（`in_flight == 0` 且 `session/list` 确认空闲，非阻塞逐出锁防死锁）；`gateway/app/presets/{schemas.py, injector.py}` 移除 `mcp-manager` 独占并改为 `platform-` / `companion-` 前缀 `insert` 静态 `dsh-mcp-client` 行（强制 `startupTimeoutMs`、`!!js` 令牌表达式与按用户隔离渲染）。
+- **核对**：离线 `pytest` `299` 通过、`11` 跳过 `[实测值]`（2026-12-07，Windows；含新建 `gateway/tests/test_layer9_base_v2.py` 11 例，跳过的是需要真机的用例，原有解耦红线测试照常通过）；`kb.py lint`（Obsidian CLI 在线模式）0 死链、0 孤立页、0 结构错误与警告，冷启动三文件 `3442/5000` 字符 `[实测值]`；进度见 [[status]] 与 [[09-二期前置实测与数据弹性底座层]]。
+
+## 2026-12-07 — 第 9 层复审：修正时长台账与迁移事务化，更正文档数字，排后事项入卡
+- **复审结论**：四项交付按 [[09-二期前置实测与数据弹性底座层]] 与 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 落地，红线全部守住（未碰 DSH；`routes/` 没有直接引入 docker 或查 `User` 表；docker 调用与补丁渲染都在线程里）；渲染出的静态 MCP 行与 `scripts/verify_v2_contracts.py` 在真机上验证过的形状一致。
+- **更正上一条**：上一条写的 `pytest` `293` 通过、`17` 跳过、新文件 `9` 例复现不出来，已在原位改为复跑结果——当时实际是 `299` 通过、`11` 跳过、新文件 `11` 例 `[实测值]`（2026-12-07，Windows）。「三项解耦红线」是别处原有的测试，不在新文件里。
+- **修正 1（时长台账）**：容器自行退出（崩溃、OOM、被人手动 `docker stop`）后区间不闭合。复现：运行 1 小时后退出，5 分钟后面板仍显示「本次运行 1h05m」并继续增长，回收器巡检不闭合，用户下次启动时停机的 6 小时被整段记成运行时长（1h 记成 7h05m）。现在 `Reaper.sweep()` 每轮拿到容器列表后按引擎对齐一次（用 `finished_at` 闭合；列不出容器时不动，否则空列表会把所有区间都闭合）。顺带加固两处：`paused` 容器视为仍在运行（否则恢复后会多出一段重叠区间）；重复的未闭合区间按保留区间的起点截断（对齐变频繁后，启动与巡检并发时会各写一行，原先会重复计时）`[实测值]`。
+- **修正 2（迁移事务化）**：原实现用 `engine.begin()`，但 pysqlite 只在 DML 前自己开事务，DDL 与 `PRAGMA user_version` 逐条自动提交——实测某步中途失败后，已建的表留在库里、版本号照写，「事务化」名不副实。现在在迁移用的那条连接上显式发 `BEGIN`：某一步失败整步回滚，版本号停在上一步，下次启动从失败的那一步继续；连接池里其他连接的事务行为不变 `[实测值]`。
+- **补测**：`gateway/tests/test_reaper.py` 的 `make` 基座带上时长台账（与生产装配一致），新增 7 例：空闲休眠闭合、容器自行退出后巡检闭合、列不出容器时不动、`paused`、启动 `reconcile` 补开、手动重启、改角色休眠；`gateway/tests/test_layer9_base_v2.py` 新增 2 例：迁移某步失败整步回滚、重复区间截断。
+- **排后事项入卡**：满载腾位只有 `session/list` 一道保险、腾位过程占着全局创建门、腾位策略放在 Docker 后端且停止流程与 `stop()` 重复、迁移 DDL 与 ORM 两处真源、时长的精度与增长——逐条写进 [[09-二期前置实测与数据弹性底座层]] 的「遗留事项」；其中全表加载一条在 [[12-门户焕新与统一管理后台层]] 容器面板处留了指针。
+- **核对**：离线 `pytest` `308` 通过、`11` 跳过 `[实测值]`（2026-12-07，Windows；跳过的是需要 `OPENHARNESS_LIVE_DOCKER=1` 的真机用例）；`kb.py lint`（Obsidian CLI 在线模式）0 死链、0 孤立页、0 结构错误与警告，冷启动三文件 `3484/5000` 字符 `[实测值]`。真机 Docker 端到端仍待联调 `[待实测]`；联调时最先验「真实模型长任务下 `session/list` 是否如实返回 `running: true`」（[[DSH协议与代理契约]] §4），满载腾位只有这一道保险。

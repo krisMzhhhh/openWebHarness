@@ -106,9 +106,7 @@ def test_shipped_default_preset_matches_the_locked_patch() -> None:
         "provider": "lan-gateway",
         "model": "deepseek-v3",
     }
-    server = by_id["mcp-manager"]["config"]["servers"]["lan-kb"]
-    assert server["transport"] == "streamable-http"
-    assert server["headers"]["X-OpenHarness-Role"] == "default"
+    assert "mcp-manager" not in by_id
     assert by_id["plugin-manager"]["config"]["registry"] == "http://verdaccio:4873/"
     assert by_id["plugin-manager"]["config"]["fallbackRegistries"] == []
     assert by_id["sandbox-policy"]["config"]["mode"] == "danger-full-access"
@@ -123,9 +121,19 @@ def test_shipped_default_preset_matches_the_locked_patch() -> None:
     assert "danger-full-access" in permission["presets"]
 
     insert = next(item["insert"] for item in docs if "insert" in item)
-    assert [entry["id"] for entry in insert] == ["plugin-market", "ui-plugin-market"]
-    assert insert[0]["name"] == "@deepseek-ai/dsh-plugin-market"
-    assert insert[0]["disabled"] == "!ctx.get('profileContext')"
+    assert [entry["id"] for entry in insert] == [
+        "mcp-platform-lan-kb",
+        "plugin-market",
+        "ui-plugin-market",
+    ]
+    mcp_entry = insert[0]
+    assert mcp_entry["name"] == "@deepseek-ai/dsh-mcp-client"
+    assert mcp_entry["config"]["serverName"] == "platform-lan-kb"
+    assert mcp_entry["config"]["transport"] == "streamable-http"
+    assert mcp_entry["config"]["startupTimeoutMs"] == 4000
+    assert mcp_entry["config"]["headers"]["X-OpenHarness-Role"] == "default"
+    assert insert[1]["name"] == "@deepseek-ai/dsh-plugin-market"
+    assert insert[1]["disabled"] == "!ctx.get('profileContext')"
     assert "!!js" in patch
     assert PERSONAL_VOLUME not in patch
     assert not re.search(r"\bnpx\b", patch, re.I)

@@ -46,6 +46,7 @@ from app.runtime.base import (
     LOG_TAIL_LINES,
     MANAGED_BY,
     MAX_IN_FLIGHT_PER_USER,
+    PRESET_HASH_LABEL,
     ROLE_LABEL,
     USER_LABEL,
     BackendError,
@@ -449,6 +450,8 @@ async def test_launch_creates_one_hardened_labelled_container(tmp_path: Path) ->
     }
     labels = dict(kwargs["labels"])
     created_at = datetime.fromisoformat(labels.pop(CREATED_AT_LABEL))
+    preset_hash = labels.pop(PRESET_HASH_LABEL)
+    assert preset_hash == make_spec().preset_hash
     assert labels == {"managed-by": MANAGED_BY, USER_LABEL: "alice", ROLE_LABEL: "default"}
     assert abs(datetime.now(timezone.utc) - created_at) < timedelta(minutes=1)
     # Planned hard quotas and the ADR-003 hardening.
@@ -650,7 +653,7 @@ async def test_warm_wake_starts_the_stopped_shell_on_a_new_port(tmp_path: Path) 
     assert warm.host == cold.host
 
 
-@pytest.mark.parametrize("drift", ["image-tag", "image-id", "role"])
+@pytest.mark.parametrize("drift", ["image-tag", "image-id", "role", "preset-hash"])
 async def test_a_stopped_shell_that_drifted_is_replaced_and_the_volume_stays(
     tmp_path: Path, drift: str
 ) -> None:
@@ -664,6 +667,8 @@ async def test_a_stopped_shell_that_drifted_is_replaced_and_the_volume_stays(
         rig.engine.image_ref = spec.image
     elif drift == "image-id":
         rig.engine.image_id = "sha256:image-2"  # rebuilt under the same tag
+    elif drift == "preset-hash":
+        spec = make_spec(patch_yaml="- id: agent-default-model\n  config: {model: v2}\n")
     else:
         role = "developer"
 

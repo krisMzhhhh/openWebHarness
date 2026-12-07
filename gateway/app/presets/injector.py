@@ -1,32 +1,44 @@
 """Compile a role preset into the measured ``cordis.patch.yml`` and a launch spec.
 
-The patch replaces each plugin ``config`` wholesale (see PIT-002). Skills are
-not written into the patch: they are a read-only mount plus
-``DSH_BUNDLED_SKILL_DIR``. Nothing here mounts or writes ``/home/node/.dsh``.
+The patch replaces each plugin ``config`` wholesale (see PIT-002 / PIT-008),
+while platform and companion MCP servers are emitted as ``insert`` static
+``@deepseek-ai/dsh-mcp-client`` rows so ``mcp-manager`` stays free for the
+employee's personal volume (PIT-028 / ADR-004). Skills are a read-only mount
+plus ``DSH_BUNDLED_SKILL_DIR``. Nothing here mounts or writes ``/home/node/.dsh``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import yaml
 
 from app.presets.manager import PresetManager
 from app.presets.schemas import (
+    COMPANION_MCP_PREFIX,
+    DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+    MCP_CLIENT_PLUGIN,
     PATCH_MOUNT,
+    PLATFORM_MCP_PREFIX,
     SKILL_ENV,
     SKILLS_MOUNT,
+    CompanionMcpSpec,
     ContainerLaunchSpec,
     MountSpec,
     RolePreset,
+    prefixed_mcp_name,
 )
 
 # Timeouts locked by the 2026-12-04 contract run. Not author-configurable.
 _PLUGIN_TIMEOUT_MS = 2000
 _MARKET_FETCH_TIMEOUT_MS = 3000
 _MARKET_GIT_TIMEOUT_MS = 3000
+_USER_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?$")
 
 
 class JsExpr(str):
@@ -44,14 +56,87 @@ def _represent_js(dumper: yaml.SafeDumper, data: JsExpr) -> yaml.Node:
 _Dumper.add_representer(JsExpr, _represent_js)
 
 
-def render_cordis_patch(preset: RolePreset) -> str:
-    """Render the six locked patch sections for ``preset``.
+def _build_static_mcp_rows(
+    preset: RolePreset,
+    companion_mcps: Sequence[CompanionMcpSpec],
+    mcp_startup_timeout_ms: int,
+) -> list[dict[str, object]]:
+    if mcp_startup_timeout_ms <= 0:
+        raise ValueError("mcp_startup_timeout_ms must be > 0")
+    rows: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
 
-    ``providers`` is a dict keyed by route name. Permission presets are the
-    full table plus ``container-guarded``, because a partial ``config`` would
-    replace the upstream table. The plugin market is an ``insert``, since the
-    default ``web`` profile does not load it.
+    def _append_row(row_id: str, server_name: str, config: dict[str, object]) -> None:
+        if row_id in seen_ids or server_name in seen_names:
+            raise ValueError(f"duplicate static MCP row: {row_id} / {server_name}")
+        seen_ids.add(row_id)
+        seen_names.add(server_name)
+        rows.append({"id": row_id, "name": MCP_CLIENT_PLUGIN, "config": config})
+
+    for server in preset.mcp_servers:
+        server_name = prefixed_mcp_name(PLATFORM_MCP_PREFIX, server.name)
+        config: dict[str, object] = {
+            "serverName": server_name,
+            "transport": server.transport,
+            "url": server.url,
+            "startupTimeoutMs": mcp_startup_timeout_ms,
+        }
+        if server.headers:
+            config["headers"] = dict(server.headers)
+        _append_row(f"mcp-{server_name}", server_name, config)
+
+    for comp in companion_mcps:
+        server_name = prefixed_mcp_name(COMPANION_MCP_PREFIX, comp.slot)
+        headers: dict[str, object] = {
+            "Authorization": JsExpr(f"'Bearer ' + process.env.{comp.token_env}"),
+            **comp.headers,
+        }
+        config = {
+            "serverName": server_name,
+            "transport": "streamable-http",
+            "url": comp.url,
+            "headers": headers,
+            "startupTimeoutMs": comp.startup_timeout_ms,
+        }
+        _append_row(f"mcp-{server_name}", server_name, config)
+
+    return rows
+
+
+def compute_preset_hash(patch_yaml: str, skills_dir: Path) -> str:
+    """Deterministic SHA-256 over the rendered patch and the read-only skills tree."""
+    digest = hashlib.sha256()
+    digest.update(b"patch\0")
+    digest.update(patch_yaml.encode("utf-8"))
+    root = skills_dir.resolve()
+    files = sorted(
+        (path for path in root.rglob("*") if path.is_file()),
+        key=lambda path: path.relative_to(root).as_posix(),
+    )
+    for file_path in files:
+        rel = file_path.relative_to(root).as_posix().encode("utf-8")
+        data = file_path.read_bytes()
+        digest.update(b"\0file\0")
+        digest.update(rel)
+        digest.update(f"\0{len(data)}\0".encode("ascii"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def render_cordis_patch(
+    preset: RolePreset,
+    *,
+    companion_mcps: Sequence[CompanionMcpSpec] = (),
+    mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+) -> str:
+    """Render the patch sections for ``preset`` without owning ``mcp-manager``.
+
+    Platform and companion MCP servers are emitted as ``insert`` static
+    ``@deepseek-ai/dsh-mcp-client`` rows with ``startupTimeoutMs`` forced so
+    employees retain ``mcp-manager`` in their personal volume (ADR-004).
     """
+    static_mcp_rows = _build_static_mcp_rows(preset, companion_mcps, mcp_startup_timeout_ms)
     document: list[object] = [
         {
             "id": "llm-pi-ai",
@@ -78,19 +163,6 @@ def render_cordis_patch(preset: RolePreset) -> str:
         {
             "id": "agent-default-model",
             "config": {"provider": preset.default_provider, "model": preset.default_model},
-        },
-        {
-            "id": "mcp-manager",
-            "config": {
-                "servers": {
-                    server.name: {
-                        "transport": server.transport,
-                        "url": server.url,
-                        **({"headers": server.headers} if server.headers else {}),
-                    }
-                    for server in preset.mcp_servers
-                }
-            },
         },
         {
             "id": "plugin-manager",
@@ -135,6 +207,7 @@ def render_cordis_patch(preset: RolePreset) -> str:
         },
         {
             "insert": [
+                *static_mcp_rows,
                 {
                     "id": "plugin-market",
                     "name": "@deepseek-ai/dsh-plugin-market",
@@ -166,7 +239,7 @@ def render_cordis_patch(preset: RolePreset) -> str:
 
 
 class PresetInjector:
-    """Pure compiler: role name in, ``ContainerLaunchSpec`` out."""
+    """Pure compiler: role name (plus optional user/companion) in, ``ContainerLaunchSpec`` out."""
 
     def __init__(self, manager: PresetManager, output_dir: Path) -> None:
         self.manager = manager
@@ -174,13 +247,34 @@ class PresetInjector:
         # against the Docker daemon's cwd and fail.
         self.output_dir = output_dir.resolve()
 
-    def render(self, role: str) -> ContainerLaunchSpec:
+    def render(
+        self,
+        role: str,
+        *,
+        user_id: str | None = None,
+        companion_mcps: Sequence[CompanionMcpSpec] = (),
+        mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+    ) -> ContainerLaunchSpec:
+        if companion_mcps and user_id is None:
+            raise ValueError("companion_mcps requires user_id")
         loaded = self.manager.load(role)
-        patch = render_cordis_patch(loaded.preset)
-        destination = self.output_dir / loaded.preset.name
+        patch = render_cordis_patch(
+            loaded.preset,
+            companion_mcps=companion_mcps,
+            mcp_startup_timeout_ms=mcp_startup_timeout_ms,
+        )
+        if user_id is not None:
+            if not _USER_ID_RE.fullmatch(user_id):
+                raise ValueError("user_id must be a DNS-1123 label")
+            destination = (self.output_dir / "users" / user_id).resolve()
+            if not destination.is_relative_to(self.output_dir):
+                raise ValueError("user patch path escapes output_dir")
+        else:
+            destination = (self.output_dir / loaded.preset.name).resolve()
         destination.mkdir(parents=True, exist_ok=True)
         patch_path = destination / "cordis.patch.yml"
         _write_atomic(patch_path, patch)
+        preset_hash = compute_preset_hash(patch, loaded.skills_dir)
         return ContainerLaunchSpec(
             image=loaded.preset.image,
             env={SKILL_ENV: SKILLS_MOUNT},
@@ -191,6 +285,23 @@ class PresetInjector:
             patch_yaml=patch,
             patch_path=str(patch_path.resolve()),
             llm_api_key_env=loaded.preset.llm.api_key_env,
+            preset_hash=preset_hash,
+        )
+
+    def render_for_user(
+        self,
+        role: str,
+        user_id: str,
+        *,
+        companion_mcps: Sequence[CompanionMcpSpec] = (),
+        mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+    ) -> ContainerLaunchSpec:
+        """Render a per-user ``cordis.patch.yml`` under ``<output_dir>/users/<user_id>/``."""
+        return self.render(
+            role,
+            user_id=user_id,
+            companion_mcps=companion_mcps,
+            mcp_startup_timeout_ms=mcp_startup_timeout_ms,
         )
 
 

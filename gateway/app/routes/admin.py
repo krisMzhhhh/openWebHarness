@@ -34,6 +34,7 @@ from app.routes.auth import resolve_identity
 from app.routes.portal import render_error
 from app.runtime.activity import ActivityTracker, verdict_name
 from app.runtime.base import BackendError, RuntimeBackend, is_user_id
+from app.runtime.duration import RunDurationStore, UserDurationStats, safe_record_stop
 
 logger = logging.getLogger(__name__)
 
@@ -160,12 +161,21 @@ async def overview(request: Request) -> Response:
     except BackendError:
         return _json(503, "runtime unavailable")
 
+    duration_store: RunDurationStore | None = getattr(state, "duration", None)
+    durations: dict[str, UserDurationStats] = {}
+    if duration_store is not None:
+        try:
+            durations = await duration_store.summary_all(now=tracker.now())
+        except Exception as exc:  # noqa: BLE001 — overview remains available even if duration query fails
+            logger.warning("overview could not read container durations: %s", type(exc).__name__)
+
     items: list[dict[str, object]] = []
     running = stopped = 0
     for container in sorted(containers, key=lambda item: item.user_id):
         last_active = await tracker.last_active(container.user_id)
         idle = None if last_active is None else tracker.now() - last_active
         note = tracker.last_probe(container.user_id)
+        stats = durations.get(container.user_id)
         if container.running:
             running += 1
         elif container.state in _SHELL_STATES:
@@ -177,12 +187,20 @@ async def overview(request: Request) -> Response:
                 "state": container.state,
                 "image": container.image,
                 "container_id": container.container_id[:12],
+                "preset_hash": container.preset_hash,
                 "exit_code": container.exit_code,
                 "created_at": _iso(container.created_at),
                 "finished_at": _iso(container.finished_at),
                 "last_active": _iso(last_active),
                 "idle_seconds": int(idle.total_seconds()) if idle is not None else None,
                 "in_flight": tracker.in_flight(container.user_id),
+                "current_run_started_at": (
+                    _iso(stats.current_run_started_at) if stats is not None else None
+                ),
+                "current_run_seconds": (
+                    stats.current_run_seconds if stats is not None else None
+                ),
+                "total_run_seconds": stats.total_run_seconds if stats is not None else 0,
                 "last_probe": (
                     {"at": _iso(note.at), "verdict": verdict_name(note.verdict)}
                     if note is not None
@@ -196,6 +214,7 @@ async def overview(request: Request) -> Response:
         {
             "generated_at": tracker.now().isoformat(),
             "capacity": state.settings.max_running_containers,
+            "lru_evictions_total": int(getattr(runtime, "lru_evictions_total", 0)),
             "totals": {
                 "running": running,
                 "stopped": stopped,
@@ -403,6 +422,12 @@ async def _sleep_after_role_change(app: FastAPI, user_id: str, actor: str) -> st
         logger.warning("role change could not sleep container user=%s: %s", user_id, exc)
         return "kept"
     await tracker.stopped(user_id)
+    await safe_record_stop(
+        getattr(app.state, "duration", None),
+        user_id,
+        reason="role_changed",
+        stopped_at=tracker.now(),
+    )
     await record_audit(
         _audit_store(app),
         actor=actor,

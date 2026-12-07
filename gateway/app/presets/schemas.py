@@ -6,6 +6,7 @@ schema (``preset.yaml``) plus the object layer 4 will consume.
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 from pathlib import PurePosixPath
@@ -18,8 +19,17 @@ PERSONAL_VOLUME = "/home/node/.dsh"
 SKILLS_MOUNT = "/etc/openharness/skills"
 PATCH_MOUNT = "/etc/openharness/cordis.patch.yml"
 SKILL_ENV = "DSH_BUNDLED_SKILL_DIR"
+MCP_CLIENT_PLUGIN = "@deepseek-ai/dsh-mcp-client"
+DEFAULT_MCP_STARTUP_TIMEOUT_MS = 4000  # [规划配置值] PIT-022 / ADR-004
+PLATFORM_MCP_PREFIX = "platform-"
+COMPANION_MCP_PREFIX = "companion-"
 _NPX = re.compile(r"\bnpx\b", re.IGNORECASE)
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+
+
+def prefixed_mcp_name(prefix: str, name: str) -> str:
+    """Ensure ``name`` carries ``prefix`` once (used for static MCP isolation)."""
+    return name if name.startswith(prefix) else f"{prefix}{name}"
 
 
 def references_personal_volume(value: str) -> bool:
@@ -151,11 +161,59 @@ class RolePreset(BaseModel):
         server_names = [server.name for server in self.mcp_servers]
         if len(server_names) != len(set(server_names)):
             raise ValueError("mcp server names must be unique")
+        prefixed_names = [
+            prefixed_mcp_name(PLATFORM_MCP_PREFIX, name) for name in server_names
+        ]
+        if len(prefixed_names) != len(set(prefixed_names)):
+            raise ValueError("prefixed mcp server names must be unique")
         blob = self.model_dump_json()
         if _NPX.search(blob):
             raise ValueError("npx is forbidden in role presets")
         if PERSONAL_VOLUME in blob:
             raise ValueError("preset must not reference /home/node/.dsh")
+        return self
+
+
+class CompanionMcpSpec(BaseModel):
+    """Per-user companion MCP endpoint injected as a static ``dsh-mcp-client`` row."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    slot: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    url: str
+    token_env: str = Field(default="OPENHARNESS_COMPANION_TOKEN")
+    headers: dict[str, str] = Field(default_factory=dict)
+    startup_timeout_ms: int = Field(default=DEFAULT_MCP_STARTUP_TIMEOUT_MS, gt=0)
+
+    @field_validator("url")
+    @classmethod
+    def _http_url(cls, value: str) -> str:
+        return _require_http_url(value)
+
+    @field_validator("token_env")
+    @classmethod
+    def _env_name(cls, value: str) -> str:
+        if not _ENV_NAME.fullmatch(value):
+            raise ValueError("token_env must be an environment variable name, not a token")
+        return value
+
+    @field_validator("headers")
+    @classmethod
+    def _single_line_no_auth_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, item in value.items():
+            if not key or any(ch in key or ch in item for ch in "\r\n"):
+                raise ValueError("MCP headers must be single-line")
+            if key.strip().lower() == "authorization":
+                raise ValueError("Authorization header is synthesized from token_env via !!js")
+        return value
+
+    @model_validator(mode="after")
+    def _safe_companion_spec(self) -> Self:
+        blob = self.model_dump_json()
+        if _NPX.search(blob):
+            raise ValueError("npx is forbidden in companion MCP specs")
+        if PERSONAL_VOLUME in blob:
+            raise ValueError("companion MCP spec must not reference /home/node/.dsh")
         return self
 
 
@@ -190,6 +248,7 @@ class ContainerLaunchSpec(BaseModel):
     patch_yaml: str
     patch_path: str
     llm_api_key_env: str
+    preset_hash: str = ""
 
     @model_validator(mode="after")
     def _skills_are_read_only_and_home_is_untouched(self) -> Self:
@@ -205,6 +264,8 @@ class ContainerLaunchSpec(BaseModel):
         for value in self.env.values():
             if references_personal_volume(value):
                 raise ValueError("env must not point at /home/node/.dsh")
+        if not self.preset_hash:
+            self.preset_hash = hashlib.sha256(self.patch_yaml.encode("utf-8")).hexdigest()
         return self
 
 

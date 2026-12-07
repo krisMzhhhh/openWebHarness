@@ -32,14 +32,17 @@ import httpx
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import LogConfig
 
+from app.audit import AuditStore, record_audit
 from app.config import Settings
 from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
+from app.runtime.activity import ActivityTracker, IdleVerdict
 from app.runtime.base import (
     CONTAINER_PORT,
     CREATED_AT_LABEL,
     LOG_TAIL_LINES,
     MANAGED_BY,
     MANAGED_BY_LABEL,
+    PRESET_HASH_LABEL,
     ROLE_LABEL,
     USER_LABEL,
     BackendError,
@@ -61,6 +64,7 @@ from app.runtime.base import (
     volume_name,
 )
 from app.runtime.docker_probe import DockerProbe, retrieve_exception
+from app.runtime.duration import RunDurationStore, safe_record_stop
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +159,8 @@ def _to_managed(attrs: dict[str, Any]) -> ManagedContainer | None:
         created_at=_docker_time(attrs.get("Created")),
         finished_at=_docker_time(state.get("FinishedAt")),
         exit_code=int(state.get("ExitCode") or 0),
+        preset_hash=labels.get(PRESET_HASH_LABEL),
+        started_at=_docker_time(state.get("StartedAt")),
     )
 
 
@@ -208,6 +214,9 @@ class DockerBackend(RuntimeBackend):
         poll_interval: float = _POLL_INTERVAL_SECONDS,
         ready_cache_ttl: float = _DEFAULT_READY_CACHE_TTL_SECONDS,
         clock: Callable[[], float] | None = None,
+        activity: ActivityTracker | None = None,
+        audit: AuditStore | None = None,
+        duration: RunDurationStore | None = None,
     ) -> None:
         if ready_cache_ttl < 0:
             raise ValueError("ready_cache_ttl must be >= 0")
@@ -224,6 +233,10 @@ class DockerBackend(RuntimeBackend):
         self._poll_interval = poll_interval
         self._ready_cache_ttl = ready_cache_ttl
         self._clock = clock or time.monotonic
+        self._activity = activity
+        self._audit = audit
+        self._duration = duration
+        self._lru_evictions_total = 0
         # One bounded, shared in-flight ping for concurrent /readyz callers.
         self._ping: Callable[[], Awaitable[None]] = probe or DockerProbe(
             call_timeout=settings.readyz_timeout_seconds, base_url=base_url
@@ -238,6 +251,30 @@ class DockerBackend(RuntimeBackend):
         # Users whose stop has begun and not ended; reference-counted so
         # overlapping stops never drop the gate early.
         self._stopping: dict[str, int] = {}
+
+    @property
+    def lru_evictions_total(self) -> int:
+        return self._lru_evictions_total
+
+    def attach_evictor(
+        self,
+        activity: ActivityTracker,
+        *,
+        audit: AuditStore | None = None,
+        duration: RunDurationStore | None = None,
+    ) -> None:
+        """Wire the Fail-Closed LRU dependencies when assembled in ``create_app``."""
+        self._activity = activity
+        if audit is not None:
+            self._audit = audit
+        if duration is not None:
+            self._duration = duration
+
+    def attach_audit(self, audit: AuditStore) -> None:
+        self._audit = audit
+
+    def attach_duration(self, duration: RunDurationStore) -> None:
+        self._duration = duration
 
     # --- RuntimeBackend ----------------------------------------------------
 
@@ -419,10 +456,10 @@ class DockerBackend(RuntimeBackend):
                         raise BackendError(
                             f"container {name} is in state {state!r}; leaving it alone"
                         )
-                    # A dead shell, or one pinning an old image or role, is
-                    # replaced; the volume stays.
+                    # A dead shell, or one pinning an old image, role, or preset hash,
+                    # is replaced; the volume stays.
                     replace = state == "dead" or await self._is_stale(attrs, role, spec)
-                await self._reserve_capacity()
+                await self._reserve_capacity(exclude_user_id=user_id)
                 if replace:
                     if attrs is not None:
                         await self._remove_shell(name)
@@ -497,6 +534,7 @@ class DockerBackend(RuntimeBackend):
             MANAGED_BY_LABEL: MANAGED_BY,
             USER_LABEL: user_id,
             ROLE_LABEL: role,
+            PRESET_HASH_LABEL: spec.preset_hash,
             CREATED_AT_LABEL: datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         kwargs: dict[str, Any] = {
@@ -564,20 +602,139 @@ class DockerBackend(RuntimeBackend):
     async def _is_stale(
         self, attrs: dict[str, Any], role: str, spec: ContainerLaunchSpec
     ) -> bool:
-        """True when the stopped shell would not run the current image and role."""
+        """True when the stopped shell would not run the current image, role, and preset."""
+        labels = _labels_of(attrs)
         pinned_image = (attrs.get("Config") or {}).get("Image")
-        if _labels_of(attrs).get(ROLE_LABEL) != role or pinned_image != spec.image:
+        if labels.get(ROLE_LABEL) != role or pinned_image != spec.image:
+            return True
+        if spec.preset_hash and labels.get(PRESET_HASH_LABEL) != spec.preset_hash:
             return True
         # Same tag, new content: the shell still pins the image id it was
         # created from, so compare ids rather than references.
         current = await self._docker(lambda client: client.images.get(spec.image).id)
         return current != attrs.get("Image")
 
-    async def _reserve_capacity(self) -> None:
-        running = sum(1 for item in await self.list_managed() if item.running)
+    async def _reserve_capacity(self, *, exclude_user_id: str) -> None:
+        managed = await self.list_managed()
+        running_containers = [item for item in managed if item.running]
+        running_count = len(running_containers)
         limit = self._settings.max_running_containers
-        if running >= limit:
-            raise CapacityError(f"{running} containers running, MAX_RUNNING_CONTAINERS={limit}")
+        if running_count < limit:
+            return
+
+        tracker = self._activity
+        if tracker is None:
+            raise CapacityError(f"{running_count} containers running, MAX_RUNNING_CONTAINERS={limit}")
+
+        epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+        candidates: list[tuple[datetime, str]] = []
+        for container in running_containers:
+            if container.user_id == exclude_user_id:
+                continue
+            last = await tracker.last_active(container.user_id)
+            rank = last or container.started_at or container.created_at or epoch_min
+            if rank.tzinfo is None:
+                rank = rank.replace(tzinfo=timezone.utc)
+            candidates.append((rank, container.user_id))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        saw_disappeared = False
+        grace = self._settings.container_stop_timeout_seconds
+        for _, uid in candidates:
+            if running_count < limit:
+                break
+            if (
+                tracker.in_flight(uid) > 0
+                or uid in self._launches
+                or uid in self._stopping
+                or self._lock(uid).locked()
+            ):
+                continue
+
+            before = await tracker.last_active(uid)
+            endpoint = await self.get_endpoint(uid)
+            if endpoint is None:
+                saw_disappeared = True
+                running_count -= 1
+                continue
+
+            verdict = await tracker.confirm_idle(uid, endpoint)
+            if not verdict.idle:
+                logger.log(
+                    logging.WARNING if verdict is IdleVerdict.UNKNOWN else logging.INFO,
+                    "lru skipped container user=%s: %s",
+                    uid,
+                    verdict.value,
+                )
+                continue
+
+            if await tracker.last_active(uid) != before or tracker.in_flight(uid) > 0:
+                continue
+
+            # Deadlock-free non-blocking per-user lock acquisition: no awaits
+            # sit between the lock check and ``lock.acquire()``.
+            if uid in self._launches or uid in self._stopping or self._lock(uid).locked():
+                continue
+            lock = self._lock(uid)
+            await lock.acquire()
+            try:
+                self._stopping[uid] = self._stopping.get(uid, 0) + 1
+                try:
+                    self.invalidate_ready(uid)
+                    if await tracker.last_active(uid) != before or tracker.in_flight(uid) > 0:
+                        continue
+                    name = container_name(uid)
+                    attrs = await self._inspect(name)
+                    if attrs is None:
+                        saw_disappeared = True
+                        running_count -= 1
+                        continue
+                    _require_managed(attrs, uid)
+                    if _state_of(attrs) != "running":
+                        saw_disappeared = True
+                        running_count -= 1
+                        continue
+                    try:
+                        await self._docker(
+                            lambda client, n=name: client.containers.get(n).stop(timeout=grace),
+                            timeout=grace + self._settings.docker_call_timeout_seconds,
+                        )
+                    except NotFoundError:
+                        saw_disappeared = True
+                        running_count -= 1
+                        continue
+                    finally:
+                        self.invalidate_ready(uid)
+                    await tracker.stopped(uid)
+                    self._lru_evictions_total += 1
+                    running_count -= 1
+                    await safe_record_stop(
+                        self._duration, uid, reason="lru_evict", stopped_at=tracker.now()
+                    )
+                    await record_audit(
+                        self._audit,
+                        action="container.stop",
+                        target=uid,
+                        detail=f"reason=lru_evict for_user={exclude_user_id}",
+                    )
+                    logger.info(
+                        "lru evicted idle container user=%s for user=%s",
+                        uid,
+                        exclude_user_id,
+                    )
+                finally:
+                    remaining = self._stopping.get(uid, 0) - 1
+                    if remaining <= 0:
+                        self._stopping.pop(uid, None)
+                    else:
+                        self._stopping[uid] = remaining
+            finally:
+                lock.release()
+
+        if running_count >= limit and saw_disappeared:
+            running_count = sum(1 for item in await self.list_managed() if item.running)
+        if running_count >= limit:
+            raise CapacityError(f"{running_count} containers running, MAX_RUNNING_CONTAINERS={limit}")
 
     async def _ensure_volume(self, user_id: str) -> None:
         name = volume_name(user_id)

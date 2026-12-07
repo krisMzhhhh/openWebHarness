@@ -26,6 +26,7 @@ MANAGED_BY_LABEL = "managed-by"
 USER_LABEL = "openharness.user"
 ROLE_LABEL = "openharness.role"
 CREATED_AT_LABEL = "openharness.created-at"
+PRESET_HASH_LABEL = "openharness.preset_hash"
 CONTAINER_PORT = 3080  # [上游锁定值] DSH Web listens here and rejects 0.0.0.0.
 LOG_TAIL_LINES = 2000  # [上游默认配置] launch-token scan window.
 MAX_IN_FLIGHT_PER_USER = 32  # [上游默认上限]
@@ -134,6 +135,8 @@ class ManagedContainer:
     created_at: datetime | None
     finished_at: datetime | None
     exit_code: int
+    preset_hash: str | None = None
+    started_at: datetime | None = None
 
     @property
     def running(self) -> bool:

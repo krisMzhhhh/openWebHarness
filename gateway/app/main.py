@@ -39,6 +39,7 @@ from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import Endpoint, InMemoryStateStore, RuntimeBackend, StateStore
 from app.runtime.docker_backend import DockerBackend
 from app.runtime.docker_probe import DockerProbe
+from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ def create_app(
     session_probe: SessionProbe | None = None,
     activity: ActivityTracker | None = None,
     reaper: Reaper | None = None,
+    duration: RunDurationStore | None = None,
 ) -> FastAPI:
     """Application factory.
 
@@ -134,10 +136,17 @@ def create_app(
     resolved_audit = audit if audit is not None else (
         AuditStore(database) if database is not None else None
     )
+    resolved_duration = duration if duration is not None else (
+        RunDurationStore(database, clock=tracker.now) if database is not None else None
+    )
     owns_reaper = reaper is None
     resolved_reaper = reaper if reaper is not None else Reaper(
-        resolved_runtime, tracker, cfg, audit=resolved_audit
+        resolved_runtime, tracker, cfg, audit=resolved_audit, duration=resolved_duration
     )
+    if isinstance(resolved_runtime, DockerBackend):
+        resolved_runtime.attach_evictor(
+            tracker, audit=resolved_audit, duration=resolved_duration
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -146,13 +155,21 @@ def create_app(
         if cfg.presets_dir is not None:
             cfg.presets_dir.mkdir(parents=True, exist_ok=True)
 
-        await db.create_all()
+        await db.migrate()
         init_db(db)
         app.state.database = db
         if resolved_audit is None:
             app.state.audit = AuditStore(db)
             if owns_reaper:
                 resolved_reaper.attach_audit(app.state.audit)
+            if isinstance(resolved_runtime, DockerBackend):
+                resolved_runtime.attach_audit(app.state.audit)
+        if resolved_duration is None:
+            app.state.duration = RunDurationStore(db, clock=tracker.now)
+            if owns_reaper:
+                resolved_reaper.attach_duration(app.state.duration)
+            if isinstance(resolved_runtime, DockerBackend):
+                resolved_runtime.attach_duration(app.state.duration)
         if injected_auth is None:
             local = LocalDBAuth(db, cfg)
             await local.warmup()
@@ -201,6 +218,7 @@ def create_app(
     app.state.session_probe = probe
     app.state.activity = tracker
     app.state.audit = resolved_audit
+    app.state.duration = resolved_duration
     app.state.reaper = resolved_reaper
     app.state.http_proxy = HttpProxy(
         cfg,

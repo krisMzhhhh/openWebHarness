@@ -25,12 +25,13 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from app.audit import AuditStore, record_audit
 from app.auth.base import AuthProvider, UserIdentity
 from app.config import Settings
-from app.db.database import Database
-from app.db.models import AuditLog
+from app.db.database import Database, as_utc
+from app.db.models import AuditLog, ContainerRun
 from app.main import create_app
 from app.presets.schemas import ContainerLaunchSpec
 from app.runtime.activity import (
@@ -49,6 +50,7 @@ from app.runtime.base import (
     ManagedContainer,
     RuntimeBackend,
 )
+from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper, SweepReport
 
 GATEWAY_DIR = Path(__file__).resolve().parents[1]
@@ -315,6 +317,7 @@ class Harness:
     tracker: ActivityTracker
     reaper: Reaper
     audit: AuditStore
+    duration: RunDurationStore
     database: Database
 
     def calls(self, name: str) -> list[str]:
@@ -356,6 +359,7 @@ async def make(tmp_path: Path, database: Database) -> AsyncIterator[Make]:
         made.append(client)
         probe = SessionProbe(cookies, timeout=probe_timeout, client=client)
         tracker = ActivityTracker(store, probe, clock=clock)
+        duration = RunDurationStore(database, clock=clock)
         return Harness(
             clock=clock,
             store=store,
@@ -368,9 +372,11 @@ async def make(tmp_path: Path, database: Database) -> AsyncIterator[Make]:
                 tracker,
                 settings(tmp_path, **overrides),
                 audit=AuditStore(database) if audit else None,
+                duration=duration,
                 interval_seconds=interval_seconds,
             ),
             audit=AuditStore(database),
+            duration=duration,
             database=database,
         )
 
@@ -480,6 +486,14 @@ async def container_rows(audit: AuditStore) -> list[tuple[str | None, str, str |
         (entry.actor_user_id, entry.action, entry.target, entry.detail)
         for entry in reversed(entries)
     ]
+
+
+async def runs(database: Database) -> list[ContainerRun]:
+    """``container_runs`` rows of the run ledger, oldest first."""
+    async with database.session_factory() as session:
+        return list(
+            (await session.scalars(select(ContainerRun).order_by(ContainerRun.id))).all()
+        )
 
 
 # --- the session/list envelope -------------------------------------------------
@@ -828,6 +842,21 @@ async def test_an_idle_container_with_no_running_task_is_put_to_sleep(make: Make
         "errors": 0,
     }
     assert status["last_sweep_at"] == h.clock.now().isoformat()
+
+
+async def test_an_idle_stop_closes_the_run_interval_at_the_stop(make: Make) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    await h.duration.record_start("alice", container_name="dsh-user-alice", role="default")
+    h.clock.advance(minutes=31)
+    assert (await h.reaper.sweep()).stopped == ["alice"]
+    stats = await h.duration.summary_for_user("alice")
+    # Asleep: no current run, and only the 31 minutes before the stop count.
+    assert (stats.current_run_seconds, stats.total_run_seconds) == (None, 31 * 60)
+    assert [(row.stop_reason, as_utc(row.stopped_at)) for row in await runs(h.database)] == [
+        ("idle", START + timedelta(minutes=31))
+    ]
 
 
 async def test_a_running_task_keeps_the_container_alive(make: Make) -> None:
@@ -1186,6 +1215,81 @@ def test_the_reaper_and_tracker_stay_free_of_docker_and_the_proxy() -> None:
         # Cookies reach the probe through the structural ``CookieIssuer``; the
         # proxy itself stays an implementation detail.
         assert not re.search(r"^\s*(?:from|import) app\.(?:proxy|routes)\b", text, re.M), name
+
+
+# --- the run ledger follows the engine -----------------------------------------
+
+
+async def test_a_sweep_closes_the_interval_of_a_container_that_stopped_on_its_own(
+    make: Make,
+) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    await h.duration.record_start("alice", container_name="dsh-user-alice", role="default")
+    # An hour in, the container dies without the gateway stopping it.
+    h.clock.advance(minutes=60)
+    died_at = h.clock.now()
+    h.runtime.add("alice", state="exited")
+    h.clock.advance(hours=6)
+    assert await h.reaper.sweep() == SweepReport()
+
+    stats = await h.duration.summary_for_user("alice")
+    assert (stats.current_run_seconds, stats.total_run_seconds) == (None, 3600)
+    # Back hours later: a fresh interval. The gap was never runtime.
+    h.runtime.add("alice")
+    await h.duration.record_start("alice", container_name="dsh-user-alice", role="default")
+    h.clock.advance(minutes=5)
+    stats = await h.duration.summary_for_user("alice")
+    assert (stats.current_run_seconds, stats.total_run_seconds) == (300, 3900)
+    assert [(row.stop_reason, as_utc(row.stopped_at)) for row in await runs(h.database)] == [
+        ("reconcile", died_at),
+        (None, None),
+    ]
+
+
+async def test_a_failed_listing_leaves_the_run_intervals_untouched(make: Make) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    await h.duration.record_start("alice", container_name="dsh-user-alice", role="default")
+    h.runtime.list_error = DockerUnavailableError("engine down")
+    report = await h.reaper.sweep()
+    # An engine that cannot be listed says nothing about what is running.
+    assert report.errors == 1
+    assert (await h.duration.summary_for_user("alice")).current_run_seconds == 0
+
+
+async def test_a_paused_container_keeps_its_one_interval(make: Make) -> None:
+    # A long idle window: the idle rule is not what this test is about.
+    h = make(idle_stop_minutes=60)
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    await h.duration.record_start("alice", container_name="dsh-user-alice", role="default")
+    h.clock.advance(minutes=10)
+    h.runtime.containers["alice"] = replace(h.runtime.containers["alice"], state="paused")
+    h.clock.advance(minutes=10)
+    await h.reaper.sweep()
+    # Unpaused: the same interval goes on, not a second one over the same minutes.
+    h.runtime.containers["alice"] = replace(h.runtime.containers["alice"], state="running")
+    h.clock.advance(minutes=10)
+    await h.reaper.sweep()
+    stats = await h.duration.summary_for_user("alice")
+    assert (stats.current_run_seconds, stats.total_run_seconds, stats.run_count) == (
+        1800,
+        1800,
+        1,
+    )
+
+
+async def test_reconcile_opens_an_interval_for_a_running_container_the_ledger_missed(
+    make: Make,
+) -> None:
+    h = make()
+    # Left running by the previous gateway process, half an hour ago.
+    h.runtime.add("alice", age=timedelta(minutes=30))
+    await h.reaper.reconcile()
+    assert (await h.duration.summary_for_user("alice")).total_run_seconds == 1800
 
 
 # --- the audit trail -----------------------------------------------------------
@@ -1558,6 +1662,24 @@ async def test_a_role_change_sleeps_an_idle_container_but_never_a_busy_one(apps:
         assert flags.json()["container"] == "none"
 
 
+async def test_a_role_change_stop_closes_the_run_interval(apps: Apps) -> None:
+    h = apps()
+    async with running(h.app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        await create(client, "bob", password=BOB_PASSWORD)
+        h.runtime.add("bob")
+        await h.store.touch("bob")
+        await h.app.state.duration.record_start(
+            "bob", container_name="dsh-user-bob", role="default"
+        )
+        h.clock.advance(minutes=31)
+        response = await patch(client, "bob", {"role": "viewer"})
+        assert response.json()["container"] == "stopped"
+    stats = await h.app.state.duration.summary_for_user("bob")
+    assert (stats.current_run_seconds, stats.total_run_seconds) == (None, 31 * 60)
+    assert [row.stop_reason for row in await runs(h.app.state.database)] == ["role_changed"]
+
+
 async def test_updating_password_or_flags_never_sleeps_a_running_container(apps: Apps) -> None:
     h = apps(handler=idle)
     async with running(h.app) as client:
@@ -1668,6 +1790,28 @@ async def test_a_restart_is_audited_and_stamps_the_clock_before_the_stop(apps: A
     assert [name for name, _ in h.runtime.calls if name in {"stop", "ensure"}] == ["stop", "ensure"]
     assert await container_rows(h.app.state.audit) == [
         ("alice", "container.restart", "alice", None)
+    ]
+
+
+async def test_a_restart_closes_the_run_interval_and_opens_a_new_one(apps: Apps) -> None:
+    h = apps()
+    async with running(h.app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        await create(client, "alice", password="alice-secret-1")
+        await client.post("/logout", headers=ORIGIN)
+        await login(client, "alice", "alice-secret-1")
+        assert (await client.post("/api/me/container/launch", headers=ORIGIN)).status_code == 200
+        h.clock.advance(minutes=5)
+        assert (await client.post("/api/me/container/restart", headers=ORIGIN)).status_code == 200
+    stats = await h.app.state.duration.summary_for_user("alice")
+    # The restarted shell is a new interval; the five minutes before it are kept.
+    assert (stats.current_run_seconds, stats.total_run_seconds) == (0, 300)
+    assert [
+        (row.stop_reason, as_utc(row.started_at), as_utc(row.stopped_at))
+        for row in await runs(h.app.state.database)
+    ] == [
+        ("user_restart", START, START + timedelta(minutes=5)),
+        (None, START + timedelta(minutes=5), None),
     ]
 
 

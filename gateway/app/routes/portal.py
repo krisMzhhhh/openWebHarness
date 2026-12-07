@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import html
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -16,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from app.auth.base import UserIdentity
 from app.audit import record_audit
 from app.presets.manager import PresetLoadError
+from app.presets.schemas import ContainerLaunchSpec
 from app.routes.auth import resolve_identity
 from app.runtime.base import (
     BackendError,
@@ -26,9 +28,11 @@ from app.runtime.base import (
     LaunchTimeoutError,
     RuntimeBackend,
     StateStore,
+    container_name,
     user_prefix,
 )
 from app.runtime.docker_probe import retrieve_exception
+from app.runtime.duration import safe_record_start, safe_record_stop
 
 router = APIRouter(tags=["portal"])
 
@@ -72,6 +76,14 @@ def map_launch_error(exc: Exception) -> tuple[int, str, str]:
     return (503, "服务暂不可用", "工作空间暂时无法启动，请稍后重试。")
 
 
+async def _render_spec(injector: Any, role: str, user_id: str) -> ContainerLaunchSpec:
+    """Render a per-user launch spec off the event loop, keeping test fake compatibility."""
+    render_for_user = getattr(injector, "render_for_user", None)
+    if callable(render_for_user):
+        return await asyncio.to_thread(render_for_user, role, user_id)
+    return await asyncio.to_thread(injector.render, role)
+
+
 async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint:
     runtime: RuntimeBackend | None = getattr(app.state, "runtime", None)
     if runtime is None:
@@ -101,9 +113,15 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
                     # Stamp the arrival inside the single-flight task so no
                     # await sits between checking ``launches`` and storing it.
                     await store.touch(identity.user_id)
-                spec = await asyncio.to_thread(injector.render, identity.role)
+                spec = await _render_spec(injector, identity.role, identity.user_id)
                 endpoint = await runtime.ensure_running(
                     identity.user_id, role=identity.role, spec=spec
+                )
+                await safe_record_start(
+                    getattr(app.state, "duration", None),
+                    identity.user_id,
+                    container_name=container_name(identity.user_id),
+                    role=identity.role,
                 )
                 # One row per launch, not per request waiting on it.
                 await record_audit(
@@ -224,12 +242,20 @@ async def container_restart(request: Request) -> JSONResponse:
         # mistake the about-to-restart container for an idle one.
         await state_store.touch(identity.user_id)
         await runtime.stop(identity.user_id)
+        duration = getattr(request.app.state, "duration", None)
+        await safe_record_stop(duration, identity.user_id, reason="user_restart")
         if handshake is not None:
             handshake.invalidate(identity.user_id)
         if injector is None:
             raise PresetLoadError("preset injector unavailable")
-        spec = await asyncio.to_thread(injector.render, identity.role)
+        spec = await _render_spec(injector, identity.role, identity.user_id)
         await runtime.ensure_running(identity.user_id, role=identity.role, spec=spec)
+        await safe_record_start(
+            duration,
+            identity.user_id,
+            container_name=container_name(identity.user_id),
+            role=identity.role,
+        )
     except (BackendError, PresetLoadError) as exc:
         status_code, _title, message = map_launch_error(exc)
         return JSONResponse({"detail": message}, status_code=status_code, headers=_NO_STORE)

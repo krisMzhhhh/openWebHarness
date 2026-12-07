@@ -33,6 +33,11 @@ from app.config import Settings
 from app.runtime.activity import ActivityTracker, IdleVerdict
 from app.runtime.base import BackendError, ManagedContainer, RuntimeBackend
 from app.runtime.docker_probe import retrieve_exception
+from app.runtime.duration import (
+    RunDurationStore,
+    safe_reconcile_durations,
+    safe_record_stop,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +76,7 @@ class Reaper:
         settings: Settings,
         *,
         audit: AuditStore | None = None,
+        duration: RunDurationStore | None = None,
         interval_seconds: float | None = None,
     ) -> None:
         interval = (
@@ -81,6 +87,7 @@ class Reaper:
         self._runtime = runtime
         self._tracker = tracker
         self._audit = audit
+        self._duration = duration
         self._interval = interval
         self._idle_after = timedelta(minutes=settings.idle_stop_minutes)
         self._remove_after = timedelta(hours=settings.stopped_remove_hours)
@@ -181,6 +188,7 @@ class Reaper:
         if adopted:
             logger.info("reaper adopted %d container(s) unknown to this process", adopted)
             await self._record(action="reaper.reconcile", target=None, detail=f"adopted={adopted}")
+        await safe_reconcile_durations(self._duration, containers, now=self._tracker.now())
         return adopted
 
     async def sweep(self) -> SweepReport:
@@ -194,6 +202,14 @@ class Reaper:
             report.errors += 1
             logger.warning("reaper sweep could not list containers: %s", exc)
             containers = []
+        else:
+            # A container can stop without the gateway doing it (crash, OOM,
+            # an operator's stop). Only the engine knows when, so the run
+            # intervals follow it on every pass. A failed listing leaves them
+            # alone: an empty list would read as "nothing is running".
+            await safe_reconcile_durations(
+                self._duration, containers, now=self._tracker.now()
+            )
         for container in containers:
             try:
                 if container.running:
@@ -253,6 +269,10 @@ class Reaper:
         """Hand over the audit trail when the database only opens at lifespan time."""
         self._audit = audit
 
+    def attach_duration(self, duration: RunDurationStore) -> None:
+        """Hand over the duration ledger when the database opens at lifespan time."""
+        self._duration = duration
+
     # --- rule details ----------------------------------------------------------
 
     async def _sleep_if_idle(self, container: ManagedContainer, report: SweepReport) -> None:
@@ -290,6 +310,9 @@ class Reaper:
             return
         await self._runtime.stop(user_id)
         await self._tracker.stopped(user_id)
+        await safe_record_stop(
+            self._duration, user_id, reason="idle", stopped_at=self._tracker.now()
+        )
         report.stopped.append(user_id)
         self._stopped_total += 1
         minutes = idle // timedelta(minutes=1)

@@ -278,7 +278,7 @@ async def test_database_creates_three_tables_and_wal(tmp_path: Path) -> None:
         mode = (await session.execute(text("PRAGMA journal_mode"))).scalar()
         assert str(mode).lower() == "wal"
 
-        # Exactly the three base tables — no business tables mixed in.
+        # All 7 Phase-1 + Phase-2 control-plane tables created by migrations.
         tables = (
             await session.execute(
                 text(
@@ -287,7 +287,15 @@ async def test_database_creates_three_tables_and_wal(tmp_path: Path) -> None:
                 )
             )
         ).scalars().all()
-        assert sorted(tables) == ["audit_logs", "roles", "users"]
+        assert sorted(tables) == [
+            "audit_logs",
+            "companion_devices",
+            "container_runs",
+            "llm_usage_events",
+            "roles",
+            "token_quotas",
+            "users",
+        ]
 
     await database.dispose()
 
