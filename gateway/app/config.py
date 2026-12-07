@@ -14,13 +14,14 @@ import ipaddress
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _NETWORK_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+_SLOT_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # Same shapes docker-py's ``parse_bytes`` accepts: ``2147483648``, ``2g``, ``512mb``.
 _MEMORY_SIZE = re.compile(r"^\d+(?:[kmgt]|kb|mb|gb|tb)?$", re.IGNORECASE)
 
@@ -118,6 +119,26 @@ class Settings(BaseSettings):
     # makes session-telemetry-otel fail to activate; launch overrides it.
     container_telemetry_mode: Literal["DISABLED", "FEEDBACK_ONLY"] = Field(default="DISABLED")
 
+    # --- companion / internal endpoints (layer 10+) ---
+    gateway_secret: str | None = Field(
+        default=None,
+        description=(
+            "HMAC secret for deriving per-container tokens (auto-persisted under "
+            "DATA_DIR/.gateway_secret when unset)"
+        ),
+    )
+    internal_gateway_url: str | None = Field(
+        default=None,
+        description=(
+            "Container-reachable gateway base URL on DOCKER_NETWORK, e.g. "
+            "http://gateway:8080 (never PUBLIC_ORIGIN)"
+        ),
+    )
+    companion_slots: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("fs",),
+        description="Enabled local companion MCP slots (Layer 10a ships fs)",
+    )
+
     # --- auth (layer 2) ---
     # argon2id preferred after the offline-wheel check; scrypt stays available.
     password_hasher: Literal["argon2id", "scrypt"] = Field(default="argon2id")
@@ -125,7 +146,12 @@ class Settings(BaseSettings):
     bootstrap_admin_password: str | None = Field(default=None)
 
     @field_validator(
-        "bootstrap_admin_username", "bootstrap_admin_password", "host_data_dir", mode="before"
+        "bootstrap_admin_username",
+        "bootstrap_admin_password",
+        "host_data_dir",
+        "gateway_secret",
+        "internal_gateway_url",
+        mode="before",
     )
     @classmethod
     def _blank_bootstrap_is_unset(cls, value: object) -> object:
@@ -210,6 +236,61 @@ class Settings(BaseSettings):
             raise ValueError("PUBLIC_ORIGIN must be an origin such as https://portal.local")
         # A trailing slash would double up in ``<origin>/u/<user>/``.
         return f"{parts.scheme}://{parts.netloc}"
+
+    @field_validator("gateway_secret")
+    @classmethod
+    def _gateway_secret_min_len(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if len(stripped) < 16:
+            raise ValueError("GATEWAY_SECRET must be at least 16 characters")
+        return stripped
+
+    @field_validator("internal_gateway_url")
+    @classmethod
+    def _internal_gateway_origin(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(value.strip())
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.netloc
+            or parts.path not in {"", "/"}
+            or parts.query
+            or parts.fragment
+        ):
+            raise ValueError(
+                "INTERNAL_GATEWAY_URL must be an origin such as http://gateway:8080"
+            )
+        return f"{parts.scheme}://{parts.netloc}"
+
+    @field_validator("companion_slots", mode="before")
+    @classmethod
+    def _parse_companion_slots(cls, value: object) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            raw_items = [item.strip() for item in value.split(",") if item.strip()]
+        elif isinstance(value, (list, tuple, set)):
+            raw_items = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            raise ValueError("COMPANION_SLOTS must be a comma-separated string or list")
+        deduped: list[str] = []
+        for item in raw_items:
+            if not _SLOT_NAME.fullmatch(item):
+                raise ValueError(f"invalid companion slot name: {item!r}")
+            if item not in deduped:
+                deduped.append(item)
+        return tuple(deduped)
+
+    @property
+    def companion_enabled(self) -> bool:
+        """True only when containers share DOCKER_NETWORK and know INTERNAL_GATEWAY_URL."""
+        return (
+            self.runtime_network_mode == "docker_network"
+            and self.internal_gateway_url is not None
+        )
 
     @property
     def public_host(self) -> str | None:

@@ -27,6 +27,7 @@ USER_LABEL = "openharness.user"
 ROLE_LABEL = "openharness.role"
 CREATED_AT_LABEL = "openharness.created-at"
 PRESET_HASH_LABEL = "openharness.preset_hash"
+SHELL_ID_LABEL = "openharness.shell-id"
 CONTAINER_PORT = 3080  # [上游锁定值] DSH Web listens here and rejects 0.0.0.0.
 LOG_TAIL_LINES = 2000  # [上游默认配置] launch-token scan window.
 MAX_IN_FLIGHT_PER_USER = 32  # [上游默认上限]
@@ -143,6 +144,17 @@ class ManagedContainer:
         return self.state == "running"
 
 
+@dataclass(frozen=True, slots=True)
+class ContainerNetworkIdentity:
+    """Running container identity resolved from the engine for internal endpoint auth."""
+
+    user_id: str
+    ip_address: str
+    role: str | None
+    shell_id: str | None
+    source_type: str = "user"
+
+
 class StateStore(ABC):
     """Per-user runtime state: activity clock and in-flight request slots."""
 
@@ -239,6 +251,10 @@ class RuntimeBackend(ABC):
     @abstractmethod
     async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         """Endpoint of the user's ready service, or ``None``. Never launches or waits for startup."""
+
+    async def get_container_identity(self, user_id: str) -> ContainerNetworkIdentity | None:
+        """Running container network IP and labels for internal endpoint verification."""
+        return None
 
     def invalidate_ready(self, user_id: str) -> None:
         """Drop any cached readiness entry for ``user_id`` (optional optimization)."""

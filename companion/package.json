@@ -1,0 +1,20 @@
+{
+  "name": "openwebharness-companion",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Thin outbound-only reverse-WSS companion shell hosting stock stdio MCP servers (Windows / Linux only).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "openharness-companion": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs",
+    "test": "node --test tests/companion.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "2.4.2"
+  }
+}

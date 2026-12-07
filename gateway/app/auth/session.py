@@ -190,15 +190,26 @@ class SameOriginMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
+        path = scope.get("path", "")
         if kind == "http" and scope.get("method", "").upper() in _WRITE_METHODS:
-            if not _scope_same_origin(scope):
+            if not _is_exempt_internal_http_path(path) and not _scope_same_origin(scope):
                 response = JSONResponse({"detail": "cross-origin request rejected"}, status_code=403)
                 await response(scope, receive, send)
                 return
-        elif kind == "websocket" and not _scope_same_origin(scope):
-            await _deny_websocket(send)
-            return
+        elif kind == "websocket":
+            if path != "/api/companion/ws" and not _scope_same_origin(scope):
+                await _deny_websocket(send)
+                return
         await self.app(scope, receive, send)
+
+
+def _is_exempt_internal_http_path(path: str) -> bool:
+    """Exempt container-to-gateway ``/internal/`` calls (auth is token + source IP)."""
+    if not path.startswith("/internal/"):
+        return False
+    if "\\" in path:
+        return False
+    return ".." not in path.split("/")
 
 
 def _scope_same_origin(scope: Scope) -> bool:

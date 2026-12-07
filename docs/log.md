@@ -1,6 +1,6 @@
 ---
 type: log
-updated: 2026-12-06
+updated: 2026-12-07
 ---
 
 # OpenWebHarness 知识库变更时间线（`docs/log.md`）
@@ -113,3 +113,28 @@ updated: 2026-12-06
 - **补测**：`gateway/tests/test_reaper.py` 的 `make` 基座带上时长台账（与生产装配一致），新增 7 例：空闲休眠闭合、容器自行退出后巡检闭合、列不出容器时不动、`paused`、启动 `reconcile` 补开、手动重启、改角色休眠；`gateway/tests/test_layer9_base_v2.py` 新增 2 例：迁移某步失败整步回滚、重复区间截断。
 - **排后事项入卡**：满载腾位只有 `session/list` 一道保险、腾位过程占着全局创建门、腾位策略放在 Docker 后端且停止流程与 `stop()` 重复、迁移 DDL 与 ORM 两处真源、时长的精度与增长——逐条写进 [[09-二期前置实测与数据弹性底座层]] 的「遗留事项」；其中全表加载一条在 [[12-门户焕新与统一管理后台层]] 容器面板处留了指针。
 - **核对**：离线 `pytest` `308` 通过、`11` 跳过 `[实测值]`（2026-12-07，Windows；跳过的是需要 `OPENHARNESS_LIVE_DOCKER=1` 的真机用例）；`kb.py lint`（Obsidian CLI 在线模式）0 死链、0 孤立页、0 结构错误与警告，冷启动三文件 `3484/5000` 字符 `[实测值]`。真机 Docker 端到端仍待联调 `[待实测]`；联调时最先验「真实模型长任务下 `session/list` 是否如实返回 `running: true`」（[[DSH协议与代理契约]] §4），满载腾位只有这一道保险。
+
+## 2026-12-07 — 完成第 10a 层：本地伴侣反向 WSS 桥接内核与标准文件 MCP 转发壳（仅 Windows / Linux）
+- **交付**：`gateway/app/config.py` 新增 `GATEWAY_SECRET`、`INTERNAL_GATEWAY_URL`、`COMPANION_SLOTS`；`gateway/app/auth/session.py` 对 `/internal/` HTTP 与 `/api/companion/ws` 豁免同源校验（防路径穿越）；新增 `gateway/app/companion/{tokens, store, bridge, service}.py` 与 `gateway/app/routes/companion.py`（配对令牌 SHA-256 持久化与单活 WSS、心跳与 `Panic Stop`、双校验 `source_ip + 派生令牌` 的 `/internal/mcp/companion/{user_id}/{slot}`、离线可读引导文案与 `owhc_`/`owht_` 日志脱敏）；`DockerBackend` 与 `PresetInjector` 注入 `openharness.shell-id` 与派生 `OPENHARNESS_COMPANION_TOKEN`；`deploy/nginx/dsh-portal.conf` 封禁外部 `/internal/` 并为 `/api/companion/ws` 与 `/t/` 开启 WS 升级及 `3600s` 超时；新增 `companion/`（Node ESM 反向 WSS 客户端、`WriteGuard` 目录白名单/符号链接/可执行后缀/NTFS ADS 防护、`McpChild` 与 `PanicController`）。
+- **核对**：`gateway/` 离线 `pytest` `317` 通过、`11` 跳过（含 `gateway/tests/test_layer10_companion.py` `9` 例，原有红线测试全部通过），`node --test companion/tests/companion.test.mjs` `4` 通过 `[实测值]`（2026-12-07，Windows）；真机 Docker 联调与第 10b 层（`@playwright/mcp` 浏览器与便携打包）仍待推进 `[待实测]`，见 [[status]] 与 [[10-本地伴侣反向WSS与标准MCP层]]。
+
+## 2026-12-07 — 真机 Docker 用例补齐：一期第 4~7 层与二期第 9、10 层在本机跑通，修掉补丁权限问题，暴露伴侣离线缺口
+- **拍板（用户决定，已写回 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3 与 [[10-本地伴侣反向WSS与标准MCP层]]）**：① 伴侣不设白名单、全员可配，向非受信用户（比如外部合作方）开放之前必须先做三期模块 B；② 急停以网页端「停止」为全局终止——网页上点停止，网关通知伴侣终止本地进程，不做全局快捷键（尚未实现）；伴侣控制台与 `Ctrl+P` 暂时保持原样。
+- **新增用例**：`gateway/tests/test_layer9_live.py` 4 例（台账按引擎时间开合、满载腾位与全员忙拒绝、对话进行中的容器绝不被休眠、预设变更换壳且个人文件保留）与 `gateway/tests/test_layer10_live.py` 4 例（内部端点双校验、云端智能体经伴侣在员工机写文件、Nginx 封内部端点并承载伴侣长连接、伴侣离线时启动仍应有可读引导——最后一条是 `xfail(strict=True)`）。第 10 层的脚手架按生产拓扑搭：socket-proxy、容器化网关（只读挂载工作树）、`docker_network`、真实的 `@modelcontextprotocol/server-filesystem@2.4.2`。
+- **核对**：六个真机模块最终一遍连跑 `18` 通过、`1` 预期失败，`246.72` 秒，引擎上无残留 `[实测值]`（2026-12-07，Windows / Docker Desktop，Engine `29.8.2`）；离线 `pytest` `318` 通过、`19` 跳过，`node --test companion/tests/companion.test.mjs` `4` 通过 `[实测值]`。逐层数据与复跑命令写进新报告 [[live_tests_windows_docker_desktop]]；[[09-二期前置实测与数据弹性底座层]] 与 [[10-本地伴侣反向WSS与标准MCP层]] 两张卡同步了真机结论。
+- **修复**：容器化网关渲染的补丁是 `0600`，DSH 一启动就 `EACCES`（[[PIT-030-容器化网关的补丁0600致DSH启动EACCES]]）。`gateway/app/presets/injector.py` 渲染时把文件设为 `0o644`、输出路径上的目录设为 `0o755`；`gateway/tests/test_presets.py` 加回归用例，去掉修复它会失败 `[实测值]`。这个问题只有网关跑在容器里才出现，之前的真机联调都是 `host_port` 模式，所以一直没露头。
+- **真机暴露、未修**：工作空间启动时伴侣不在线，DSH 一个伴侣工具都不登记，模型拿到的是 `unknown tool`；启动约 `152` 秒后 DSH 放弃重连，伴侣再上线也接不上，要重启工作空间（实测：启动后 `240` 秒才首次上线的伴侣，之后 `90` 秒内 `60` 轮新对话都没等到工具）。ADR-005 与第 10 层卡原先写的「伴侣离线返回可读引导」只对「先在线、后掉线」成立，已更正，见 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]。补法待用户拍板。
+- **收口一条 `[待实测]`**：ADR-005 里「源 IP 校验留到第 10 层用生产代码验证」已实测，五种伪造全部 `403` `[实测值]`。
+- **新坑**：[[PIT-030-容器化网关的补丁0600致DSH启动EACCES]]、[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]、[[PIT-032-DockerDesktop上容器端口比进程先就绪]]，在册坑 `28` 篇。
+- **仍 `[待实测]`**：真实 Linux 宿主机（本机所有数据都出自 Docker Desktop 的 Linux 虚拟机）；真实模型的长任务；Panic Stop；10b；共享网桥下跨容器间接驱动伴侣。
+- **没有做的**：没有提交。已批准的修复清单（护栏补洞、`McpChild` 崩溃处理、子进程重启、禁用状态配对、死代码清理）按用户要求排在真机联调之后，尚未动。
+- **`kb.py lint`**：0 死链、0 孤立页、0 结构错误与警告，冷启动三文件 `4074/5000` 字符 `[实测值]`。
+
+## 2026-12-07 — 第 10a 层复审修复：护栏补洞、子进程崩溃与重启、停用态配对、令牌函数归位
+- **范围**：用户批准的复审修复清单，按用户要求排在真机联调之后做；伴侣控制台与 `Ctrl+P` 按用户意见保持原样。两条拍板（全员可配、急停改为网页端「停止」）已随上一条写回文档。
+- **护栏补洞**（`companion/src/guard.mjs`，[[PIT-033-写护栏只看扩展名时波浪号与无扩展名启动文件能绕过]]）：① `~`、`~/…`（Windows 上还有 `~\…`）按官方 `server-filesystem` 的同一规则展开到主目录后再判断，原先被当成授权目录下名为 `~` 的文件夹；② 新增按文件名与目录的名单：shell 启动文件、`.gitconfig`、`.npmrc`、`.yarnrc`、`authorized_keys`，以及 `.git/hooks/*`、`.git/config`、`.ssh/config`；③ 扩展名名单补上 `.url`、`.desktop`、`.scf`、`.xlsm` 这类快捷方式、启动器、Linux 单元与二进制、带宏的 Office 格式；④ 参数名不分大小写，`savePath` 这类驼峰写法也当作路径。以上与扩展名一样走 `--guard-mode confirm` 的人工确认。
+- **子进程管理**（`companion/src/mcp_child.mjs`、`companion/src/client.mjs`，[[PIT-034-MCP子进程起不来或崩掉时伴侣跟着挂或再也调不通]]）：本地 MCP 服务起不来时，伴侣不再被没人监听的 `error` 事件带走；服务崩掉后按 `0.5`→`15` 秒退避自动重启，稳定运行 `30` 秒后退避归零，重启后重新向网关声明槽位并补发 `tools/list_changed`；重启期间的调用立刻返回 `slot <名> is restarting`。
+- **网关**：伴侣停用时（`host_port` 模式）`POST /api/me/companion/pair` 返回 `503`，不再发令牌（新增用例）；网关密钥与派生令牌的函数移到新文件 `gateway/app/auth/tokens.py`，`app/companion/tokens.py` 保留重导出，`docker_backend.py` 改从 `app.auth.tokens` 引入；顺手删掉 `test_layer10_companion.py` 里 12 个未使用的导入。
+- **文档**：`companion/README.md` 改为推荐用 `--config` 或环境变量传令牌（命令行参数会留在进程列表里），写明授权目录必须是专门目录、`--guard-mode confirm` 需要真实终端。
+- **核对**：离线 `pytest` `319` 通过、`19` 跳过；`node --test` `5` 通过，新增「spawn 失败只拒绝、不崩溃」一条，端到端用例加了子进程被杀后自动重启；在临时副本上把修复还原后，这两条用例都会失败 `[实测值]`。第 10 层真机复跑 `3` 通过、`1` 预期失败，`65.71` 秒 `[实测值]`（Windows / Docker Desktop）。`kb.py lint` 0 死链、0 孤立页、0 结构错误与警告，冷启动三文件 `4048/5000` 字符 `[实测值]`；在册坑 `30` 篇。
+- **没有做的**：没有提交。`cached_tools` / `_tool_cache` 这段死代码没有删，因为修 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 很可能正好要用它；PIT-031 的补法待用户拍板；网页端「停止」转发到伴侣尚未实现。

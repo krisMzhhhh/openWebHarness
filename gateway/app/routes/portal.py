@@ -76,10 +76,20 @@ def map_launch_error(exc: Exception) -> tuple[int, str, str]:
     return (503, "服务暂不可用", "工作空间暂时无法启动，请稍后重试。")
 
 
-async def _render_spec(injector: Any, role: str, user_id: str) -> ContainerLaunchSpec:
+async def _render_spec(
+    app: FastAPI, injector: Any, role: str, user_id: str
+) -> ContainerLaunchSpec:
     """Render a per-user launch spec off the event loop, keeping test fake compatibility."""
+    companion = getattr(app.state, "companion", None)
+    companion_mcps = (
+        await companion.container_mcp_specs(user_id) if companion is not None else ()
+    )
     render_for_user = getattr(injector, "render_for_user", None)
     if callable(render_for_user):
+        if companion_mcps:
+            return await asyncio.to_thread(
+                render_for_user, role, user_id, companion_mcps=companion_mcps
+            )
         return await asyncio.to_thread(render_for_user, role, user_id)
     return await asyncio.to_thread(injector.render, role)
 
@@ -113,7 +123,7 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
                     # Stamp the arrival inside the single-flight task so no
                     # await sits between checking ``launches`` and storing it.
                     await store.touch(identity.user_id)
-                spec = await _render_spec(injector, identity.role, identity.user_id)
+                spec = await _render_spec(app, injector, identity.role, identity.user_id)
                 endpoint = await runtime.ensure_running(
                     identity.user_id, role=identity.role, spec=spec
                 )
@@ -248,7 +258,7 @@ async def container_restart(request: Request) -> JSONResponse:
             handshake.invalidate(identity.user_id)
         if injector is None:
             raise PresetLoadError("preset injector unavailable")
-        spec = await _render_spec(injector, identity.role, identity.user_id)
+        spec = await _render_spec(request.app, injector, identity.role, identity.user_id)
         await runtime.ensure_running(identity.user_id, role=identity.role, spec=spec)
         await safe_record_start(
             duration,

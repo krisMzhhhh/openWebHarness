@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -164,6 +167,41 @@ def test_two_roles_render_different_patches_and_only_read_only_mounts(tmp_path: 
         written = Path(spec.patch_path).read_text(encoding="utf-8")
         assert written == spec.patch_yaml
         assert "\r" not in written
+
+
+# PIT-030: ``mkstemp`` answers 0600 and a containerised gateway hands that mode to
+# ``node`` as it is, so the shell exits at boot with EACCES. The call order is
+# asserted on every platform; Windows mounts carry no mode bits to inspect.
+def test_rendered_patch_is_readable_by_dshs_own_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_preset(tmp_path / "presets", "default")
+    events: list[str] = []
+    real_chmod, real_replace = os.chmod, os.replace
+
+    def chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        target = Path(path)
+        # The file is still under its temp name here, hence "file" rather than a name.
+        events.append(f"chmod {mode:o} {target.name if target.is_dir() else 'file'}")
+        real_chmod(path, mode, *args, **kwargs)
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        events.append("replace")
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(Path, "chmod", lambda self, mode, **options: chmod(self, mode, **options))
+    monkeypatch.setattr(os, "replace", replace)
+    spec = PresetInjector(PresetManager(tmp_path / "presets"), tmp_path / "generated").render("default")
+
+    patch_file = Path(spec.patch_path)
+    assert events.index("chmod 644 file") < events.index("replace")
+    for directory in (patch_file.parent, patch_file.parent.parent):
+        assert f"chmod 755 {directory.name}" in events
+    if os.name == "posix":
+        assert stat.S_IMODE(patch_file.stat().st_mode) == 0o644
+        for directory in (patch_file.parent, patch_file.parent.parent):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o755
 
 
 def test_stdio_and_npx_and_personal_volume_are_rejected(tmp_path: Path) -> None:

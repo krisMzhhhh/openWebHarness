@@ -272,6 +272,13 @@ class PresetInjector:
         else:
             destination = (self.output_dir / loaded.preset.name).resolve()
         destination.mkdir(parents=True, exist_ok=True)
+        # DSH reads these directories and the file as its own unprivileged user,
+        # through a read-only bind mount, on hosts where the mode bits are real.
+        # ``mkdir`` answers to the gateway's umask, so every level of the path is set.
+        for directory in (destination, *destination.parents):
+            if not directory.is_relative_to(self.output_dir):
+                break
+            directory.chmod(0o755)
         patch_path = destination / "cordis.patch.yml"
         _write_atomic(patch_path, patch)
         preset_hash = compute_preset_hash(patch, loaded.skills_dir)
@@ -286,6 +293,7 @@ class PresetInjector:
             patch_path=str(patch_path.resolve()),
             llm_api_key_env=loaded.preset.llm.api_key_env,
             preset_hash=preset_hash,
+            companion_token_envs=list(dict.fromkeys(comp.token_env for comp in companion_mcps)),
         )
 
     def render_for_user(
@@ -306,7 +314,14 @@ class PresetInjector:
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    """Write ``text`` via a same-directory temp file so readers never see a partial patch."""
+    """Write ``text`` via a same-directory temp file so readers never see a partial patch.
+
+    ``mkstemp`` answers 0600 for the gateway's own user. DSH reads the patch as
+    ``node`` from another container, and a containerised gateway is root on a
+    host mount, so there the mode is what DSH gets: unreadable, and the shell
+    exits at boot with ``EACCES``. Windows mounts carry no mode bits, which is
+    why this only shows with the gateway in a container.
+    """
     temporary: Path | None = None
     try:
         fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cordis-", suffix=".tmp")
@@ -315,6 +330,7 @@ def _write_atomic(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
         os.replace(temporary, path)
         temporary = None
     finally:

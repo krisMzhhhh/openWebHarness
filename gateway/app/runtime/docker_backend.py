@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import LogConfig
 
 from app.audit import AuditStore, record_audit
+from app.auth.tokens import derive_container_token
 from app.config import Settings
 from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
 from app.runtime.activity import ActivityTracker, IdleVerdict
@@ -44,10 +46,12 @@ from app.runtime.base import (
     MANAGED_BY_LABEL,
     PRESET_HASH_LABEL,
     ROLE_LABEL,
+    SHELL_ID_LABEL,
     USER_LABEL,
     BackendError,
     CapacityError,
     ContainerExitedError,
+    ContainerNetworkIdentity,
     ContainerStillRunningError,
     DockerUnavailableError,
     Endpoint,
@@ -217,6 +221,7 @@ class DockerBackend(RuntimeBackend):
         activity: ActivityTracker | None = None,
         audit: AuditStore | None = None,
         duration: RunDurationStore | None = None,
+        gateway_secret: bytes | None = None,
     ) -> None:
         if ready_cache_ttl < 0:
             raise ValueError("ready_cache_ttl must be >= 0")
@@ -236,6 +241,7 @@ class DockerBackend(RuntimeBackend):
         self._activity = activity
         self._audit = audit
         self._duration = duration
+        self._gateway_secret = gateway_secret
         self._lru_evictions_total = 0
         # One bounded, shared in-flight ping for concurrent /readyz callers.
         self._ping: Callable[[], Awaitable[None]] = probe or DockerProbe(
@@ -247,6 +253,7 @@ class DockerBackend(RuntimeBackend):
         self._locks: dict[str, asyncio.Lock] = {}
         self._launches: dict[str, asyncio.Task[Endpoint]] = {}
         self._ready_cache: dict[str, tuple[Endpoint, float]] = {}
+        self._identity_cache: dict[str, tuple[ContainerNetworkIdentity, float]] = {}
         self._ready_epoch: dict[str, int] = {}
         # Users whose stop has begun and not ended; reference-counted so
         # overlapping stops never drop the gate early.
@@ -299,7 +306,44 @@ class DockerBackend(RuntimeBackend):
 
     def invalidate_ready(self, user_id: str) -> None:
         self._ready_cache.pop(user_id, None)
+        self._identity_cache.pop(user_id, None)
         self._ready_epoch[user_id] = self._ready_epoch.get(user_id, 0) + 1
+
+    async def get_container_identity(self, user_id: str) -> ContainerNetworkIdentity | None:
+        """Resolve running container IP on ``DOCKER_NETWORK`` plus role & shell_id labels."""
+        self._check_user_id(user_id)
+        if (
+            self._settings.runtime_network_mode != "docker_network"
+            or not self._settings.docker_network
+            or user_id in self._stopping
+        ):
+            return None
+        if self._ready_cache_ttl > 0:
+            cached = self._identity_cache.get(user_id)
+            if cached is not None:
+                identity, expires_at = cached
+                if self._clock() < expires_at:
+                    return identity
+                self._identity_cache.pop(user_id, None)
+        attrs = await self._inspect(container_name(user_id))
+        if attrs is None or not _is_managed(attrs, user_id) or _state_of(attrs) != "running":
+            return None
+        networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+        net_entry = networks.get(self._settings.docker_network)
+        ip_address = (net_entry or {}).get("IPAddress") if isinstance(net_entry, dict) else None
+        if not isinstance(ip_address, str) or not ip_address.strip():
+            return None
+        labels = _labels_of(attrs)
+        identity = ContainerNetworkIdentity(
+            user_id=user_id,
+            ip_address=ip_address.strip(),
+            role=labels.get(ROLE_LABEL),
+            shell_id=labels.get(SHELL_ID_LABEL),
+            source_type="user",
+        )
+        if self._ready_cache_ttl > 0 and user_id not in self._stopping:
+            self._identity_cache[user_id] = (identity, self._clock() + self._ready_cache_ttl)
+        return identity
 
     async def get_ready_endpoint(self, user_id: str) -> Endpoint | None:
         self._check_user_id(user_id)
@@ -439,7 +483,8 @@ class DockerBackend(RuntimeBackend):
                 del self._launches[user_id]
 
     async def _bring_up(self, user_id: str, role: str, spec: ContainerLaunchSpec) -> Endpoint:
-        env = self._container_env(user_id, spec)  # a missing key fails before any Docker call
+        shell_id = secrets.token_hex(16)
+        env = self._container_env(user_id, spec, role=role, shell_id=shell_id)  # a missing key fails before any Docker call
         name = container_name(user_id)
         # The gate makes the capacity check exact: the container this launch
         # starts is counted by the next launcher. The readiness wait runs
@@ -464,7 +509,9 @@ class DockerBackend(RuntimeBackend):
                     if attrs is not None:
                         await self._remove_shell(name)
                     await self._ensure_volume(user_id)
-                    attrs = await self._docker(self._create_job(user_id, role, spec, env))
+                    attrs = await self._docker(
+                        self._create_job(user_id, role, spec, env, shell_id=shell_id)
+                    )
                 await self._start(name)
                 attrs = await self._inspect(name)
                 if attrs is None:
@@ -477,7 +524,14 @@ class DockerBackend(RuntimeBackend):
         # (still booting after a gateway restart) is never handed out early.
         return await self._wait_ready(user_id, self._endpoint_of(attrs))
 
-    def _container_env(self, user_id: str, spec: ContainerLaunchSpec) -> dict[str, str]:
+    def _container_env(
+        self,
+        user_id: str,
+        spec: ContainerLaunchSpec,
+        *,
+        role: str = "",
+        shell_id: str = "",
+    ) -> dict[str, str]:
         secret = self._secrets(spec.llm_api_key_env)
         if not secret:
             raise MissingSecretError(
@@ -485,6 +539,19 @@ class DockerBackend(RuntimeBackend):
             )
         env = dict(spec.env)
         env[spec.llm_api_key_env] = secret
+        if spec.companion_token_envs:
+            if self._gateway_secret is None:
+                raise MissingSecretError("gateway secret is not configured for companion tokens")
+            derived = derive_container_token(
+                self._gateway_secret,
+                purpose="companion",
+                user_id=user_id,
+                role=role,
+                source_type="user",
+                shell_id=shell_id,
+            )
+            for env_name in spec.companion_token_envs:
+                env[env_name] = derived
         env["DSH_TELEMETRY_MODE"] = self._settings.container_telemetry_mode
         settings = self._settings
         if settings.public_origin is not None:
@@ -518,7 +585,13 @@ class DockerBackend(RuntimeBackend):
         return f"{base}/{rel_posix}"
 
     def _create_job(
-        self, user_id: str, role: str, spec: ContainerLaunchSpec, env: dict[str, str]
+        self,
+        user_id: str,
+        role: str,
+        spec: ContainerLaunchSpec,
+        env: dict[str, str],
+        *,
+        shell_id: str = "",
     ) -> Callable[[Any], dict[str, Any]]:
         settings = self._settings
         # docker-py keys this dict by the host side: {source: {bind: target}}.
@@ -535,6 +608,7 @@ class DockerBackend(RuntimeBackend):
             USER_LABEL: user_id,
             ROLE_LABEL: role,
             PRESET_HASH_LABEL: spec.preset_hash,
+            SHELL_ID_LABEL: shell_id or secrets.token_hex(16),
             CREATED_AT_LABEL: datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         kwargs: dict[str, Any] = {

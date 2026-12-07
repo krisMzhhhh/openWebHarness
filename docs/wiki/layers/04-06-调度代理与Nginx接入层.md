@@ -85,6 +85,7 @@ updated: 2026-12-06
 - [[PIT-014-容器名不被信任与CIDR]] — `docker_network` 模式下 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
 - [[PIT-015-握手端点不受Host约束]] — 握手端点 `GET /?token=` 不受 Host 白名单约束
 - [[PIT-023-锁定开关仍放行删除卷]] — `docker-socket-proxy` 的 `VOLUMES=1` 连 `DELETE /volumes/<name>` 一起放行，能删掉个人卷
+- [[PIT-030-容器化网关的补丁0600致DSH启动EACCES]] — 网关跑在容器里时，渲染出的补丁是 0600，DSH 一启动就 EACCES
 - [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] — 第 5 层代理合入前复审的遗留问题（P2 与主要 P3 已修复）
 - [[PIT-016-随机端口漂移]] — `host_port` 模式的随机宿主端口每次启动都会变，启动即崩的容器没有端口
 - [[PIT-017-匿名卷泄漏]] — 镜像声明了 `VOLUME /home/node/.dsh`，删容器不带 `-v` 会泄漏匿名卷
@@ -92,6 +93,7 @@ updated: 2026-12-06
 - [[PIT-019-uvicorn关闭挂死]] — Windows 上对端 `FIN` 紧跟 `RST`，会让 uvicorn 关闭挂死
 - [[PIT-020-假上游keep-alive竞争]] — 握手后立刻断开的假上游，会让下一个请求偶发 `502`
 - [[PIT-013-Telemetry枚举非法]] — 镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
+- [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
 <!-- kb:pits:end -->
 
 ## 关联笔记

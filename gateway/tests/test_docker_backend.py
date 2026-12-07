@@ -48,6 +48,7 @@ from app.runtime.base import (
     MAX_IN_FLIGHT_PER_USER,
     PRESET_HASH_LABEL,
     ROLE_LABEL,
+    SHELL_ID_LABEL,
     USER_LABEL,
     BackendError,
     CapacityError,
@@ -451,6 +452,8 @@ async def test_launch_creates_one_hardened_labelled_container(tmp_path: Path) ->
     labels = dict(kwargs["labels"])
     created_at = datetime.fromisoformat(labels.pop(CREATED_AT_LABEL))
     preset_hash = labels.pop(PRESET_HASH_LABEL)
+    shell_id = labels.pop(SHELL_ID_LABEL)
+    assert len(shell_id) == 32
     assert preset_hash == make_spec().preset_hash
     assert labels == {"managed-by": MANAGED_BY, USER_LABEL: "alice", ROLE_LABEL: "default"}
     assert abs(datetime.now(timezone.utc) - created_at) < timedelta(minutes=1)

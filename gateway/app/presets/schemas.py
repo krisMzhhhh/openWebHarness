@@ -249,6 +249,15 @@ class ContainerLaunchSpec(BaseModel):
     patch_path: str
     llm_api_key_env: str
     preset_hash: str = ""
+    companion_token_envs: list[str] = Field(default_factory=list)
+
+    @field_validator("companion_token_envs")
+    @classmethod
+    def _valid_companion_token_envs(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not _ENV_NAME.fullmatch(name):
+                raise ValueError("companion_token_envs must hold environment variable names")
+        return value
 
     @model_validator(mode="after")
     def _skills_are_read_only_and_home_is_untouched(self) -> Self:
