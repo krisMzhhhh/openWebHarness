@@ -68,11 +68,7 @@ function parseSlotList(rawSlots, noBrowser) {
   return [...new Set(filtered)];
 }
 
-/**
- * Every drive the employee can open, which is what the file slot is given when
- * ``--root`` does not narrow it. On Windows a letter that is absent or not ready
- * (an empty card reader, a locked encrypted volume) cannot be stat'ed and is skipped.
- */
+/** Every drive the employee can open: what the file slot is given when ``--root`` does not narrow it. */
 export function discoverFsRoots(platform = process.platform) {
   if (platform !== "win32") return [path.parse("/").root];
   const roots = [];
@@ -89,8 +85,7 @@ export function discoverFsRoots(platform = process.platform) {
 
 /**
  * Where the companion's own files go and where its children start: the given
- * root, else a folder in the employee's home directory. With every drive open
- * the disk root must not be the default home of browser profiles and screenshots.
+ * root, else a folder in the employee's home directory.
  */
 function defaultBaseDir(root) {
   return root ? path.resolve(root) : path.join(os.homedir(), ".openharness-companion");
@@ -165,7 +160,7 @@ async function main() {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
     console.log(
-      "Usage: openharness-companion --url <wss://.../api/companion/ws> --token <owhc_...> [--root <dir>] [--slots fs,browser] [--no-browser] [--browser chrome|msedge] [--cdp-endpoint <url>] [--extension] [--browser-user-data-dir <dir>] [--browser-output-dir <dir>] [--headless] [--isolated] [--ca <pem>] [--insecure] [--fs-bin <path>] [--playwright-bin <path>]"
+      "Usage: openharness-companion [--config <json>] [--url <wss://.../api/companion/ws> --token <owhc_...>] [--device-name <name>] [--root <dir>] [--slots fs,browser] [--no-browser] [--browser chrome|msedge] [--cdp-endpoint <url>] [--extension] [--browser-user-data-dir <dir>] [--browser-output-dir <dir>] [--headless] [--isolated] [--ca <pem>] [--insecure] [--fs-bin <path>] [--playwright-bin <path>]"
     );
     return;
   }

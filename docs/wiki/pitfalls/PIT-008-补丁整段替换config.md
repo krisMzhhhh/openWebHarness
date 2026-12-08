@@ -15,7 +15,7 @@ code_paths:
   - gateway/app/presets/injector.py
   - docker/dsh/entrypoint.sh
   - scripts/verify_dsh_contract.py
-updated: 2026-12-06
+updated: 2026-12-08
 ---
 
 # PIT-008：`cordis.patch.yml` 对同 `id` 节点是整段替换 `config`，不是深度合并
@@ -28,7 +28,7 @@ updated: 2026-12-06
 
 ## 根因定位（2026-12-04 实测）
 - `--patch` 对已有 `id` 的条目是整段替换 `config`，不做字段级合并。
-- `mcp-manager` 也一样：镜像内 `dsh-mcp-manager` 的 README 写明，profile 的 `cordis.patch.yml` 会替换该条目完整的 `servers` 映射，需要局部编辑并保留继承的服务器时要用 Settings `[上游文档核实]`（2026-12-06 只读盘点）。
+- `mcp-manager` 也一样：镜像内 `dsh-mcp-manager` 的 README 写明，profile 的 `cordis.patch.yml` 会替换该条目完整的 `servers` 映射，需要局部编辑并保留继承的服务器时要用 Settings `[上游锁定值]`（2026-12-06 只读盘点）。
 
 ## 修复与防复发
 - 每个 `- id: <target>` 补丁必须完整声明其 `config` 对象；`llm-pi-ai` 的 `providers` 必须按路由名作字典 Key。

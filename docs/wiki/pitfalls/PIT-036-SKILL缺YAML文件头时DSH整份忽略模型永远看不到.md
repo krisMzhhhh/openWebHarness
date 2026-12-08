@@ -21,14 +21,14 @@ updated: 2026-12-08
 
 ## 现象与复现条件
 - 角色技能靠只读挂载加 `DSH_BUNDLED_SKILL_DIR` 下发，文件在容器里看得到，但模型的表现像从未读过：员工说「桌面」「我的电脑」，模型仍去用容器里的工具，要每次自己交代「用 MCP」。
-- 复现条件：`SKILL.md` 第一行不是 `---`，或文件头里没有 `name` / `description`。2026-12-08 之前仓库里四份技能（`default` 与 `admin` 各一份 `companion`、`example`）都是这样 `[实测值]`。
+- 复现条件：`SKILL.md` 第一行不是 `---`，或文件头里没有 `name` / `description`。2026-12-08 之前仓库自带的 `default` 角色 2 份技能（`companion`、`example`；本地忽略目录 `data/presets/admin/` 另有 2 份同形副本）都是这样 `[实测值]`。
 
 ## 根因定位
 - `@deepseek-ai/dsh-skill-filesystem` 解析每个 `SKILL.md` 时要求：第一行恰为 `---`，有对应的结束 `---`，文件头是合法 YAML 且含字符串 `name` 与 `description`；`name` 还要匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`。任何一条不满足就记一条 `skill file <路径> ignored: …` 并整份跳过 `[上游锁定值]`（镜像 `dsh-v0.2.2-rc.5` 内 `dsh-skill-filesystem/lib/index.js`）。
 - 这条告警在容器的标准输出里看不到，所以文件明明被忽略了，启动日志却是干净的。
 
 ## 修复与防复发
-- 已修（2026-12-08）：四份技能补上文件头（`name`、`description`，伴侣技能另加 `whenToUse`）；用镜像里同一个 `yaml` 解析库和同样的规则复核，`default` 与 `admin` 两套都能读出 `[实测值]`。
+- 已修（2026-12-08）：仓库自带的 `default` 角色 2 份技能（及本地 `admin` 副本）均已补上文件头（`name`、`description`，伴侣技能另加 `whenToUse`）；用镜像里同一个 `yaml` 解析库和同样的规则复核，两套都能读出 `[实测值]`。
 - 写法：
 
   ```markdown
@@ -42,7 +42,7 @@ updated: 2026-12-08
   ```
 
 - 模型平时只看到 `name` 与 `description`（和 `whenToUse`），正文在它决定用这个技能时才读：触发条件要写进 `description`，不能只写在正文里。
-- 防复发：新增或修改技能后，用 `docs/reports/dsh_sandbox_landlock_recheck.md` 同批用的办法核一遍——在 DSH 镜像里按加载器的规则解析一遍文件头。单测里造出来的假技能文件（`# skill`、`# Demo Skill`）只用来算哈希，不代表 DSH 读得出来。
+- 防复发：新增或修改技能后，在 DSH 镜像里用 `yaml` 库按加载器的规则解析一遍文件头，确认 `name` 与 `description` 读得出来。
 
 ## 关联笔记
 - [[01-03-底座认证与预设注入层]]

@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 models — User / Role / AuditLog only (no business tables)."""
+"""SQLAlchemy 2.0 models (Phase 1 auth/audit + Phase 2 runtime/metering/companion)."""
 
 from __future__ import annotations
 
@@ -55,8 +55,8 @@ class User(Base):
     role_id: Mapped[int] = mapped_column(ForeignKey("roles.id"), nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Disabled accounts fail login and are dropped from existing sessions.
-    # SQLite ``create_all`` does not ALTER an existing file; a database created
-    # before this column needs to be recreated or altered by hand.
+    # ``migrations.py`` adds this column automatically on legacy databases
+    # (``create_all`` alone does not ALTER an existing table).
     is_disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

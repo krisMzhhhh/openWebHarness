@@ -1,7 +1,6 @@
 /**
  * Reverse-WSS companion client: outbound connection, heartbeat, reconnect backoff,
- * child MCP multiplexing, and Panic Stop. Tool calls are forwarded as they arrive:
- * the stock servers police their own boundaries, and the employee owns the rest.
+ * child MCP multiplexing, and Panic Stop.
  */
 
 import fs from "node:fs";

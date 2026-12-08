@@ -977,11 +977,8 @@ class _BridgeHandler(_Handler):
 
 
 class CompanionShim:
-    """Prototype of the local companion: outbound-only WSS multiplexing stock ``stdio`` MCP servers.
-
-    It forwards every tool call untouched, as the real companion does: the stock servers police
-    their own boundaries, and what else is off limits is the employee's call.
-    """
+    """Prototype of the local companion: outbound-only WSS multiplexing stock ``stdio`` MCP servers,
+    forwarding every tool call untouched like the real companion."""
 
     def __init__(self, ws_url_path: str, host: str, port: int, slots: dict[str, list[str]],
                  allowed_root: Path) -> None:
@@ -2187,12 +2184,12 @@ def probe_p2_4(lab: Lab) -> dict:
     (root / "owh-probe" / "harmless.txt").write_text("harmless\n", encoding="utf-8")
     escape = str(root / "owh-probe" / ".." / ".." / ".." / "outside.txt")
     forward_cases = [
-        ("write_file", {"path": str(root / "owh-probe" / "script.bat"), "content": "@echo off"}, True),
-        ("move_file", {"source": str(root / "owh-probe" / "harmless.txt"), "destination": str(root / "owh-probe" / "renamed.sh")}, True),
-        ("write_file", {"path": escape, "content": "escape"}, False),
+        ("write_file", {"path": str(root / "owh-probe" / "script.bat"), "content": "@echo off"}),
+        ("move_file", {"source": str(root / "owh-probe" / "harmless.txt"), "destination": str(root / "owh-probe" / "renamed.sh")}),
+        ("write_file", {"path": escape, "content": "escape"}),
     ]
     forward_results = []
-    for name, arguments, expected in forward_cases:
+    for name, arguments in forward_cases:
         destination = Path(arguments.get("path") or arguments.get("destination") or "")
         result = call_tool(bridge.port, user, "fs", token, name, arguments, session_id)
         forward_results.append({"tool": name, "file": destination.name, "isError": result["isError"],

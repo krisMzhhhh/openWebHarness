@@ -1,6 +1,6 @@
 ---
 type: log
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 
 # OpenWebHarness 知识库变更时间线（`docs/log.md`）
@@ -171,3 +171,12 @@ updated: 2026-12-07
 - **脚本**：`verify_dsh_contract.py` 第 3 项的权限补丁与第 4 项检测按现行配置与真实探测链更正（只做到能编译，没有整套重跑）；`verify_v2_contracts.py` 里模拟伴侣的护栏与对应检查项改为「原样转发、目录外由官方服务拒绝」（它的 P2-4 探针在本机起不来，提交前的版本同样超时，改动未能运行验证）。
 - **核对**：`node --test companion/tests/companion.test.mjs` `10` 通过；离线 `pytest` `321` 通过、`22` 跳过（有 1 例代理用例整套连跑时偶发失败，单跑 3 次全过）；真机 `test_layer10_live.py` `6` 通过、`1` 预期失败，`84.00` 秒。均未提交。
 - **没有做的**：用网关渲染的完整补丁在服务器上启动（SSH 中断，服务器上可能留有 `/tmp/owh-real` 目录与一个 `owh-real-probe-*` 容器，待清理）；真实模型是否会按技能说明选用伴侣工具；个人卷里已存 `defaultPreset: container-guarded` 的员工在预设移除后的表现。
+
+## 2026-12-08 — 全库巡检收口：修单测与探针小瑕疵、对齐文档与代码、归一五档出处标注
+- **更正上一条**：上一条末尾写「均未提交」；相关改动已于同日提交到 `gb/06`（`eaef5d5`），`data/presets/admin/` 同步纳入 `.gitignore`。
+- **代码与测试修复**：`companion/tests/companion.test.mjs` 的 `isEntryPoint` 相对路径改用 `path.relative(process.cwd(), cli)`，从仓库根目录运行 `node --test companion/tests/companion.test.mjs` 10/10 全过 `[实测值]`；`companion/src/cli.mjs` 的 `--help` 补全 `[--config <json>]` 与 `[--device-name <name>]`；`scripts/verify_dsh_contract.py` 收紧 Landlock 判定正则，避免 `not supported` 误判；`scripts/verify_v2_contracts.py` 移除 `forward_cases` 未使用字段；刷新 `gateway/app/db/{models.py, __init__.py}` 的过时一期模块注释。
+- **文档对齐与瘦身**：更正 `companion/README.md`、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[10-本地伴侣反向WSS与标准MCP层]] 对 `browser_file_upload` 读边界的描述（官方服务不限读路径，传 `--root` 仍可读任意本机文件）；同步 [[ADR-003-容器即边界与零改源码审批]] 与 [[01-03-底座认证与预设注入层]] 为 `- insert:` 静态 MCP 行；更正 [[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]] 的仓库 `SKILL.md` 数量表述；将 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[10-本地伴侣反向WSS与标准MCP层]] 的状态升为 `active` 并收敛历史流水；瘦身 [[status]] 压低冷启动字符占用；将 `docs/wiki/` 内全部非标准出处标注统一归一为严格五档，并刷新 `updated` 与 `kb.py sync`/`lint`。
+- **核对**：`node --test companion/tests/companion.test.mjs` `10` 通过；`uv run --project gateway pytest gateway/tests -q` `322` 通过、`22` 跳过 `[实测值]`（2026-12-08，Windows）。
+
+## 2026-12-08 — 去啰嗦：精简上一批改动的措辞
+- 只改措辞、不改结论：压缩 [[ADR-003-容器即边界与零改源码审批]] 决策 1、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3、[[PIT-009-沙箱审批预设不匹配启动崩溃]]、[[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]]、[[PIT-001-上游已知高危暗坑汇总]] 第 6 行、第 0 步清单第 4 项与第 10 层开发卡的冗长句子；`companion/src/{cli,client}.mjs` 与 `scripts/verify_v2_contracts.py` 的注释恢复到与周边一致的密度。实测记录 `[[dsh_sandbox_landlock_recheck]]` 按「写完不再改」未动。

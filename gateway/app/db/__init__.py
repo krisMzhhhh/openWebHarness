@@ -1,4 +1,4 @@
-"""Async SQLite persistence (WAL). Only User / Role / AuditLog in phase 1."""
+"""Async SQLite persistence (WAL) and control-plane ORM exports."""
 
 from app.db.database import Database, get_db, get_session_factory, init_db
 from app.db.models import AuditLog, Base, Role, User

@@ -547,7 +547,7 @@ test("cli.mjs runs main() when reached through a global-install link, and not wh
   const { isEntryPoint } = await import("../src/cli.mjs");
   const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
   // The same file spelled relative to the working directory: still the entry.
-  assert.equal(isEntryPoint("src/cli.mjs", cli), true);
+  assert.equal(isEntryPoint(path.relative(process.cwd(), cli), cli), true);
   assert.equal(isEntryPoint(cli, cli), true);
   // Another file, a missing file, or no argv[1] at all: not the entry.
   assert.equal(isEntryPoint(path.join(path.dirname(cli), "client.mjs"), cli), false);

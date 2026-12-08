@@ -1264,7 +1264,9 @@ setInterval(() => {}, 60000);
             check=True,
         ).stdout.strip()
         # The shipped default is workspace-write, so the chain must have a usable rung in the hardened container.
-        landlock_usable = "LANDLOCK=landlock: " in sbx_hardened
+        landlock_usable = bool(
+            re.search(r"^LANDLOCK=landlock: (?:fully|partially) enforced", sbx_hardened, re.M)
+        )
         results["checks"]["04_command_sandbox"] = {
             "pass": landlock_usable,
             "default_container": sbx_default.splitlines(),

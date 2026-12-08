@@ -33,7 +33,7 @@ code_paths:
   - deploy/docker-compose.dev.yml
   - docker/gateway/Dockerfile
   - scripts/gen_self_signed_cert.py
-updated: 2026-12-06
+updated: 2026-12-08
 ---
 
 # 第 4~6 层：运行时调度、高保真代理与 Nginx 接入（核心攻坚）
@@ -46,7 +46,7 @@ updated: 2026-12-06
 - **第 5 层代理要点**：`HandshakeManager` 按 `(user_id, dial_authority, authority_host, proto)` 合并并发握手与 401 单次刷新；`HttpProxy` 字节级透传 `plugins/??...`（仅剥 `token=`）、改写 `Location`、剥离伪造转发头与上游 `dsh-auth-*` `Set-Cookie`、SSE 设 `read=None` + `64` 块有界队列 + `15` 秒 `: keepalive\n\n`、上传超限返回 `413`、客户端断连静默 `499`；`WsProxy` 用拨号地址握手且不转 `Origin`，限 `16 MiB` 单帧与 `FIRST_COMPLETED` 双向清理；`_GuardedStreamingResponse` 与 `WsProxy` 均在 `finally` 首行无 `await` 原子释放槽位。`create_app(runtime=...)` 自动装配 `HandshakeManager`/`HttpProxy`/`WsProxy` 与 `PresetInjector`（`asyncio.to_thread` 渲染预设）。第 6 层只需补齐 `deploy/nginx/dsh-portal.conf` 与 Compose 编排并开启 `COOKIE_SECURE=true` / `PUBLIC_ORIGIN`。
 - **审查修复**：代理和启动页通过 `get_ready_endpoint` 确认 `/favicon.svg` 就绪，并发启动继续复用 `ensure_running`。SSE 只在事件边界插入心跳，上游中断会终止下游传输。内部重定向按上游请求地址解析后移除 `token=`，换取凭证期间抑制可能记录 token 或 Cookie 的客户端日志。
 - **实测基线**（2026-12-05，Docker `29.8.2` Docker Desktop / Windows，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`，加固容器 + 真实 `data/presets/default` 预设）`[实测值]`：冷启动 `2.4~4.5` 秒（首个用户偏慢），热唤醒 `2.2~2.5` 秒，删壳重建 `2.3~2.5` 秒，`docker_network` 模式冷启动约 `3.1` 秒。Ubuntu 生产宿主机上的 `docker_network` 模式仍为 `[待实测]`。
-- **插槽接口**：`RuntimeBackend`（`app/runtime/base.py`，不导入 `docker`）暴露 `ensure_running(user_id, role=, spec=)`、`get_endpoint`、`get_ready_endpoint`、`read_tail_logs`、`stop`、`remove`、`list_managed`、`ping`。用户级操作一律按 `user_id` 寻址，Reaper 只认得到容器标签，拿不到 `UserIdentity`。`StateStore` / `InMemoryStateStore` 承载活跃时钟与单用户在途槽位（上限 `32` `[上游默认上限]`）；其中 `try_acquire` / `release` 刻意是同步方法，供第 5 层在 `finally` 里无 `await` 释放。
+- **插槽接口**：`RuntimeBackend`（`app/runtime/base.py`，不导入 `docker`）暴露 `ensure_running(user_id, role=, spec=)`、`get_endpoint`、`get_ready_endpoint`、`read_tail_logs`、`stop`、`remove`、`list_managed`、`ping`。用户级操作一律按 `user_id` 寻址，Reaper 只认得到容器标签，拿不到 `UserIdentity`。`StateStore` / `InMemoryStateStore` 承载活跃时钟与单用户在途槽位（上限 `32` `[上游锁定值]`）；其中 `try_acquire` / `release` 刻意是同步方法，供第 5 层在 `finally` 里无 `await` 释放。
 - **并发语义**（`DockerBackend`）：每个 docker-py 调用都在 `asyncio.to_thread` 内，受 `DOCKER_CONCURRENCY`（默认 `4` `[规划配置值]`）信号量约束并自带客户端超时；槽位跟随线程而非调用方，等待方被取消也不会提前放出槽位。同一用户同一时刻只有一个启动 / 停止 / 删除在进行；并发的 `ensure_running` 合并为一次启动，且启动任务不随调用方取消而中断。建容阶段经全局闸门串行，`MAX_RUNNING_CONTAINERS` 只统计运行中的容器且判定精确。
 - **生命周期**：无壳 → 建个人卷 `dsh-home-<uid>` → 建容器 → 启动；`created` / `exited` → 直接启动（若镜像或角色已更新、或壳为 `dead`，则删壳重建，卷保留）；`running` → 复用。**每条路径都确认 `GET /favicon.svg` 后才返回**；启动即崩按 `ContainerExitedError`（带退出码）快速失败，不等满 `120` 秒 `[上游锁定值]`。`remove` 拒绝删除运行中的容器，全库没有任何删除卷的代码路径。
 - **受管判定**：容器名必须是 `dsh-user-<uid>`，且同时带 `managed-by=openharness` 与 `openharness.user=<uid>` 标签才会被操作；只带 `managed-by` 的设施容器（网关、Nginx 等）不会进入 `list_managed`。
@@ -58,7 +58,7 @@ updated: 2026-12-06
 - **核心要点**：
   - `base.py` 定义 `RuntimeBackend` 与 `StateStore` 抽象（活跃时钟是异步方法，在途槽位的获取 / 释放是同步方法）；
   - `docker_backend.py`：全量 `docker-py` 调用走 `asyncio.to_thread()` + 并发信号量 `4` `[规划配置值]` + 按用户创建锁防重入；单容器硬配额 `2g` / `2` 核 / `256` PIDs `[规划配置值]`；当前测试阶段目标同时在线 `5` 人，`MAX_RUNNING_CONTAINERS` 默认设为 `5` `[规划配置值]`（2026-12-04 实测单容器活跃峰值内存 `623.7 MiB`，`15.5 GiB` 宿主机按 `0.7` 系数上限约 `17` 台 `[实测值]`，详见 [[capacity_and_security]]）；容器打标 `managed-by=openharness`、`openharness.user`、`openharness.role`、`openharness.created-at`；探活走 `GET /favicon.svg`；支持 `host_port`（Windows 开发）与 `docker_network`（Ubuntu 生产）双模式；
-  - `token_extractor.py`：纯函数扫描尾部 `2000` 行日志 `[上游默认配置]` 取最后一条 `?token=`。
+  - `token_extractor.py`：纯函数扫描尾部 `2000` 行日志 `[上游锁定值]` 取最后一条 `?token=`。
 
 ## 第 5 层：高保真前缀透明代理层（⭐⭐⭐⭐ 高难攻坚 · 约 3.5~4 天 `[预估区间]`）
 - **文件**：`gateway/app/proxy/{__init__.py, handshake.py, http_proxy.py, ws_proxy.py}`、`gateway/app/routes/{portal.py, proxy.py}`、`gateway/app/templates/{launching.html, error.html}`、`gateway/tests/{test_proxy.py, test_proxy_live.py}`。
@@ -68,7 +68,7 @@ updated: 2026-12-06
   2. `/u/<user>` 308 补斜杠、强校验 `session.user == path.user` 防越权、`Location` 绝对路径改写；
   3. HTTP 按浏览器 `Host` 握手、WS 按拨号地址单独握手且不转发 `Origin`；401 自动清缓存重握一次；
   4. SSE 设 `read=None` + `64` 块 `[上游锁定值]` 有界队列 + 每 `15` 秒 `[上游锁定值]` `: keepalive\n\n`；
-  5. WS 单帧 `16 MiB` `[上游默认上限]`、每用户并发 `32` `[上游默认上限]`、`FIRST_COMPLETED` 双向断连清理 + `finally` 无 `await` 原子释放槽位 + 断连静默 `499`。
+  5. WS 单帧 `16 MiB` `[上游锁定值]`、每用户并发 `32` `[上游锁定值]`、`FIRST_COMPLETED` 双向断连清理 + `finally` 无 `await` 原子释放槽位 + 断连静默 `499`。
 
 ## 第 6 层：必选接入层 Nginx 与主程序装配（⭐⭐ 中等 · 约 1~1.5 天 `[预估区间]`）
 - **文件**：`gateway/app/main.py`、`gateway/app/config.py`、`deploy/nginx/dsh-portal.conf`、`deploy/docker-compose.dev.yml`、`deploy/.env.dev.example`、`docker/gateway/Dockerfile`、`.dockerignore`、`scripts/gen_self_signed_cert.py`、`gateway/tests/test_layer6_assembly.py`、`gateway/tests/test_layer6_nginx_live.py`。
