@@ -15,7 +15,7 @@ code_paths:
   - docker/dsh/entrypoint.sh
   - scripts/verify_v2_contracts.py
   - gateway/tests/test_layer10_live.py
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 
 # ADR-005：本地伴侣采用反向 WSS 桥接纯标准开源 MCP（只交付 Windows 与 Linux）
@@ -29,7 +29,7 @@ updated: 2026-12-07
 ## 2. 架构定案：极薄反向 WSS 壳 + 原装开源 `stdio` MCP（零造轮子、容器零装插件）
 - **支持范围（2026-12-06 确认）**：服务端与本地伴侣客户端只交付 **Windows 与 Linux**，不交付 macOS 客户端。这是范围决定，不是技术限制：伴侣所用的开源组件本身跨平台，将来如需支持 macOS 再评估。
 - **能力复用路线**：
-  1. **员工端托管标准开源 MCP**：规划 `companion/` 客户端仅做约数百行的「反向 WSS ↔ 子进程 `stdio` JSON-RPC 多路复用壳 + 急停与写确认护栏」（打包内置便携 Node 运行时与离线依赖，员工免装环境），二期直接原装托管 `@modelcontextprotocol/server-filesystem`（10a 本地文件生成）与 `@playwright/mcp`（10b 本机浏览器自动化，复用系统 Edge/Chrome）；
+  1. **员工端托管标准开源 MCP**：规划 `companion/` 客户端仅做约数百行的「反向 WSS ↔ 子进程 `stdio` JSON-RPC 多路复用壳 + 急停与写确认护栏」（打包内置便携 Node 运行时与离线依赖，员工免装环境），二期直接原装托管 `@modelcontextprotocol/server-filesystem`（10a 本地文件生成）与 `@playwright/mcp`（10b 本机浏览器自动化，复用系统 Edge/Chrome，并按 2026-12-08 的拍板复用员工日常浏览器的登录态，尚未实测 `[待实测]`，见 [[10-本地伴侣反向WSS与标准MCP层]] §3）；
   2. **云端容器零插件改造**：网关将反向 WSS 映射为内部 `/internal/mcp/companion/{user_id}/{slot}`（`streamable-http`）。2026-12-06 实测全链路打通 `[实测值]`（[[phase2_precheck_contracts]] P2-4 / P2-6）：容器里的静态 `dsh-mcp-client` 行经网关内部端点、反向 WS 调到员工机上的原装子进程，云端智能体在员工机写出了文件、驱动了本机浏览器。伴侣 MCP 条目由网关按用户渲染成 `insert` 静态行，令牌经环境变量进容器、补丁里用 `!!js` 表达式取，不经 `entrypoint.sh` 注入 `mcp-manager`；条目怎么进补丁见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2；仍要配合角色 `SKILL.md` 引导模型使用；
      - **线上握手**：DSH 的 `dsh-mcp-client` 先发 `server/discover`（`_meta` 里协议版本 `2026-07-28`），网关回 `-32601` 后它退回标准 `initialize`（`protocolVersion: 2025-11-25`），再发 `notifications/initialized` 与 `tools/list`，之后的调用带 `Mcp-Session-Id`。桥接层只需实现标准 MCP 的这几步，不必实现 `server/discover` `[实测值]`；
      - **重连策略**：镜像内 `dsh-mcp-client`（MCP SDK `2.2.0`）断线后 `500 ms` 起步每次翻倍、上限 `30 s`，最多 `10` 次；舰队状态里可见 `attempt` / `maxAttempts: 10` `[实测值]`。静态行要写 `startupTimeoutMs`，否则慢端点会拖住容器启动（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）；
