@@ -6,7 +6,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { CompanionClient, resolveCompanionPlatform } from "./client.mjs";
 import { PanicController } from "./panic.mjs";
@@ -69,8 +68,37 @@ function parseSlotList(rawSlots, noBrowser) {
   return [...new Set(filtered)];
 }
 
+/**
+ * Every drive the employee can open, which is what the file slot is given when
+ * ``--root`` does not narrow it. On Windows a letter that is absent or not ready
+ * (an empty card reader, a locked encrypted volume) cannot be stat'ed and is skipped.
+ */
+export function discoverFsRoots(platform = process.platform) {
+  if (platform !== "win32") return [path.parse("/").root];
+  const roots = [];
+  for (let code = "A".charCodeAt(0); code <= "Z".charCodeAt(0); code += 1) {
+    const root = `${String.fromCharCode(code)}:\\`;
+    try {
+      if (fs.statSync(root).isDirectory()) roots.push(root);
+    } catch {
+      // No such drive right now.
+    }
+  }
+  return roots;
+}
+
+/**
+ * Where the companion's own files go and where its children start: the given
+ * root, else a folder in the employee's home directory. With every drive open
+ * the disk root must not be the default home of browser profiles and screenshots.
+ */
+function defaultBaseDir(root) {
+  return root ? path.resolve(root) : path.join(os.homedir(), ".openharness-companion");
+}
+
 export function buildSlotsConfig(options) {
   const allowedRoot = path.resolve(options.allowedRoot);
+  const fsRoots = (options.fsRoots || [allowedRoot]).map((dir) => path.resolve(dir));
   const execPath = options.execPath || process.execPath;
   const enabledSlots = parseSlotList(options.slots, Boolean(options.noBrowser));
   const slots = {};
@@ -79,7 +107,7 @@ export function buildSlotsConfig(options) {
     const fsBin = options.fsBin || defaultFsBin();
     slots.fs = {
       command: execPath,
-      args: [fsBin, allowedRoot],
+      args: [fsBin, ...fsRoots],
       cwd: allowedRoot,
     };
   }
@@ -137,7 +165,7 @@ async function main() {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
     console.log(
-      "Usage: openharness-companion --url <wss://.../api/companion/ws> --token <owhc_...> --root <dir> [--slots fs,browser] [--no-browser] [--browser chrome|msedge] [--cdp-endpoint <url>] [--extension] [--browser-user-data-dir <dir>] [--browser-output-dir <dir>] [--headless] [--isolated] [--guard-mode block|confirm] [--ca <pem>] [--insecure] [--fs-bin <path>] [--playwright-bin <path>]"
+      "Usage: openharness-companion --url <wss://.../api/companion/ws> --token <owhc_...> [--root <dir>] [--slots fs,browser] [--no-browser] [--browser chrome|msedge] [--cdp-endpoint <url>] [--extension] [--browser-user-data-dir <dir>] [--browser-output-dir <dir>] [--headless] [--isolated] [--ca <pem>] [--insecure] [--fs-bin <path>] [--playwright-bin <path>]"
     );
     return;
   }
@@ -150,20 +178,27 @@ async function main() {
   const url = cli.url || process.env.OWH_WS_URL || fileCfg.url;
   const token = cli.token || process.env.OWH_PAIRING_TOKEN || fileCfg.token;
   const root = cli.root || process.env.OWH_ALLOWED_ROOT || fileCfg.root;
-  if (!url || !token || !root) {
-    console.error("Missing required --url, --token, or --root");
+  if (!url || !token) {
+    console.error("Missing required --url or --token");
     process.exit(2);
   }
 
-  const allowedRoot = path.resolve(root);
+  // No root given: the file slot gets every drive, and what is off limits is the employee's call.
+  const fsRoots = root ? [path.resolve(root)] : discoverFsRoots();
+  if (fsRoots.length === 0) {
+    console.error("No readable drive found for the file slot; pass --root <dir>");
+    process.exit(2);
+  }
+
+  const allowedRoot = defaultBaseDir(root);
   fs.mkdirSync(allowedRoot, { recursive: true });
 
-  const guardMode = cli["guard-mode"] || fileCfg.guardMode || "block";
   const caPemPath = cli.ca || process.env.OWH_CA_CERT || fileCfg.caPemPath;
   const rejectUnauthorized = cli.insecure ? false : (fileCfg.rejectUnauthorized ?? true);
   const deviceName = cli["device-name"] || fileCfg.deviceName || os.hostname();
   const slots = buildSlotsConfig({
     allowedRoot,
+    fsRoots,
     slots: cli.slots || process.env.OWH_COMPANION_SLOTS || fileCfg.slots || "fs,browser",
     noBrowser: Boolean(cli["no-browser"]),
     fsBin: cli["fs-bin"] || fileCfg.fsBin,
@@ -183,29 +218,12 @@ async function main() {
       fileCfg.browserOutputDir,
   });
 
-  const confirmCallback =
-    guardMode === "confirm" && process.stdin.isTTY
-      ? async ({ tool, path: targetPath, rule }) => {
-          const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-          try {
-            const answer = await rl.question(
-              `[伴侣护栏确认] 工具 ${tool} 请求写入${rule}：${targetPath}\n输入 yes 放行，其他键拒绝: `
-            );
-            return answer.trim().toLowerCase() === "yes";
-          } finally {
-            rl.close();
-          }
-        }
-      : undefined;
-
   const client = new CompanionClient({
     url,
     token,
     allowedRoot,
     platform,
     deviceName,
-    guardMode,
-    confirmCallback,
     caPemPath,
     rejectUnauthorized,
     slots,
@@ -233,7 +251,7 @@ async function main() {
   await client.start();
   panic.attach();
   console.error(
-    `[companion] Connected (${platform}) root=${allowedRoot} guard=${guardMode}. Press Ctrl+P to PANIC STOP.`
+    `[companion] Connected (${platform}) fs=${fsRoots.join(",")} base=${allowedRoot}. Press Ctrl+P to PANIC STOP.`
   );
 }
 

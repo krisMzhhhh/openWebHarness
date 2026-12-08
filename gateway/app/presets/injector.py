@@ -174,7 +174,10 @@ def render_cordis_patch(
                 "detailFetchTimeoutMs": _PLUGIN_TIMEOUT_MS,
             },
         },
-        {"id": "sandbox-policy", "config": {"mode": "danger-full-access"}},
+        # DSH's own sandbox confines commands (bubblewrap, else Landlock). ``ask`` only
+        # prompts on an escalation out of a confining mode, so a preset that turns the
+        # sandbox off would never ask: the default must stay a confining one.
+        {"id": "sandbox-policy", "config": {"mode": "workspace-write"}},
         {"id": "approval", "config": {"policy": "ask"}},
         {
             "id": "permission",
@@ -195,14 +198,8 @@ def render_cordis_patch(
                         "approval": "never",
                         "name": "danger-full-access",
                     },
-                    "container-guarded": {
-                        "sandbox": "danger-full-access",
-                        "approval": "ask",
-                        "name": "container-guarded",
-                        "description": "Container boundary with interactive command approval.",
-                    },
                 },
-                "defaultPreset": "container-guarded",
+                "defaultPreset": "workspace-write",
             },
         },
         {

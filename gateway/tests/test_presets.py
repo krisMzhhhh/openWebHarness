@@ -112,16 +112,25 @@ def test_shipped_default_preset_matches_the_locked_patch() -> None:
     assert "mcp-manager" not in by_id
     assert by_id["plugin-manager"]["config"]["registry"] == "http://verdaccio:4873/"
     assert by_id["plugin-manager"]["config"]["fallbackRegistries"] == []
-    assert by_id["sandbox-policy"]["config"]["mode"] == "danger-full-access"
+    assert by_id["sandbox-policy"]["config"]["mode"] == "workspace-write"
     assert by_id["approval"]["config"]["policy"] == "ask"
     permission = by_id["permission"]["config"]
-    assert permission["defaultPreset"] == "container-guarded"
-    guarded = permission["presets"]["container-guarded"]
-    assert guarded["sandbox"] == "danger-full-access"
-    assert guarded["approval"] == "ask"
-    assert "read-only" in permission["presets"]
-    assert "workspace-write" in permission["presets"]
-    assert "danger-full-access" in permission["presets"]
+    # DSH's own presets only. A confining default is what makes ``ask`` able to prompt.
+    assert permission["defaultPreset"] == "workspace-write"
+    assert permission["presets"] == {
+        "read-only": {"sandbox": "read-only", "approval": "ask", "name": "read-only"},
+        "workspace-write": {
+            "sandbox": "workspace-write",
+            "approval": "ask",
+            "name": "workspace-write",
+        },
+        "danger-full-access": {
+            "sandbox": "danger-full-access",
+            "approval": "never",
+            "name": "danger-full-access",
+        },
+    }
+    assert "container-guarded" not in patch
 
     insert = next(item["insert"] for item in docs if "insert" in item)
     assert [entry["id"] for entry in insert] == [

@@ -898,7 +898,7 @@ def main() -> int:
 
 - id: sandbox-policy
   config:
-    mode: danger-full-access
+    mode: workspace-write
 
 - id: approval
   config:
@@ -919,12 +919,7 @@ def main() -> int:
         sandbox: danger-full-access
         approval: never
         name: danger-full-access
-      container-guarded:
-        sandbox: danger-full-access
-        approval: ask
-        name: container-guarded
-        description: Container boundary with interactive command approval.
-    defaultPreset: container-guarded
+    defaultPreset: workspace-write
 
 - insert:
     - id: plugin-market
@@ -963,7 +958,7 @@ def main() -> int:
             dump_ok = (
                 dump_patched.returncode == 0
                 and "lan-gateway:" in dump_patched.stdout
-                and "container-guarded:" in dump_patched.stdout
+                and "defaultPreset: workspace-write" in dump_patched.stdout
                 and "id: plugin-market" in dump_patched.stdout
             )
 
@@ -1248,37 +1243,36 @@ setInterval(() => {}, 60000);
             docker_rm_force(cname3)
 
         # =====================================================================
-        # CHECK 4: Command Sandbox (bwrap & Landlock in Default vs Hardened Container)
+        # CHECK 4: Command Sandbox (bwrap, then the Landlock fallback DSH uses)
         # =====================================================================
-        print("\n[4/10] Testing bubblewrap & Landlock in Default vs Hardened (cap-drop=ALL) containers...")
+        # 2026-12-08: this check used to read /sys/kernel/security/lsm and test bwrap only. The
+        # container has no securityfs, so "LSM=NONE" only meant the file could not be read, and
+        # bwrap failing says nothing about DSH's sandbox: dsh-sandbox-local probes bwrap first and
+        # falls back to Landlock. See docs/reports/dsh_sandbox_landlock_recheck.md.
+        print("\n[4/10] Testing DSH's sandbox chain (bwrap, then Landlock) in Default vs Hardened (cap-drop=ALL) containers...")
         sbx_cmd = (
-            "echo -n 'LSM='; cat /sys/kernel/security/lsm 2>/dev/null || echo 'NONE'; echo ''; "
-            "bwrap --ro-bind / / true >/dev/null 2>/tmp/bwrap.err && echo 'BWRAP=OK' || echo \"BWRAP=FAIL:$(cat /tmp/bwrap.err | tr '\\n' ' ')\""
+            "echo -n 'LSM='; cat /sys/kernel/security/lsm 2>/dev/null || echo 'unreadable (securityfs is not mounted in the container)'; echo ''; "
+            "bwrap --ro-bind / / true >/dev/null 2>/tmp/bwrap.err && echo 'BWRAP=OK' || echo \"BWRAP=FAIL:$(cat /tmp/bwrap.err | tr '\\n' ' ')\"; "
+            "echo -n 'LANDLOCK='; /app/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run --probe 2>&1"
         )
         sbx_default = run_cmd(["docker", "run", "--rm", "--entrypoint", "sh", image, "-c", sbx_cmd], check=True).stdout.strip()
         sbx_hardened = run_cmd(
             [
-                "docker",
-                "run",
-                "--rm",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges:true",
-                "--entrypoint",
-                "sh",
-                image,
-                "-c",
-                sbx_cmd,
+                "docker", "run", "--rm", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+                "--entrypoint", "sh", image, "-c", sbx_cmd,
             ],
             check=True,
         ).stdout.strip()
+        # The shipped default is workspace-write, so the chain must have a usable rung in the hardened container.
+        landlock_usable = "LANDLOCK=landlock: " in sbx_hardened
         results["checks"]["04_command_sandbox"] = {
-            "pass": True,
+            "pass": landlock_usable,
             "default_container": sbx_default.splitlines(),
             "hardened_cap_drop_all_container": sbx_hardened.splitlines(),
             "decision": (
                 "Confirmed: hardened container (--cap-drop=ALL --security-opt=no-new-privileges:true) blocks bwrap; "
-                "adopt Container-as-Boundary (sandbox-policy.mode=danger-full-access + approval.policy=ask via "
-                "container-guarded preset + Ubuntu DOCKER-USER egress allowlist)."
+                "DSH falls back to Landlock, so read-only / workspace-write are usable and the default preset is DSH's own "
+                "workspace-write. Without a usable Landlock the default would refuse every command (SANDBOX_UNAVAILABLE)."
             ),
         }
         print(f"  -> Default : {sbx_default.splitlines()}")

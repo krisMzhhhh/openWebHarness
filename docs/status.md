@@ -9,10 +9,11 @@ updated: 2026-12-08
 > 只回答“现在在哪、下一步做什么”，50 行以内。进度和合入状态只记在这里。谁完成谁刷新，只改和自己这次工作相关的行。
 
 ## 当前步骤
-第 10 层（10a 文件护栏壳 + 10b `@playwright/mcp@0.0.86` 默认 Chrome 浏览器托管、登录态复用、`filename`/`browser_run_code_unsafe` 护栏、网页端「停止」转发、门户「先开伴侣」提示与 Windows/Linux 离线便携打包）已在 `gb/06` 完成编码与本机验收（离线 `gateway/` `pytest` `322` 通过、`20` 跳过，`node --test companion/tests/companion.test.mjs` `10` 通过；生产拓扑真机 `test_layer10_live.py` `5` 通过、`1` 预期失败 `71.39s` `[实测值]`；10b 复审发现的上传外泄与槽位不一致已修，见 [[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]]，2026-12-08，Windows）。前期真机记录见 [[live_tests_windows_docker_desktop]]；[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 已拍板先不改代码、仅保留门户提示与 `xfail`。第 7 层及之后提交均在 `gb/06`，尚未合入 `main`。
+第 10 层（10a 文件护栏壳 + 10b `@playwright/mcp@0.0.86` 默认 Chrome 浏览器托管、登录态复用、`filename`/`browser_run_code_unsafe` 护栏、网页端「停止」转发、门户「先开伴侣」提示与 Windows/Linux 离线便携打包）已在 `gb/06` 完成编码与本机验收（离线 `gateway/` `pytest` `322` 通过、`20` 跳过，`node --test companion/tests/companion.test.mjs` `10` 通过；生产拓扑真机 `test_layer10_live.py` `5` 通过、`1` 预期失败 `71.39s` `[实测值]`；10b 复审发现的上传外泄与槽位不一致已修，见 [[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]]，2026-12-08，Windows）。前期真机记录见 [[live_tests_windows_docker_desktop]]；[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 已拍板先不改代码、仅保留门户提示与 `xfail`。同日按 [[dsh_sandbox_landlock_recheck]] 做了三项调整（`gb/06`，未提交）：去掉 `container-guarded`，出厂默认改为 DSH 原生 `workspace-write`；移除伴侣写护栏，`--root` 可选、不传即覆盖本机全部磁盘；四份 `SKILL.md` 补上 YAML 文件头（[[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]]）。真机 `test_layer10_live.py` `6` 通过、`1` 预期失败，`84.00s` `[实测值]`。第 7 层及之后提交均在 `gb/06`，尚未合入 `main`。
 
 ## 下一步
 - **推荐动作**：按 [[11-内置LLM计量与配额治理层]] 推进第 11 层（内置 LLM 计量旁路代理与配额治理；进入前先轮换一期旧模型子 Key）。
+- **已拍板（2026-12-08，沙箱与伴侣权限）**：权限预设只用 DSH 原生三个、默认 `workspace-write`（[[ADR-003-容器即边界与零改源码审批]]）；伴侣不做任何拦截，文件范围默认覆盖本机全部磁盘，权限由员工自己负责（[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。仍 `[待实测]`：用网关渲染的完整补丁在服务器上启动；真实模型是否会按技能说明选用伴侣工具。
 - **已拍板（2026-12-08）**：10b 默认浏览器锁定 Chrome（不用 Edge），支持持久化 Profile / CDP / Extension 复用登录态；[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 仅用门户提示处理。
 - **已拍板（2026-12-06~07，详见 [[log]]）**：伴侣不设白名单、全员可配，向非受信用户开放前先做三期模块 B；急停改为网页端「停止」转发到伴侣（已实现）；平台与伴侣 MCP 走 `insert` 静态行加 `platform-`/`companion-` 前缀；二期不做自建个人 MCP 门户页；在 `RuntimeBackend` 收口删卷；第 13a 层放二期最后；socket-proxy 锁 `lts@sha256:2f1c79c1…`。
 - **两处红线**：进第 11 层前轮换一期旧模型子 Key（[[ADR-004-内置LLM计量代理与纯文本预设快照]]）；向非受信多租户开放伴侣前须先完成三期模块 B（[[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。

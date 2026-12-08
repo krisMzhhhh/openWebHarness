@@ -1,11 +1,11 @@
 /**
  * Reverse-WSS companion client: outbound connection, heartbeat, reconnect backoff,
- * WriteGuard interception, child MCP multiplexing, and Panic Stop.
+ * child MCP multiplexing, and Panic Stop. Tool calls are forwarded as they arrive:
+ * the stock servers police their own boundaries, and the employee owns the rest.
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { WriteGuard } from "./guard.mjs";
 import { McpChild } from "./mcp_child.mjs";
 import { MinimalWebSocket, WsUpgradeError } from "./ws_client.mjs";
 
@@ -30,8 +30,6 @@ export class CompanionClient {
    *   slots: Record<string, {command: string, args: string[], cwd?: string, env?: Record<string, string>}>,
    *   platform?: "windows" | "linux",
    *   deviceName?: string,
-   *   guardMode?: "block" | "confirm",
-   *   confirmCallback?: (info: object) => Promise<boolean> | boolean,
    *   caPemPath?: string,
    *   rejectUnauthorized?: boolean,
    *   heartbeatTimeoutMs?: number,
@@ -57,11 +55,6 @@ export class CompanionClient {
     this.reconnectMaxMs = options.reconnectMaxMs ?? 15000;
     this.log = options.log || (() => {});
 
-    this.guard = new WriteGuard({
-      allowedRoot: this.allowedRoot,
-      mode: options.guardMode || "block",
-      confirmCallback: options.confirmCallback,
-    });
     this.children = new Map();
     this.ws = null;
     this.stopped = false;
@@ -292,16 +285,6 @@ export class CompanionClient {
     const reqId = payload.id;
     const slot = payload.slot;
     const message = payload.message || {};
-
-    const verdict = await this.guard.inspect(slot, message);
-    if (verdict !== null) {
-      this._sendResponse(ws, reqId, {
-        jsonrpc: "2.0",
-        id: message.id,
-        result: verdict,
-      });
-      return;
-    }
 
     const child = this.children.get(slot);
     if (!child) {

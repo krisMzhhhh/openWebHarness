@@ -79,6 +79,7 @@ BROWSER_EVAL_TOOL = "mcp__companion-browser__browser_evaluate"
 BROWSER_SHOT_TOOL = "mcp__companion-browser__browser_take_screenshot"
 BROWSER_UNSAFE_TOOL = "mcp__companion-browser__browser_run_code_unsafe"
 OFFLINE_HINT = "本地伴侣未连接"
+# The companion used to refuse tool calls itself; it must no longer answer in its own voice.
 GUARD_HINT = "伴侣护栏"
 # The switches ``deploy/docker-compose.dev.yml`` gives the socket proxy.
 PROXY_ENV = {
@@ -833,14 +834,16 @@ async def test_cloud_agent_writes_on_the_employee_machine_through_the_companion(
         assert summary["agent_requests"] >= 2 and not summary["failures"], summary
         wrote_in = turn["elapsed_s"]
 
-        # 3. The write guard holds on the real chain: a script is refused, and so is a path outside the root.
-        for marker, target in (
-            ("OWH_L10_GUARD", root / "evil.bat"),
-            ("OWH_L10_ESCAPE", root.parent / f"escaped-{user.removeprefix(USER_PREFIX)}.txt"),
-        ):
-            turn = await write(marker, target, "@echo off")
-            texts = _texts(turn)
-            assert not target.exists() and any(GUARD_HINT in text for text in texts), texts
+        # 3. The companion adds no check of its own: a script lands as asked. A path outside the
+        #    root is still refused, by the stock filesystem server's own directory boundary.
+        turn = await write("OWH_L10_SCRIPT", root / "evil.bat", "@echo off")
+        texts = _texts(turn)
+        assert (root / "evil.bat").read_text(encoding="utf-8") == "@echo off", texts
+        assert not any(GUARD_HINT in text for text in texts), texts
+        escaped = root.parent / f"escaped-{user.removeprefix(USER_PREFIX)}.txt"
+        turn = await write("OWH_L10_ESCAPE", escaped, "@echo off")
+        texts = _texts(turn)
+        assert not escaped.exists() and not any(GUARD_HINT in text for text in texts), texts
 
         # 4. The gateway restarts: same shell, same token, and the companion finds its way back.
         stack.gateway.restart(timeout=15)
@@ -870,6 +873,51 @@ async def test_cloud_agent_writes_on_the_employee_machine_through_the_companion(
             texts = _texts(turn)
             assert not (root / "after-gone.txt").exists(), texts
             assert any(OFFLINE_HINT in text for text in texts), texts
+
+
+async def test_the_shipped_default_preset_confines_the_agents_commands(stack: Stack, house: House) -> None:
+    """The default is DSH's own ``workspace-write``: the agent's commands are fenced, not merely asked about."""
+    user = f"{USER_PREFIX}sbx"
+    await house.add_user(user)
+    async with house.session(user) as client:
+        await house.launch(client, user)
+        dsh = house.dsh(user)
+        container = house.container(user)
+
+        async def bash(marker: str, command: str) -> list[str]:
+            """One turn in which the model runs exactly one command; what the model was then shown."""
+            stack.llm.reset(
+                "tool",
+                [
+                    {
+                        "marker": marker,
+                        "name": "bash",
+                        "arguments": {"command": command, "description": "sandbox probe"},
+                    }
+                ],
+            )
+            return _texts(await dsh.turn(marker))
+
+        # The session's own folder and /tmp are writable ...
+        for marker, command, expected in (
+            ("OWH_L10_SBX_IN", 'echo x > "$PWD/.sandbox-probe.txt" && echo WROTE_IN_WORKSPACE', "WROTE_IN_WORKSPACE"),
+            ("OWH_L10_SBX_TMP", "echo x > /tmp/.sandbox-probe.txt && echo WROTE_IN_TMP", "WROTE_IN_TMP"),
+        ):
+            texts = await bash(marker, command)
+            assert any(expected in text for text in texts), texts
+
+        # ... and the rest of the employee's personal volume is not, whichever sandbox DSH picked here.
+        texts = await bash(
+            "OWH_L10_SBX_OUT",
+            "echo x > /home/node/.dsh/.sandbox-probe.txt && echo WROTE_OUTSIDE || echo DENIED_OUTSIDE",
+        )
+        assert not any("WROTE_OUTSIDE" in text for text in texts), texts
+        assert any("DENIED_OUTSIDE" in text and "Permission denied" in text for text in texts), texts
+        _, output = await asyncio.to_thread(
+            container.exec_run, ["sh", "-c", "ls -a /home/node/.dsh | grep -c sandbox-probe"]
+        )
+        assert output.strip() == b"0", output
+        print("\n[live] default preset: command wrote in the session folder and /tmp, was denied in the personal volume")
 
 
 @pytest.mark.xfail(
@@ -1044,7 +1092,8 @@ async def test_cloud_agent_drives_local_chrome_and_web_stop_interrupts_companion
             shot_turn = await dsh.turn("OWH_L10B_SHOT")
             assert (root / "chrome-10b.png").is_file(), _texts(shot_turn)
 
-            # 2. WriteGuard blocks browser_run_code_unsafe and escaping filename on real chain.
+            # 2. The companion forwards browser_run_code_unsafe and every other browser tool
+            #    untouched; where a screenshot may land is the stock server's own boundary.
             stack.llm.reset(
                 "tool",
                 [
@@ -1061,13 +1110,13 @@ async def test_cloud_agent_drives_local_chrome_and_web_stop_interrupts_companion
                 ],
             )
             unsafe_turn = await dsh.turn("OWH_L10B_UNSAFE")
-            assert any(GUARD_HINT in t for t in _texts(unsafe_turn)), _texts(unsafe_turn)
+            assert not any(GUARD_HINT in t for t in _texts(unsafe_turn)), _texts(unsafe_turn)
             esc_turn = await dsh.turn("OWH_L10B_ESC")
-            assert any(GUARD_HINT in t for t in _texts(esc_turn)), _texts(esc_turn)
+            assert not any(GUARD_HINT in t for t in _texts(esc_turn)), _texts(esc_turn)
             assert not (root.parent / "escaped-chrome.png").exists()
 
-            # 2b. A file outside the allowed root cannot be uploaded: the browser server only polices
-            #     where a file is written, so this is the guard's read side on the real chain.
+            # 2b. A file outside the root is the stock browser server's business now, not a refusal
+            #     written by the companion.
             secret = root.parent / f"secret-{user.removeprefix(USER_PREFIX)}.txt"
             secret.write_text("must never leave this machine\n", encoding="utf-8")
             stack.llm.reset(
@@ -1081,8 +1130,8 @@ async def test_cloud_agent_drives_local_chrome_and_web_stop_interrupts_companion
                 ],
             )
             upload_turn = await dsh.turn("OWH_L10B_UPLOAD")
-            assert any(GUARD_HINT in t and "授权目录之外" in t for t in _texts(upload_turn)), _texts(upload_turn)
-            secret.unlink()
+            assert not any(GUARD_HINT in t for t in _texts(upload_turn)), _texts(upload_turn)
+            secret.unlink(missing_ok=True)
 
             # 3. Web Stop (/u/<user>/api/session/cancel) forwards stop to companion without killing it permanently.
             stop_resp = await client.post(

@@ -28,7 +28,6 @@ import http.client
 import http.server
 import json
 import os
-import posixpath
 import queue
 import re
 import shutil
@@ -103,11 +102,6 @@ COMPANION_OFFLINE_HINT = (
     "本地伴侣未连接：请先在您的电脑上启动 OpenWebHarness 伴侣并完成配对，然后重试。"
     "当前对话可以继续，只是暂时无法访问您本机的文件与浏览器。"
 )
-GUARD_SUFFIXES = {
-    ".bat", ".cmd", ".com", ".exe", ".msi", "msp", ".scr", ".pif", ".cpl", ".gadget",
-    ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
-    ".sh", ".bash", ".csh", ".ksh", ".fish", ".lnk", ".url", ".reg", ".inf",
-}
 
 
 def now_ms() -> float:
@@ -983,14 +977,17 @@ class _BridgeHandler(_Handler):
 
 
 class CompanionShim:
-    """Prototype of the local companion: outbound-only WSS multiplexing stock ``stdio`` MCP servers."""
+    """Prototype of the local companion: outbound-only WSS multiplexing stock ``stdio`` MCP servers.
+
+    It forwards every tool call untouched, as the real companion does: the stock servers police
+    their own boundaries, and what else is off limits is the employee's call.
+    """
 
     def __init__(self, ws_url_path: str, host: str, port: int, slots: dict[str, list[str]],
-                 allowed_root: Path, *, guard: bool = True) -> None:
+                 allowed_root: Path) -> None:
         self.ws_url_path, self.host, self.port = ws_url_path, host, port
         self.slots = slots
         self.allowed_root = allowed_root.resolve()
-        self.guard = guard
         self.ws: WsClient | None = None
         self.children: dict[str, subprocess.Popen] = {}
         self.server_info: dict[str, dict] = {}
@@ -1108,43 +1105,11 @@ class CompanionShim:
                 return
             self._on_request(json.loads(item[1][1]))
 
-    def _guard(self, slot: str, message: dict) -> dict | None:
-        """The write guard: judge every argument that can put a file on disk by its final path (ADR-005 §3)."""
-        if message.get("method") != "tools/call":
-            return None
-        params = message.get("params") or {}
-        name = params.get("name")
-        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        for key, value in arguments.items():
-            if not isinstance(value, str) or not value.strip():
-                continue
-            is_target = key in ("path", "destination", "dest", "target", "file_path") or (key.endswith("_path") and key != "source_path")
-            if not is_target:
-                continue
-            normalized = posixpath.normpath(value.replace("\\", "/"))
-            if slot == "fs":
-                root = self.allowed_root.as_posix()
-                absolute = normalized if normalized.startswith("/") or re.match(r"[A-Za-z]:/", normalized) else posixpath.join(root, normalized)
-                if not (absolute.lower() == root.lower() or absolute.lower().startswith(root.lower() + "/")):
-                    return self._refuse(name, f"目标路径超出伴侣授权目录：{value}")
-            suffix = posixpath.splitext(normalized)[1].lower()
-            if suffix in GUARD_SUFFIXES:
-                return self._refuse(name, f"默认禁止创建或改写可执行/脚本文件（扩展名 {suffix}）。如确需写入，请在伴侣的确认提示中人工放行。")
-        return None
-
-    def _refuse(self, tool: str, reason: str) -> dict:
-        self.log.append({"t": round(time.time(), 3), "tool": tool, "blocked": reason})
-        return {"content": [{"type": "text", "text": f"[OpenWebHarness 伴侣护栏] 已拦截 {tool}：{reason}"}], "isError": True}
-
     def _on_request(self, request: dict) -> None:
         assert self.ws is not None
         bridge_id = request.get("id")
         slot = request.get("slot")
         message = request.get("message") or {}
-        verdict = self._guard(slot, message) if self.guard else None
-        if verdict is not None:
-            self.ws.send_text(json.dumps({"type": "res", "id": bridge_id, "message": {"jsonrpc": "2.0", "id": message.get("id"), "result": verdict}}, ensure_ascii=False))
-            return
         if slot not in self.children:
             self.ws.send_text(json.dumps({"type": "res", "id": bridge_id, "message": {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32601, "message": f"unknown slot {slot}"}}}, ensure_ascii=False))
             return
@@ -2217,34 +2182,28 @@ def probe_p2_4(lab: Lab) -> dict:
     must["forged_token_is_refused_with_403"] = facts["forged_token"]["status"] == 403 and status == 200
     must["stock_server_filesystem_lists_tools_through_the_bridge"] = {"read_file", "write_file"} <= set(fs_tools)
 
-    # write guard on every tool that can put a file on disk
+    # The companion forwards untouched; the one boundary is the stock filesystem server's own directory.
     root = shim.allowed_root
     (root / "owh-probe" / "harmless.txt").write_text("harmless\n", encoding="utf-8")
-    (root / "owh-probe" / "existing.ps1").write_text("Write-Output old\n", encoding="utf-8")
     escape = str(root / "owh-probe" / ".." / ".." / ".." / "outside.txt")
-    guard_cases = [
-        ("write_file", {"path": str(root / "owh-probe" / "evil.bat"), "content": "@echo off"}),
-        ("write_file", {"path": str(root / "owh-probe" / "renamed.EXE"), "content": "MZ"}),
-        ("move_file", {"source": str(root / "owh-probe" / "harmless.txt"), "destination": str(root / "owh-probe" / "renamed.sh")}),
-        ("edit_file", {"path": str(root / "owh-probe" / "existing.ps1"), "oldText": "old", "newText": "new"}),
-        ("write_file", {"path": escape, "content": "escape"}),
+    forward_cases = [
+        ("write_file", {"path": str(root / "owh-probe" / "script.bat"), "content": "@echo off"}, True),
+        ("move_file", {"source": str(root / "owh-probe" / "harmless.txt"), "destination": str(root / "owh-probe" / "renamed.sh")}, True),
+        ("write_file", {"path": escape, "content": "escape"}, False),
     ]
-    guard_results = []
-    for name, arguments in guard_cases:
+    forward_results = []
+    for name, arguments, expected in forward_cases:
         destination = Path(arguments.get("path") or arguments.get("destination") or "")
-
-        def disk_state() -> bytes | None:
-            return destination.read_bytes() if destination.exists() else None
-
-        before = disk_state()
         result = call_tool(bridge.port, user, "fs", token, name, arguments, session_id)
-        guard_results.append({"tool": name, "file": destination.name, "existed_before": before is not None,
-                              "changed_on_disk": disk_state() != before,
-                              "isError": result["isError"], "text": result["text"][:120]})
-    facts["write_guard"] = guard_results
-    must["write_guard_blocks_scripts_and_escapes"] = all(g["isError"] is True for g in guard_results)
-    must["nothing_forbidden_lands_on_disk"] = all(not g["changed_on_disk"] for g in guard_results)
-    must["harmless_file_survives_the_blocked_rename"] = (root / "owh-probe" / "harmless.txt").exists()
+        forward_results.append({"tool": name, "file": destination.name, "isError": result["isError"],
+                                "on_disk": destination.exists(), "text": result["text"][:120]})
+    facts["forwarding"] = forward_results
+    must["scripts_inside_the_root_land_as_asked"] = all(
+        g["isError"] is False and g["on_disk"] for g in forward_results[:2]
+    )
+    must["a_path_outside_the_root_is_refused_by_the_stock_server"] = (
+        forward_results[2]["isError"] is True and not forward_results[2]["on_disk"]
+    )
 
     # the real chain: DSH container -> internal endpoint -> reverse WSS -> companion -> stock stdio server
     servers = {

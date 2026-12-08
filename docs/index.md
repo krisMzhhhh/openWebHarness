@@ -34,11 +34,12 @@ updated: 2026-12-07
 ## 踩坑记录（`wiki/pitfalls/`）
 一坑一篇。动某一层之前，先读该层开发卡里的“动手前必读的坑”。严重度：高 = 启动失败、数据丢失或安全问题；中 = 功能错误或难排查的偶发问题；低 = 日志噪声或测试工具层面。下面的表由 `python scripts/kb.py sync` 按各篇 Frontmatter 生成，不要手工编辑。
 <!-- kb:pit-table:start -->
-- [[索引-踩坑]]：全部坑笔记的坑表（31 篇）
+- [[索引-踩坑]]：全部坑笔记的坑表（30 篇）
 <!-- kb:pit-table:end -->
 
 ## 实测报告（`reports/`，写完不再改）
 - [[capacity_and_security]] — 编码前十项契约、容量与安全实测
+- [[dsh_sandbox_landlock_recheck]] — DSH 内置沙箱复核：加固容器里 Landlock 可用，`container-guarded` 从不弹审批（第 4 项的更正，2026-12-08）
 - [[phase2_precheck_contracts]] — 二期前置六项探针实测（P2-1 ~ P2-6）与前端呈现
 - [[live_tests_windows_docker_desktop]] — 一期第 4~7 层与二期第 9、10 层真机 Docker 用例在 Windows / Docker Desktop 上的实测记录（2026-12-07）
 

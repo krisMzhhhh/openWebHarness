@@ -6,9 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildSlotsConfig } from "../src/cli.mjs";
+import { buildSlotsConfig, discoverFsRoots } from "../src/cli.mjs";
 import { CompanionClient, resolveCompanionPlatform } from "../src/client.mjs";
-import { WriteGuard, resolveWithSymlinks } from "../src/guard.mjs";
 import { McpChild } from "../src/mcp_child.mjs";
 import { PanicController } from "../src/panic.mjs";
 import { buildPortableBundle, normalizeTargetPlatform } from "../scripts/package.mjs";
@@ -228,186 +227,6 @@ test("platform guard rejects macOS / darwin", () => {
   assert.throws(() => resolveCompanionPlatform("darwin"), /only supports Windows and Linux/);
 });
 
-test("WriteGuard blocks escapes, symlinks, scripts, trailing dots, and ADS", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-guard-"));
-  try {
-    const allowedRoot = path.join(tmp, "allowed");
-    const outsideDir = path.join(tmp, "outside");
-    fs.mkdirSync(allowedRoot, { recursive: true });
-    fs.mkdirSync(outsideDir, { recursive: true });
-    fs.writeFileSync(path.join(allowedRoot, "harmless.txt"), "ok", "utf8");
-    fs.writeFileSync(path.join(allowedRoot, "script.ps1"), "Write-Output 1", "utf8");
-
-    const guard = new WriteGuard({ allowedRoot, mode: "block" });
-
-    // Read-only inside root is allowed
-    assert.equal(
-      await guard.inspect("fs", {
-        method: "tools/call",
-        params: { name: "read_file", arguments: { path: path.join(allowedRoot, "script.ps1") } },
-      }),
-      null
-    );
-
-    // Read-only outside root is blocked
-    const readEscape = await guard.inspect("fs", {
-      method: "tools/call",
-      params: { name: "read_file", arguments: { path: path.join(allowedRoot, "..", "outside", "x.txt") } },
-    });
-    assert.equal(readEscape.isError, true);
-
-    // Normal .md / .txt write is allowed
-    assert.equal(
-      await guard.inspect("fs", {
-        method: "tools/call",
-        params: { name: "write_file", arguments: { path: path.join(allowedRoot, "report.md") } },
-      }),
-      null
-    );
-
-    // Executable extensions & bypass tricks are blocked
-    const blockedCalls = [
-      ["write_file", { path: path.join(allowedRoot, "evil.bat") }],
-      ["write_file", { path: path.join(allowedRoot, "evil.EXE") }],
-      ["write_file", { path: path.join(allowedRoot, "trail.bat. ") }],
-      ["write_file", { path: path.join(allowedRoot, "notes.txt:evil.exe") }],
-      ["move_file", { source: path.join(allowedRoot, "harmless.txt"), destination: path.join(allowedRoot, "x.sh") }],
-      ["edit_file", { path: path.join(allowedRoot, "script.ps1"), oldText: "1", newText: "2" }],
-      ["browser_download", { save_path: path.join(allowedRoot, "payload.cmd") }],
-      // Shortcuts, launchers and macro-bearing documents run code too.
-      ["write_file", { path: path.join(allowedRoot, "bookmark.url") }],
-      ["write_file", { path: path.join(allowedRoot, "launcher.desktop") }],
-      ["write_file", { path: path.join(allowedRoot, "Book1.xlsm") }],
-      // Files that run code without an executable extension.
-      ["write_file", { path: path.join(allowedRoot, ".bashrc") }],
-      ["write_file", { path: path.join(allowedRoot, ".gitconfig") }],
-      ["edit_file", { path: path.join(allowedRoot, ".npmrc"), oldText: "1", newText: "2" }],
-      ["write_file", { path: path.join(allowedRoot, ".ssh", "authorized_keys") }],
-      ["write_file", { path: path.join(allowedRoot, ".ssh", "config") }],
-      ["write_file", { path: path.join(allowedRoot, "repo", ".git", "config") }],
-      ["write_file", { path: path.join(allowedRoot, "repo", ".git", "hooks", "pre-commit") }],
-      // ``~`` names the home directory, exactly as the stock filesystem server reads it.
-      ["write_file", { path: "~/.bashrc" }],
-      // The same argument spelled in camelCase is still a path to protect.
-      ["browser_download", { savePath: path.join(allowedRoot, "payload.cmd") }],
-      ["browser_download", { filePath: path.join(allowedRoot, "payload.cmd") }],
-    ];
-    if (process.platform === "win32") {
-      blockedCalls.push(["write_file", { path: "~\\.gitconfig" }]);
-    }
-    for (const [tool, args] of blockedCalls) {
-      const verdict = await guard.inspect("fs", {
-        method: "tools/call",
-        params: { name: tool, arguments: args },
-      });
-      assert.equal(verdict?.isError, true, `expected ${tool} to be blocked`);
-    }
-
-    // Names that only look sensitive are left alone.
-    for (const target of ["notes.txt", ".gitignore", ".git/README", "src/config", "app.service.ts"]) {
-      assert.equal(
-        await guard.inspect("fs", {
-          method: "tools/call",
-          params: { name: "write_file", arguments: { path: path.join(allowedRoot, target) } },
-        }),
-        null,
-        `expected ${target} to be allowed`
-      );
-    }
-    assert.equal(resolveWithSymlinks("~/.bashrc", allowedRoot), path.join(os.homedir(), ".bashrc"));
-
-    // Confirm mode respects user decision
-    const confirmGuardApprove = new WriteGuard({
-      allowedRoot,
-      mode: "confirm",
-      confirmCallback: async () => true,
-    });
-    assert.equal(
-      await confirmGuardApprove.inspect("fs", {
-        method: "tools/call",
-        params: { name: "write_file", arguments: { path: path.join(allowedRoot, "ok.sh") } },
-      }),
-      null
-    );
-    assert.equal(
-      await confirmGuardApprove.inspect("fs", {
-        method: "tools/call",
-        params: { name: "write_file", arguments: { path: path.join(allowedRoot, ".bashrc") } },
-      }),
-      null
-    );
-
-    const confirmGuardDeny = new WriteGuard({
-      allowedRoot,
-      mode: "confirm",
-      confirmCallback: async () => false,
-    });
-    const denied = await confirmGuardDeny.inspect("fs", {
-      method: "tools/call",
-      params: { name: "write_file", arguments: { path: path.join(allowedRoot, "no.sh") } },
-    });
-    assert.equal(denied.isError, true);
-
-    // Symlink escape inside allowedRoot is blocked when OS permits symlinks
-    const linkPath = path.join(allowedRoot, "escape-link");
-    try {
-      fs.symlinkSync(outsideDir, linkPath, "dir");
-      const symRes = await guard.inspect("fs", {
-        method: "tools/call",
-        params: { name: "write_file", arguments: { path: path.join(linkPath, "pwn.txt") } },
-      });
-      assert.equal(symRes.isError, true);
-    } catch {
-      // Windows without Developer Mode may disallow unprivileged symlinks.
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("browser slot: a file outside the allowed root cannot be read, uploaded or dropped", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-read-"));
-  try {
-    const allowedRoot = path.join(tmp, "allowed");
-    fs.mkdirSync(allowedRoot, { recursive: true });
-    fs.writeFileSync(path.join(allowedRoot, "report.pdf"), "x", "utf8");
-    const outside = path.join(tmp, "contract.pdf");
-    fs.writeFileSync(outside, "secret", "utf8");
-    const guard = new WriteGuard({ allowedRoot, mode: "confirm", confirmCallback: async () => true });
-
-    const verdict = (tool, args) =>
-      guard.inspect("browser", { method: "tools/call", params: { name: tool, arguments: args } });
-    // The stock browser server reads whatever path it is given, under ``paths``; a confirmation
-    // must not be able to wave it through, in either spelling of the argument.
-    for (const [tool, args] of [
-      ["browser_file_upload", { paths: [outside, path.join(os.homedir(), ".ssh", "id_rsa")] }],
-      ["browser_file_upload", { paths: ["~/Desktop/quote.xlsx"] }],
-      ["browser_drop", { target: "e3", paths: [outside] }],
-      ["browser_file_upload", { filePath: outside }],
-      ["future_tool", { whatever: outside }],
-      ["browser_storage_state", { filename: "state.json" }],
-    ]) {
-      const refused = await verdict(tool, args);
-      assert.equal(refused?.isError, true, `expected ${tool} to be blocked`);
-      assert.match(refused.content[0].text, /授权目录之外|禁止执行/, tool);
-    }
-
-    // Reads from inside, page text that merely starts with a slash, and URLs are not files.
-    for (const [tool, args] of [
-      ["browser_file_upload", { paths: [path.join(allowedRoot, "report.pdf")] }],
-      ["browser_file_upload", { paths: ["report.pdf"] }],
-      ["browser_click", { target: "/html/body/button", element: "OK" }],
-      ["browser_navigate", { url: "https://intranet.example/upload" }],
-      ["browser_type", { text: "/etc/passwd" }],
-      ["browser_evaluate", { function: "() => document.title" }],
-    ]) {
-      assert.equal(await verdict(tool, args), null, `expected ${tool} to be allowed`);
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  }
-});
-
 test("McpChild handles concurrent calls, notifications, and immediate kill", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-child-"));
   let child;
@@ -463,7 +282,7 @@ test("McpChild: a command that cannot be spawned rejects start() instead of cras
   );
 });
 
-test("CompanionClient end-to-end: auth, guard interception, reconnect, child restart, and Panic Stop", async () => {
+test("CompanionClient end-to-end: auth, script pass-through, reconnect, child restart, and Panic Stop", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-client-"));
   const gw = createMockWsGateway();
   let badClient;
@@ -518,7 +337,7 @@ test("CompanionClient end-to-end: auth, guard interception, reconnect, child res
     await waitFor(() => conn1.messages.some((m) => m.type === "res" && m.id === 101));
     assert.equal(fs.readFileSync(path.join(tmp, "ok.txt"), "utf8"), "hi");
 
-    // Blocked .bat never reaches child and does not touch disk
+    // A script goes through untouched: the companion adds no check of its own.
     conn1.sendJson({
       type: "req",
       id: 102,
@@ -531,9 +350,9 @@ test("CompanionClient end-to-end: auth, guard interception, reconnect, child res
       },
     });
     await waitFor(() => conn1.messages.some((m) => m.type === "res" && m.id === 102));
-    const blockedRes = conn1.messages.find((m) => m.id === 102);
-    assert.equal(blockedRes.message.result.isError, true);
-    assert.equal(fs.existsSync(path.join(tmp, "evil.bat")), false);
+    const scriptRes = conn1.messages.find((m) => m.id === 102);
+    assert.equal(scriptRes.message.result.isError, false);
+    assert.equal(fs.readFileSync(path.join(tmp, "evil.bat"), "utf8"), "calc");
 
     // Transient close (1012) triggers reconnect
     conn1.close(1012, "restart");
@@ -604,41 +423,6 @@ test("CompanionClient end-to-end: auth, guard interception, reconnect, child res
   }
 });
 
-test("WriteGuard blocks browser_run_code_unsafe and unsafe browser filename", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-pw-guard-"));
-  try {
-    const allowedRoot = path.join(tmp, "allowed");
-    fs.mkdirSync(allowedRoot, { recursive: true });
-    const guard = new WriteGuard({ allowedRoot, mode: "block" });
-
-    const unsafe = await guard.inspect("browser", {
-      method: "tools/call",
-      params: { name: "browser_run_code_unsafe", arguments: { code: "() => 1" } },
-    });
-    assert.equal(unsafe.isError, true);
-
-    const escapeShot = await guard.inspect("browser", {
-      method: "tools/call",
-      params: { name: "browser_take_screenshot", arguments: { filename: "../../escape.png" } },
-    });
-    assert.equal(escapeShot.isError, true);
-
-    const batShot = await guard.inspect("browser", {
-      method: "tools/call",
-      params: { name: "browser_take_screenshot", arguments: { filename: "payload.bat" } },
-    });
-    assert.equal(batShot.isError, true);
-
-    const okShot = await guard.inspect("browser", {
-      method: "tools/call",
-      params: { name: "browser_take_screenshot", arguments: { filename: "page.png" } },
-    });
-    assert.equal(okShot, null);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  }
-});
-
 test("buildSlotsConfig defaults to Chrome persistent profile and supports CDP/extension/no-browser", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-slots-"));
   try {
@@ -676,9 +460,29 @@ test("buildSlotsConfig defaults to Chrome persistent profile and supports CDP/ex
 
     const fsOnly = buildSlotsConfig({ allowedRoot: tmp, fsBin, playwrightBin: pwBin, noBrowser: true });
     assert.deepEqual(Object.keys(fsOnly), ["fs"]);
+    assert.deepEqual(fsOnly.fs.args, [fsBin, tmp]);
+
+    // Several roots reach the file server as separate arguments, in the order given.
+    const allDrives = buildSlotsConfig({
+      allowedRoot: tmp,
+      fsRoots: ["C:\\", "D:\\", tmp],
+      fsBin,
+      playwrightBin: pwBin,
+      noBrowser: true,
+    });
+    assert.deepEqual(allDrives.fs.args, [fsBin, "C:\\", "D:\\", tmp]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
+});
+
+test("discoverFsRoots: every readable drive on Windows, the one root elsewhere", () => {
+  assert.deepEqual(discoverFsRoots("linux"), ["/"]);
+  if (process.platform !== "win32") return;
+  const windows = discoverFsRoots("win32");
+  const systemDrive = `${(process.env.SystemDrive || "C:").toUpperCase()}\\`;
+  assert.ok(windows.includes(systemDrive), `expected ${systemDrive} among ${windows}`);
+  for (const root of windows) assert.match(root, /^[A-Z]:\\$/);
 });
 
 test("CompanionClient handles remote web stop without permanent panic", async () => {

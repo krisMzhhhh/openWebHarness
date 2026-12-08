@@ -25,6 +25,7 @@ build/
 data/*
 !data/presets/
 !data/presets/**
+data/presets/admin/
 *.db
 *.db-journal
 *.db-wal

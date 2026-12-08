@@ -102,7 +102,6 @@ export function buildPortableBundle({
       {
         url: "wss://portal.local:8443/api/companion/ws",
         token: "owhc_replace_with_pairing_token",
-        root: platform === "windows" ? "D:/OpenHarnessWorkspace" : "/home/user/OpenHarnessWorkspace",
         browser: "chrome",
         caPemPath: "./portal.crt",
       },
@@ -130,7 +129,7 @@ export function buildPortableBundle({
     fs.chmodSync(shPath, 0o755);
   }
 
-  const keyFiles = ["package.json", "src/cli.mjs", "src/client.mjs", "src/guard.mjs", "src/mcp_child.mjs", "src/panic.mjs", "src/ws_client.mjs"];
+  const keyFiles = ["package.json", "src/cli.mjs", "src/client.mjs", "src/mcp_child.mjs", "src/panic.mjs", "src/ws_client.mjs"];
   if (bundledNodeRel) keyFiles.push(bundledNodeRel);
   const checksums = {};
   for (const rel of keyFiles) {

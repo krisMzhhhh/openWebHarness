@@ -161,3 +161,13 @@ updated: 2026-12-07
 - **入口判断**（`companion/src/cli.mjs`）：原来用 `path.resolve` 比较入口，Linux 上 npm 的全局命令是符号链接，路径不相等，程序一行不输出就以 `0` 退出。现在经 `realpath` 比较。核对：直接运行照常启动；相对路径、别的文件、不存在的文件、没有入口四种情况有用例 `[实测值]`。本机（Windows）建不了符号链接，真实 Linux 上的 `npm install -g` 仍 `[待实测]`。
 - **跨平台打包**（`companion/scripts/package.mjs`）：在 Linux 上打 Windows 包（或反过来）时，原来悄悄不带 Node 运行时。现在默认直接报错停下，写明两条路：`--node-bin` 给目标平台的 node，或 `--skip-node` 明确接受「目标机器自装 Node」。选了 `--skip-node` 时清单里记 `needsSystemNode: true`，命令行也提示一句。核对：本机打 Linux 包报错退出 `1`，加 `--skip-node` 后正常产出并带提示 `[实测值]`。
 - **核对**：`node --test companion/tests/companion.test.mjs` `12` 通过；`companion/README.md` 补了全局安装与跨平台打包的写法。没有提交。
+
+
+## 2026-12-08 — 去掉 container-guarded、移除伴侣护栏、补技能文件头
+- **起因**：用户在界面上切到 read-only 发现写入真的被拦，与文档「加固容器里沙箱不可用」不符。复核（[[dsh_sandbox_landlock_recheck]]）：DSH 在 Linux 上先试 bwrap、不行自动改用 Landlock；旧检测只读了容器里并不存在的 `/sys/kernel/security/lsm`、只测了 bwrap。本机与服务器（Ubuntu 24.04 / 内核 6.8，Landlock 部分生效）24 项行为测试逐项一致。
+- **container-guarded 去掉**：它是沙箱全开 + 审批 ask，而审批只在沙箱拒绝后的越权重试时请求，实测 14 次命令 0 次审批。出厂默认改为 DSH 原生 `workspace-write`，预设表只留 DSH 自己的三个（[[ADR-003-容器即边界与零改源码审批]]）。真机新增用例 `test_the_shipped_default_preset_confines_the_agents_commands`：命令在会话目录与 /tmp 能写，在个人卷其他位置被拒。
+- **伴侣护栏整体移除**（用户拍板，权限由员工自己负责）：删 `companion/src/guard.mjs` 与 `--guard-mode`；`--root` 改为可选，不传时覆盖本机全部磁盘（Windows 自动探测盘符，本机实测 `C:\ D:\ E:\`）；浏览器服务 25 个工具本就默认全开，原样转发即可（[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。[[PIT-033-写护栏只看扩展名时波浪号与无扩展名启动文件能绕过]]、[[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]] 标为已不再适用。
+- **技能文件头**：四份 `SKILL.md` 第一行是标题、没有 YAML 文件头，DSH 整份忽略，模型从未读到伴侣说明（[[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]]）。已补文件头，伴侣技能写明「桌面、我的电脑」指员工本机。
+- **脚本**：`verify_dsh_contract.py` 第 3 项的权限补丁与第 4 项检测按现行配置与真实探测链更正（只做到能编译，没有整套重跑）；`verify_v2_contracts.py` 里模拟伴侣的护栏与对应检查项改为「原样转发、目录外由官方服务拒绝」（它的 P2-4 探针在本机起不来，提交前的版本同样超时，改动未能运行验证）。
+- **核对**：`node --test companion/tests/companion.test.mjs` `10` 通过；离线 `pytest` `321` 通过、`22` 跳过（有 1 例代理用例整套连跑时偶发失败，单跑 3 次全过）；真机 `test_layer10_live.py` `6` 通过、`1` 预期失败，`84.00` 秒。均未提交。
+- **没有做的**：用网关渲染的完整补丁在服务器上启动（SSH 中断，服务器上可能留有 `/tmp/owh-real` 目录与一个 `owh-real-probe-*` 容器，待清理）；真实模型是否会按技能说明选用伴侣工具；个人卷里已存 `defaultPreset: container-guarded` 的员工在预设移除后的表现。
