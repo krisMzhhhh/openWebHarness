@@ -178,5 +178,13 @@ updated: 2026-12-08
 - **文档对齐与瘦身**：更正 `companion/README.md`、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[10-本地伴侣反向WSS与标准MCP层]] 对 `browser_file_upload` 读边界的描述（官方服务不限读路径，传 `--root` 仍可读任意本机文件）；同步 [[ADR-003-容器即边界与零改源码审批]] 与 [[01-03-底座认证与预设注入层]] 为 `- insert:` 静态 MCP 行；更正 [[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]] 的仓库 `SKILL.md` 数量表述；将 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[10-本地伴侣反向WSS与标准MCP层]] 的状态升为 `active` 并收敛历史流水；瘦身 [[status]] 压低冷启动字符占用；将 `docs/wiki/` 内全部非标准出处标注统一归一为严格五档，并刷新 `updated` 与 `kb.py sync`/`lint`。
 - **核对**：`node --test companion/tests/companion.test.mjs` `10` 通过；`uv run --project gateway pytest gateway/tests -q` `322` 通过、`22` 跳过 `[实测值]`（2026-12-08，Windows）。
 
+## 2026-12-08 — 伴侣浏览器槽位默认启用 `--caps devtools` 支持动作录制
+- **实测与改动**：在 `@playwright/mcp@0.0.86` 实测 `--caps devtools`（工具从 `25` 增至 `38` 个），验证 `browser_start_recording` + 真实点击输入 + `browser_stop_recording` 可返回语义化 Playwright 代码（`getByRole` + `click` / `fill`）与快照 `[实测值]`（2026-12-08，Windows Chrome headless）。`companion/src/cli.mjs` 默认传递 `--caps devtools`（支持 `--caps` / `OWH_BROWSER_CAPS` / `browserCaps`，设为 `none` 可关闭）；同步更新 `companion/tests/companion.test.mjs`、`companion/README.md`、`data/presets/default/skills/companion/SKILL.md`、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[10-本地伴侣反向WSS与标准MCP层]]。
+
+## 2026-12-08 — 本地伴侣支持 `mcpServers` 显式配置化插槽与网关动态槽位路由
+- **方案（路线 A，用户拍板）**：保留单伴侣单条反向 WSS 架构，支持在 `companion.config.json` 用 `mcpServers` 显式列出内置槽位（`builtin: "filesystem"` / `"playwright"`）与任意自定义本机 `stdio` MCP（`{command, args, cwd, env}`），不写 `mcpServers` 时兼容旧配置默认 `fs,browser`；`companion/scripts/package.mjs` 生成的示例配置同步改为显式 `mcpServers` 模板。
+- **网关动态槽位（零数据库迁移）**：`gateway/app/companion/bridge.py` 强校验 `hello.slots` 槽位名正则（`^[a-z0-9][a-z0-9-]{0,31}$`）与单用户上限 `16` 个并在内存记录已上报槽位（`kick`/`aclose` 清除）；`service.py` 按 `COMPANION_SLOTS ∪ online_slots` 渲染每用户 `mcp-companion-<slot>` 静态行；`routes/companion.py` 改为先做源 IP + 容器令牌双校验再核对 `allowed_slots(user_id)`，防止未授权槽位探测并保障自定义槽位中途断线返回离线引导而非 `404`。
+- **同步与核对**：补齐自定义槽位单测并同步 `companion/README.md`、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]]、[[10-本地伴侣反向WSS与标准MCP层]]、[[12-门户焕新与统一管理后台层]] 与 [[status]]。离线 `node --test companion/tests/companion.test.mjs` `11` 通过，`uv run --project gateway pytest gateway/tests -q` `323` 通过、`22` 跳过，`kb.py lint` 0 错 0 警 `[实测值]`（2026-12-08，Windows）。
+
 ## 2026-12-08 — 去啰嗦：精简上一批改动的措辞
 - 只改措辞、不改结论：压缩 [[ADR-003-容器即边界与零改源码审批]] 决策 1、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3、[[PIT-009-沙箱审批预设不匹配启动崩溃]]、[[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]]、[[PIT-001-上游已知高危暗坑汇总]] 第 6 行、第 0 步清单第 4 项与第 10 层开发卡的冗长句子；`companion/src/{cli,client}.mjs` 与 `scripts/verify_v2_contracts.py` 的注释恢复到与周边一致的密度。实测记录 `[[dsh_sandbox_landlock_recheck]]` 按「写完不再改」未动。

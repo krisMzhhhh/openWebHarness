@@ -102,8 +102,11 @@ export function buildPortableBundle({
       {
         url: "wss://portal.local:8443/api/companion/ws",
         token: "owhc_replace_with_pairing_token",
-        browser: "chrome",
         caPemPath: "./portal.crt",
+        mcpServers: {
+          fs: { builtin: "filesystem" },
+          browser: { builtin: "playwright", browser: "chrome", caps: "devtools" },
+        },
       },
       null,
       2

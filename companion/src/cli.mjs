@@ -13,6 +13,8 @@ import { PanicController } from "./panic.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const COMPANION_ROOT = path.resolve(__dirname, "..");
 const BOOLEAN_FLAGS = new Set(["insecure", "help", "no-browser", "headless", "extension", "isolated"]);
+const SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const MAX_SLOTS = 16;
 
 export function parseArgs(argv) {
   const args = {};
@@ -91,60 +93,169 @@ function defaultBaseDir(root) {
   return root ? path.resolve(root) : path.join(os.homedir(), ".openharness-companion");
 }
 
+function _mergeEnv(extraEnv) {
+  if (extraEnv === undefined) return undefined;
+  if (!extraEnv || typeof extraEnv !== "object" || Array.isArray(extraEnv)) {
+    throw new Error("mcpServers.<slot>.env must be an object of key/value strings");
+  }
+  const merged = { ...process.env };
+  for (const [k, v] of Object.entries(extraEnv)) {
+    merged[k] = String(v);
+  }
+  return merged;
+}
+
+function _buildFilesystemSlot(options, allowedRoot, execPath, spec = {}) {
+  const fsBin = spec.bin || options.fsBin || defaultFsBin();
+  let entryRoots;
+  if (Array.isArray(spec.roots) && spec.roots.length > 0) {
+    entryRoots = spec.roots.map((dir) => path.resolve(String(dir)));
+  } else if (typeof spec.root === "string" && spec.root.trim()) {
+    entryRoots = [path.resolve(spec.root)];
+  } else {
+    entryRoots = (options.fsRoots || [allowedRoot]).map((dir) => path.resolve(dir));
+  }
+  const cwd = spec.cwd ? path.resolve(spec.cwd) : allowedRoot;
+  const env = _mergeEnv(spec.env);
+  return {
+    command: execPath,
+    args: [fsBin, ...entryRoots],
+    cwd,
+    ...(env ? { env } : {}),
+  };
+}
+
+function _buildPlaywrightSlot(options, allowedRoot, execPath, spec = {}) {
+  const playwrightBin = spec.bin || spec.playwrightBin || options.playwrightBin || defaultPlaywrightBin();
+  const browser = String(options.browser || spec.browser || "chrome").trim() || "chrome";
+  const outputDir = path.resolve(
+    options.browserOutputDir ||
+      spec.outputDir ||
+      spec.browserOutputDir ||
+      path.join(allowedRoot, "browser-outputs")
+  );
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  const cdpEndpoint = options.cdpEndpoint || spec.cdpEndpoint;
+  const extension = Boolean(options.extension || spec.extension);
+  const isolated = Boolean(options.isolated || spec.isolated);
+  const headless = Boolean(options.headless || spec.headless);
+  const userDataDirOpt = options.browserUserDataDir || spec.userDataDir || spec.browserUserDataDir;
+
+  const pwArgs = [playwrightBin];
+  if (cdpEndpoint) {
+    pwArgs.push("--cdp-endpoint", String(cdpEndpoint));
+  } else if (extension) {
+    pwArgs.push("--extension", "--browser", browser);
+    if (userDataDirOpt) {
+      pwArgs.push("--user-data-dir", path.resolve(userDataDirOpt));
+    }
+  } else if (isolated) {
+    pwArgs.push("--browser", browser, "--isolated");
+  } else {
+    const userDataDir = path.resolve(userDataDirOpt || path.join(allowedRoot, ".chrome-profile"));
+    fs.mkdirSync(userDataDir, { recursive: true });
+    pwArgs.push("--browser", browser, "--user-data-dir", userDataDir);
+  }
+
+  if (headless && !cdpEndpoint && !extension) {
+    pwArgs.push("--headless");
+  }
+  const rawCapsOpt =
+    options.browserCaps !== undefined
+      ? options.browserCaps
+      : spec.caps !== undefined
+        ? spec.caps
+        : spec.browserCaps;
+  const rawCaps = rawCapsOpt === undefined ? "devtools" : String(rawCapsOpt).trim();
+  if (rawCaps && rawCaps.toLowerCase() !== "none") {
+    pwArgs.push("--caps", rawCaps);
+  }
+  pwArgs.push("--output-dir", outputDir);
+
+  const cwd = spec.cwd ? path.resolve(spec.cwd) : allowedRoot;
+  const env = _mergeEnv(spec.env);
+  return {
+    command: execPath,
+    args: pwArgs,
+    cwd,
+    ...(env ? { env } : {}),
+  };
+}
+
+function _buildCustomSlot(allowedRoot, slotName, spec) {
+  if (typeof spec.command !== "string" || !spec.command.trim()) {
+    throw new Error(`Invalid mcpServers entry "${slotName}": specify "command" or "builtin"`);
+  }
+  if (spec.args !== undefined && !Array.isArray(spec.args)) {
+    throw new Error(`Invalid mcpServers entry "${slotName}": "args" must be an array`);
+  }
+  const cwd = spec.cwd ? path.resolve(spec.cwd) : allowedRoot;
+  const env = _mergeEnv(spec.env);
+  return {
+    command: spec.command.trim(),
+    args: (spec.args || []).map(String),
+    cwd,
+    ...(env ? { env } : {}),
+  };
+}
+
 export function buildSlotsConfig(options) {
   const allowedRoot = path.resolve(options.allowedRoot);
-  const fsRoots = (options.fsRoots || [allowedRoot]).map((dir) => path.resolve(dir));
   const execPath = options.execPath || process.execPath;
-  const enabledSlots = parseSlotList(options.slots, Boolean(options.noBrowser));
   const slots = {};
 
-  if (enabledSlots.includes("fs")) {
-    const fsBin = options.fsBin || defaultFsBin();
-    slots.fs = {
-      command: execPath,
-      args: [fsBin, ...fsRoots],
-      cwd: allowedRoot,
-    };
-  }
+  if (options.mcpServers !== undefined) {
+    if (!options.mcpServers || typeof options.mcpServers !== "object" || Array.isArray(options.mcpServers)) {
+      throw new Error('"mcpServers" must be an object mapping slot names to server configs');
+    }
+    const filterSet = options.slots ? new Set(parseSlotList(options.slots, false)) : null;
 
-  if (enabledSlots.includes("browser")) {
-    const playwrightBin = options.playwrightBin || defaultPlaywrightBin();
-    const browser = String(options.browser || "chrome").trim() || "chrome";
-    const outputDir = path.resolve(
-      options.browserOutputDir || path.join(allowedRoot, "browser-outputs")
-    );
-    fs.mkdirSync(outputDir, { recursive: true });
-
-    const pwArgs = [playwrightBin];
-    if (options.cdpEndpoint) {
-      pwArgs.push("--cdp-endpoint", String(options.cdpEndpoint));
-    } else if (options.extension) {
-      pwArgs.push("--extension", "--browser", browser);
-      if (options.browserUserDataDir) {
-        pwArgs.push("--user-data-dir", path.resolve(options.browserUserDataDir));
+    for (const [slotName, spec] of Object.entries(options.mcpServers)) {
+      if (!SLOT_NAME_RE.test(slotName)) {
+        throw new Error(
+          `Invalid MCP slot name "${slotName}": use lowercase letters, digits, and hyphens (max 32 chars)`
+        );
       }
-    } else if (options.isolated) {
-      pwArgs.push("--browser", browser, "--isolated");
-    } else {
-      const userDataDir = path.resolve(
-        options.browserUserDataDir || path.join(allowedRoot, ".chrome-profile")
-      );
-      fs.mkdirSync(userDataDir, { recursive: true });
-      pwArgs.push("--browser", browser, "--user-data-dir", userDataDir);
-    }
+      if (spec === false || spec === null || spec?.disabled === true) {
+        continue;
+      }
+      if (typeof spec !== "object" || Array.isArray(spec)) {
+        throw new Error(`Invalid mcpServers entry "${slotName}": expected an object`);
+      }
+      if (filterSet && !filterSet.has(slotName)) {
+        continue;
+      }
+      const builtin = typeof spec.builtin === "string" ? spec.builtin.trim().toLowerCase() : "";
+      const isPlaywright = builtin === "playwright" || (!builtin && !spec.command && slotName === "browser");
+      const isFilesystem = builtin === "filesystem" || (!builtin && !spec.command && slotName === "fs");
 
-    if (options.headless && !options.cdpEndpoint && !options.extension) {
-      pwArgs.push("--headless");
+      if (options.noBrowser && isPlaywright) {
+        continue;
+      }
+      if (isFilesystem) {
+        slots[slotName] = _buildFilesystemSlot(options, allowedRoot, execPath, spec);
+      } else if (isPlaywright) {
+        slots[slotName] = _buildPlaywrightSlot(options, allowedRoot, execPath, spec);
+      } else if (builtin) {
+        throw new Error(`Unknown builtin MCP "${builtin}" for slot "${slotName}"`);
+      } else {
+        slots[slotName] = _buildCustomSlot(allowedRoot, slotName, spec);
+      }
     }
-    pwArgs.push("--output-dir", outputDir);
-
-    slots.browser = {
-      command: execPath,
-      args: pwArgs,
-      cwd: allowedRoot,
-    };
+    if (Object.keys(slots).length > MAX_SLOTS) {
+      throw new Error(`Too many MCP slots configured (max ${MAX_SLOTS})`);
+    }
+    return slots;
   }
 
+  const enabledSlots = parseSlotList(options.slots, Boolean(options.noBrowser));
+  if (enabledSlots.includes("fs")) {
+    slots.fs = _buildFilesystemSlot(options, allowedRoot, execPath);
+  }
+  if (enabledSlots.includes("browser")) {
+    slots.browser = _buildPlaywrightSlot(options, allowedRoot, execPath);
+  }
   return slots;
 }
 
@@ -160,7 +271,7 @@ async function main() {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
     console.log(
-      "Usage: openharness-companion [--config <json>] [--url <wss://.../api/companion/ws> --token <owhc_...>] [--device-name <name>] [--root <dir>] [--slots fs,browser] [--no-browser] [--browser chrome|msedge] [--cdp-endpoint <url>] [--extension] [--browser-user-data-dir <dir>] [--browser-output-dir <dir>] [--headless] [--isolated] [--ca <pem>] [--insecure] [--fs-bin <path>] [--playwright-bin <path>]"
+      "Usage: openharness-companion [--config <json>] [--url <wss://.../api/companion/ws> --token <owhc_...>] [--device-name <name>] [--root <dir>] [--slots fs,browser] [--no-browser] [--browser chrome|msedge] [--caps <devtools|...|none>] [--cdp-endpoint <url>] [--extension] [--browser-user-data-dir <dir>] [--browser-output-dir <dir>] [--headless] [--isolated] [--ca <pem>] [--insecure] [--fs-bin <path>] [--playwright-bin <path>]"
     );
     return;
   }
@@ -194,11 +305,13 @@ async function main() {
   const slots = buildSlotsConfig({
     allowedRoot,
     fsRoots,
-    slots: cli.slots || process.env.OWH_COMPANION_SLOTS || fileCfg.slots || "fs,browser",
+    mcpServers: fileCfg.mcpServers,
+    slots: cli.slots || process.env.OWH_COMPANION_SLOTS || fileCfg.slots,
     noBrowser: Boolean(cli["no-browser"]),
     fsBin: cli["fs-bin"] || fileCfg.fsBin,
     playwrightBin: cli["playwright-bin"] || fileCfg.playwrightBin,
-    browser: cli.browser || process.env.OWH_BROWSER || fileCfg.browser || "chrome",
+    browser: cli.browser || process.env.OWH_BROWSER || fileCfg.browser,
+    browserCaps: cli.caps ?? process.env.OWH_BROWSER_CAPS ?? fileCfg.browserCaps,
     cdpEndpoint: cli["cdp-endpoint"] || process.env.OWH_CDP_ENDPOINT || fileCfg.cdpEndpoint,
     extension: Boolean(cli.extension || fileCfg.extension),
     isolated: Boolean(cli.isolated || fileCfg.isolated),
@@ -212,6 +325,10 @@ async function main() {
       process.env.OWH_BROWSER_OUTPUT_DIR ||
       fileCfg.browserOutputDir,
   });
+  if (Object.keys(slots).length === 0) {
+    console.error("No MCP slots enabled; check mcpServers or --slots");
+    process.exit(2);
+  }
 
   const client = new CompanionClient({
     url,
@@ -245,8 +362,9 @@ async function main() {
 
   await client.start();
   panic.attach();
+  const fsDesc = slots.fs ? ` fs=${slots.fs.args.slice(1).join(",")}` : "";
   console.error(
-    `[companion] Connected (${platform}) fs=${fsRoots.join(",")} base=${allowedRoot}. Press Ctrl+P to PANIC STOP.`
+    `[companion] Connected (${platform}) slots=${Object.keys(slots).join(",")}${fsDesc} base=${allowedRoot}. Press Ctrl+P to PANIC STOP.`
   );
 }
 

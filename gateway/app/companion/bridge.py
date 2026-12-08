@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -28,12 +29,14 @@ COMPANION_TIMEOUT_GUIDANCE = (
     "Error: 本地伴侣调用超时或已断开连接，请检查伴侣状态后重试。"
 )
 COMPANION_SLOT_DISABLED_GUIDANCE = (
-    "Error: 本地伴侣在线，但没有启用这项能力（槽位 {slot}）。请去掉伴侣启动参数里的"
-    " --no-browser（或在 --slots 里加上 {slot}）并重启伴侣，再重启一次工作空间。"
+    "Error: 本地伴侣在线，但没有启用这项能力（槽位 {slot}）。请在 companion.config.json 的"
+    " mcpServers 中启用 {slot}（或去掉 --no-browser / 在 --slots 里加上 {slot}）并重启伴侣，再重启一次工作空间。"
 )
 
 MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_PENDING_RPCS_PER_USER = 16
+MAX_SLOTS_PER_USER = 16
+SLOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 PROTOCOL_VERSION_DEFAULT = "2025-11-25"
 
 
@@ -98,6 +101,7 @@ class CompanionBridge:
         self._rpc_timeout_sec = rpc_timeout_sec
         self._clock = clock or time.monotonic
         self._sessions: dict[str, CompanionSession] = {}
+        self._known_slots: dict[str, set[str]] = {}
         self._tool_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._next_id = 0
 
@@ -122,6 +126,9 @@ class CompanionBridge:
             return ()
         return tuple(sorted(session.slots))
 
+    def known_slots(self, user_id: str) -> tuple[str, ...]:
+        return tuple(sorted(self._known_slots.get(user_id, ())))
+
     def cached_tools(self, user_id: str, slot: str) -> list[str]:
         return [str(t.get("name", "")) for t in self._tool_cache.get((user_id, slot), ())]
 
@@ -129,6 +136,8 @@ class CompanionBridge:
         """Bind ``session`` as the sole active companion connection for its user."""
         previous = self._sessions.get(session.user_id)
         self._sessions[session.user_id] = session
+        if session.slots:
+            self._known_slots.setdefault(session.user_id, set()).update(session.slots)
         if previous is not None and previous is not session:
             self._fail_pending(
                 previous, CompanionOfflineError("replaced by newer companion connection")
@@ -148,6 +157,7 @@ class CompanionBridge:
     async def kick(self, user_id: str, *, code: int = 4002, reason: str = "pairing revoked") -> None:
         """Disconnect any active companion for ``user_id`` and drop cached tools."""
         session = self._sessions.pop(user_id, None)
+        self._known_slots.pop(user_id, None)
         for key in [k for k in self._tool_cache if k[0] == user_id]:
             del self._tool_cache[key]
         if session is None:
@@ -182,15 +192,22 @@ class CompanionBridge:
             raw_slots = payload.get("slots")
             if raw_slots is None:
                 slots: frozenset[str] = frozenset({"fs"})
-            elif isinstance(raw_slots, list) and all(isinstance(s, str) and s for s in raw_slots):
+            elif isinstance(raw_slots, list) and all(
+                isinstance(s, str) and bool(SLOT_NAME_RE.fullmatch(s)) for s in raw_slots
+            ):
                 slots = frozenset(raw_slots)
+                if len(slots) > MAX_SLOTS_PER_USER:
+                    raise CompanionProtocolError(
+                        f"hello.slots exceeds max {MAX_SLOTS_PER_USER} slots"
+                    )
             else:
-                raise CompanionProtocolError("hello.slots must be a list of slot names")
+                raise CompanionProtocolError("hello.slots must be a list of valid slot names")
             session.platform = platform
             if isinstance(payload.get("device_name"), str) and payload["device_name"].strip():
                 session.device_name = payload["device_name"].strip()[:128]
             session.slots = slots
             session.panicked = False
+            self._known_slots.setdefault(session.user_id, set()).update(slots)
             await session.send_text(
                 json.dumps(
                     {
@@ -419,6 +436,7 @@ class CompanionBridge:
         """Close all connected companion sessions during gateway shutdown."""
         sessions = list(self._sessions.values())
         self._sessions.clear()
+        self._known_slots.clear()
         self._tool_cache.clear()
         for session in sessions:
             self._fail_pending(session, CompanionOfflineError("gateway shutting down"))

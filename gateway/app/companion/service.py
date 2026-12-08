@@ -114,9 +114,26 @@ class CompanionService:
             device_id, platform=platform, device_name=device_name
         )
 
+    def allowed_slots(self, user_id: str) -> tuple[str, ...]:
+        """Slots accepted on ``/internal/mcp/companion/{user_id}/{slot}``."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    *self._settings.companion_slots,
+                    *self._bridge.known_slots(user_id),
+                    *self._bridge.online_slots(user_id),
+                )
+            )
+        )
+
     async def container_mcp_specs(self, user_id: str) -> list[CompanionMcpSpec]:
-        """Return per-user companion MCP rows only when companion is enabled and paired."""
-        if not self.enabled or not self._settings.companion_slots:
+        """Return per-user companion MCP rows (built-in slots union live online slots)."""
+        if not self.enabled:
+            return []
+        effective_slots = tuple(
+            dict.fromkeys((*self._settings.companion_slots, *self._bridge.online_slots(user_id)))
+        )
+        if not effective_slots:
             return []
         if not await self._require_store().has_active_device(user_id):
             return []
@@ -129,7 +146,7 @@ class CompanionService:
                 token_env=COMPANION_TOKEN_ENV,
                 startup_timeout_ms=DEFAULT_MCP_STARTUP_TIMEOUT_MS,
             )
-            for slot in self._settings.companion_slots
+            for slot in effective_slots
         ]
 
     async def verify_internal_request(

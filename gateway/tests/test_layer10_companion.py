@@ -23,6 +23,7 @@ from app.companion import (
     COMPANION_STOP_GUIDANCE,
     COMPANION_TOKEN_ENV,
     CompanionBridge,
+    CompanionProtocolError,
     CompanionService,
     CompanionSession,
     CompanionStore,
@@ -1357,3 +1358,142 @@ async def test_a_slot_the_companion_does_not_offer_is_a_server_with_no_tools() -
     )
     assert len(sent) == 1 and '"slot": "fs"' in sent[0]
     await bridge.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 9. Dynamic custom slots declared via companion mcpServers / hello.slots
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dynamic_custom_slots_render_route_and_reject_invalid_names(
+    tmp_path: Path, database: Database
+) -> None:
+    runtime = _FakeNetworkRuntime()
+    cfg = _docker_net_settings(tmp_path)
+    app = create_app(cfg, database=database, auth=_StubAuth(), runtime=runtime)
+    async with app.router.lifespan_context(app):
+        companion: CompanionService = app.state.companion
+        bridge = companion.bridge
+        secret = companion.gateway_secret
+        runtime.identities["alice"] = ContainerNetworkIdentity(
+            user_id="alice", ip_address="172.18.0.10", role="default", shell_id="sh-alice"
+        )
+        tok_alice = derive_container_token(
+            secret,
+            purpose="companion",
+            user_id="alice",
+            role="default",
+            source_type="user",
+            shell_id="sh-alice",
+        )
+        await companion.issue_pairing("alice", platform="windows")
+
+        sent: list[dict[str, Any]] = []
+
+        async def _send(text: str) -> None:
+            frame = json.loads(text)
+            sent.append(frame)
+            if frame.get("type") == "req" and frame.get("slot") == "my-db":
+                await bridge.handle_client_message(
+                    session,
+                    json.dumps(
+                        {
+                            "type": "res",
+                            "id": frame["id"],
+                            "message": {
+                                "jsonrpc": "2.0",
+                                "id": frame["message"]["id"],
+                                "result": {"tools": [{"name": "query_sql"}]},
+                            },
+                        }
+                    ),
+                )
+
+        async def _close(_code: int, _reason: str) -> None:
+            return None
+
+        session = CompanionSession(
+            user_id="alice",
+            device_id=1,
+            platform="windows",
+            device_name="dev-pc",
+            slots=frozenset(),
+            send_text=_send,
+            close=_close,
+            connected_at=0.0,
+            last_seen_monotonic=0.0,
+        )
+        await bridge.register(session)
+
+        # Invalid slot names or > 16 slots are rejected on hello.
+        with pytest.raises(CompanionProtocolError):
+            await bridge.handle_client_message(
+                session, json.dumps({"type": "hello", "platform": "windows", "slots": ["BAD_SLOT"]})
+            )
+        with pytest.raises(CompanionProtocolError):
+            await bridge.handle_client_message(
+                session,
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "platform": "windows",
+                        "slots": [f"s-{i}" for i in range(17)],
+                    }
+                ),
+            )
+
+        # Valid custom slot is accepted, rendered into per-user MCP specs, and routable.
+        await bridge.handle_client_message(
+            session,
+            json.dumps({"type": "hello", "platform": "windows", "slots": ["fs", "my-db"]}),
+        )
+        specs = await companion.container_mcp_specs("alice")
+        assert [spec.slot for spec in specs] == ["fs", "browser", "my-db"]
+        assert specs[2].url == "http://gateway:8080/internal/mcp/companion/alice/my-db"
+
+        # Forged caller probing a custom slot gets 403 (never 404 slot-existence oracle).
+        async with _client_with_ip(app, "172.18.0.10") as alice_client:
+            r_forged = await alice_client.post(
+                "/internal/mcp/companion/alice/my-db",
+                headers={"Authorization": "Bearer owht_0000"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            assert r_forged.status_code == 403
+
+            # Verified container calls custom slot over reverse WSS.
+            r_ok = await alice_client.post(
+                "/internal/mcp/companion/alice/my-db",
+                headers={"Authorization": f"Bearer {tok_alice}"},
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["result"]["tools"] == [{"name": "query_sql"}]
+
+            # Companion disconnects -> known custom slot still gives readable offline guidance (not 404).
+            bridge.unregister("alice", session)
+            r_off = await alice_client.post(
+                "/internal/mcp/companion/alice/my-db",
+                headers={"Authorization": f"Bearer {tok_alice}"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "query_sql", "arguments": {}},
+                },
+            )
+            assert r_off.status_code == 200
+            assert r_off.json()["result"]["isError"] is True
+            assert "本地伴侣未连接" in r_off.json()["result"]["content"][0]["text"]
+
+            # Never-advertised slot still returns 404 for verified container.
+            r_unknown = await alice_client.post(
+                "/internal/mcp/companion/alice/never-declared",
+                headers={"Authorization": f"Bearer {tok_alice}"},
+                json={"jsonrpc": "2.0", "id": 4, "method": "ping"},
+            )
+            assert r_unknown.status_code == 404
+
+        # Revoking pairing clears remembered custom slots.
+        await companion.revoke_pairing("alice")
+        assert bridge.known_slots("alice") == ()

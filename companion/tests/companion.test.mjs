@@ -434,6 +434,8 @@ test("buildSlotsConfig defaults to Chrome persistent profile and supports CDP/ex
     assert.equal(slots.browser.args[slots.browser.args.indexOf("--browser") + 1], "chrome");
     assert.equal(slots.browser.args.includes("msedge"), false);
     assert.ok(slots.browser.args.includes("--user-data-dir"));
+    assert.ok(slots.browser.args.includes("--caps"));
+    assert.equal(slots.browser.args[slots.browser.args.indexOf("--caps") + 1], "devtools");
     assert.ok(slots.browser.args.includes("--output-dir"));
     assert.equal(
       slots.browser.args[slots.browser.args.indexOf("--output-dir") + 1],
@@ -461,6 +463,14 @@ test("buildSlotsConfig defaults to Chrome persistent profile and supports CDP/ex
     const fsOnly = buildSlotsConfig({ allowedRoot: tmp, fsBin, playwrightBin: pwBin, noBrowser: true });
     assert.deepEqual(Object.keys(fsOnly), ["fs"]);
     assert.deepEqual(fsOnly.fs.args, [fsBin, tmp]);
+
+    const noCaps = buildSlotsConfig({
+      allowedRoot: tmp,
+      fsBin,
+      playwrightBin: pwBin,
+      browserCaps: "none",
+    });
+    assert.equal(noCaps.browser.args.includes("--caps"), false);
 
     // Several roots reach the file server as separate arguments, in the order given.
     const allDrives = buildSlotsConfig({
@@ -538,6 +548,12 @@ test("buildPortableBundle packages Windows/Linux offline bundles and rejects mac
         path.join(bundleDir, current === "windows" ? "start-companion.cmd" : "start-companion.sh")
       )
     );
+    const exampleCfg = JSON.parse(
+      fs.readFileSync(path.join(bundleDir, "companion.config.example.json"), "utf8")
+    );
+    assert.deepEqual(Object.keys(exampleCfg.mcpServers), ["fs", "browser"]);
+    assert.equal(exampleCfg.mcpServers.fs.builtin, "filesystem");
+    assert.equal(exampleCfg.mcpServers.browser.builtin, "playwright");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
@@ -574,6 +590,75 @@ test("buildPortableBundle refuses to cross-build without a runtime unless told t
     assert.equal(manifest.platform, other);
     assert.equal(manifest.bundledNode, null);
     assert.equal(manifest.needsSystemNode, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("buildSlotsConfig supports explicit mcpServers with custom stdio MCPs and builtin overrides", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-mcpsrv-"));
+  try {
+    const fsBin = path.join(tmp, "fs.js");
+    const pwBin = path.join(tmp, "pw.js");
+    const scopedDir = path.join(tmp, "scoped");
+    fs.mkdirSync(scopedDir, { recursive: true });
+
+    // Explicit mcpServers starts only listed, non-disabled entries (no hidden browser slot).
+    const customOnly = buildSlotsConfig({
+      allowedRoot: tmp,
+      fsRoots: ["C:\\", "D:\\"],
+      fsBin,
+      playwrightBin: pwBin,
+      mcpServers: {
+        fs: { builtin: "filesystem", root: scopedDir },
+        browser: { builtin: "playwright", disabled: true },
+        "my-db": {
+          command: "python",
+          args: ["-m", "my_db_mcp"],
+          cwd: scopedDir,
+          env: { DB_DSN: "sqlite:///demo.db" },
+        },
+      },
+    });
+    assert.deepEqual(Object.keys(customOnly), ["fs", "my-db"]);
+    assert.deepEqual(customOnly.fs.args, [fsBin, scopedDir]);
+    assert.equal(customOnly["my-db"].command, "python");
+    assert.deepEqual(customOnly["my-db"].args, ["-m", "my_db_mcp"]);
+    assert.equal(customOnly["my-db"].cwd, scopedDir);
+    assert.equal(customOnly["my-db"].env.DB_DSN, "sqlite:///demo.db");
+
+    // CLI --slots filters explicit mcpServers, and per-slot caps override works.
+    const filtered = buildSlotsConfig({
+      allowedRoot: tmp,
+      fsBin,
+      playwrightBin: pwBin,
+      slots: "browser,my-db",
+      mcpServers: {
+        fs: { builtin: "filesystem" },
+        browser: { builtin: "playwright", browser: "chrome", caps: "none" },
+        "my-db": { command: "node", args: ["db.js"] },
+      },
+    });
+    assert.deepEqual(Object.keys(filtered), ["browser", "my-db"]);
+    assert.equal(filtered.browser.args.includes("--caps"), false);
+
+    // Invalid slot name or missing command/builtin is rejected.
+    assert.throws(
+      () =>
+        buildSlotsConfig({
+          allowedRoot: tmp,
+          mcpServers: { BAD_SLOT: { command: "node" } },
+        }),
+      /Invalid MCP slot name/
+    );
+    assert.throws(
+      () =>
+        buildSlotsConfig({
+          allowedRoot: tmp,
+          mcpServers: { "no-cmd": { args: ["a"] } },
+        }),
+      /specify "command" or "builtin"/
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }

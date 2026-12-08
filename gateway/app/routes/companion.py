@@ -345,8 +345,6 @@ async def _verify_internal(
     companion = _companion_service(request)
     if companion is None:
         return None, JSONResponse({"error": "companion unavailable"}, status_code=503, headers=_NO_STORE)
-    if slot not in companion.slots:
-        return None, JSONResponse({"error": f"unknown companion slot {slot}"}, status_code=404, headers=_NO_STORE)
     source_ip = request.client.host if request.client is not None else None
     bearer = _extract_bearer(request.headers.get("authorization"))
     runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
@@ -358,6 +356,8 @@ async def _verify_internal(
     )
     if not ok:
         return None, JSONResponse({"error": detail}, status_code=status_code, headers=_NO_STORE)
+    if slot not in companion.allowed_slots(user_id):
+        return None, JSONResponse({"error": f"unknown companion slot {slot}"}, status_code=404, headers=_NO_STORE)
     return companion, None
 
 

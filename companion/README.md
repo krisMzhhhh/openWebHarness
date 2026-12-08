@@ -11,12 +11,21 @@ cd companion
 npm install   # 拉取 @modelcontextprotocol/server-filesystem@2.4.2 与 @playwright/mcp@0.0.86
 
 # 令牌不要写在命令行上：同一台机器上的其他进程看得到命令行。放进配置文件或环境变量。
-# companion.config.json
-# {"url": "wss://portal.local:8443/api/companion/ws",
-#  "token": "owhc_...",
-#  "browser": "chrome",
-#  "caPemPath": "../deploy/nginx/certs/portal.crt"}
-# 想把文件范围缩到一个目录时再加一行 "root": "D:/OpenHarnessWorkspace"；不写就是全部磁盘。
+# companion.config.json（推荐显式列出 mcpServers；不写 mcpServers 时按默认 fs+browser 兼容老配置）
+# {
+#   "url": "wss://portal.local:8443/api/companion/ws",
+#   "token": "owhc_...",
+#   "caPemPath": "../deploy/nginx/certs/portal.crt",
+#   "mcpServers": {
+#     "fs": { "builtin": "filesystem" },
+#     "browser": { "builtin": "playwright", "browser": "chrome", "caps": "devtools" }
+#   }
+# }
+# - 缩窄文件范围：在 "fs" 里加 "root": "D:/OpenHarnessWorkspace"（或顶层 "root" / --root）；不写就是全部磁盘。
+# - 关闭某个内置槽：直接从 mcpServers 删掉，或加 "disabled": true。
+# - 挂载自定义本机 stdio MCP：在 mcpServers 里新增条目（槽位名限小写字母/数字/连字符，最多 16 个）：
+#   "my-db": { "command": "node", "args": ["C:/tools/db-mcp/index.js"], "cwd": "C:/tools/db-mcp", "env": { "DB_DSN": "..." } }
+#   增删自定义槽位后重启伴侣，再重启一次工作空间即可生效（工具前缀为 mcp__companion-<槽位名>__*）。
 node src/cli.mjs --config companion.config.json
 
 # 或者用环境变量：OWH_WS_URL、OWH_PAIRING_TOKEN、OWH_ALLOWED_ROOT（可选，同 root）
@@ -28,7 +37,7 @@ openharness-companion --config companion.config.json
 
 ## 2. 本机浏览器与登录态复用（默认 Chrome）
 
-伴侣默认托管 `@playwright/mcp@0.0.86`（`--browser chrome`，不使用 Edge），下载与截图输出目录默认放在伴侣目录下的 `browser-outputs/`（伴侣目录见第 3 节）。
+伴侣默认托管 `@playwright/mcp@0.0.86`（`--browser chrome --caps devtools`，不使用 Edge），下载与截图输出目录默认放在伴侣目录下的 `browser-outputs/`（伴侣目录见第 3 节）。默认启用 `devtools` 能力以支持 `browser_start_recording` / `browser_stop_recording` 人工操作录制；如需关闭或调整，可传 `--caps none`（或配置 `browserCaps` / `OWH_BROWSER_CAPS`）。
 
 复用登录态的三种方式：
 1. **默认持久化 Profile（开箱即用）**：默认使用伴侣目录下的 `.chrome-profile` 拉起 Chrome。员工首次在打开的 Chrome 窗口里登录内网 SSO，后续重启伴侣或新开会话都会自动复用该登录态。
