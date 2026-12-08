@@ -66,6 +66,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GATEWAY_DIR = REPO_ROOT / "gateway"
 GATEWAY_IMAGE = "openharness-gateway:dev"
 FILESYSTEM_PACKAGE = "@modelcontextprotocol/server-filesystem@2.4.2"
+PLAYWRIGHT_PACKAGE = "@playwright/mcp@0.0.86"
 LABEL = "openharness-l10live"
 NETWORK_EDGE, NETWORK_CTL, NETWORK_OPEN = "l10live-edge", "l10live-ctl", "l10live-open"
 USER_PREFIX = "l10live-"
@@ -73,6 +74,10 @@ ADMIN = ("l10live-admin", "L10live-admin-password-0001")
 USER_PASSWORD = "L10live-user-password-0001"
 GATEWAY_SECRET = "l10live-unit-test-secret-0123456789abcdef"
 TOOL = "mcp__companion-fs__write_file"
+BROWSER_NAV_TOOL = "mcp__companion-browser__browser_navigate"
+BROWSER_EVAL_TOOL = "mcp__companion-browser__browser_evaluate"
+BROWSER_SHOT_TOOL = "mcp__companion-browser__browser_take_screenshot"
+BROWSER_UNSAFE_TOOL = "mcp__companion-browser__browser_run_code_unsafe"
 OFFLINE_HINT = "本地伴侣未连接"
 GUARD_HINT = "伴侣护栏"
 # The switches ``deploy/docker-compose.dev.yml`` gives the socket proxy.
@@ -205,6 +210,7 @@ class Stack:
     gateway: Any
     llm: _StubLlm
     filesystem_bin: Path
+    playwright_bin: Path
     extra: list[Any] = field(default_factory=list)
 
     @property
@@ -240,11 +246,15 @@ def _drop_volume(client: docker.DockerClient, user_id: str) -> None:
         volume.remove(force=True)
 
 
-def _install_stock_filesystem(target: Path) -> Path:
-    """The stock filesystem MCP server, pinned as ``companion/package.json`` pins it, into a scratch dir."""
+def _install_stock_mcp(target: Path) -> tuple[Path, Path]:
+    """Resolve stock filesystem + Playwright MCP binaries (local companion/node_modules first)."""
+    local_fs = REPO_ROOT / "companion" / "node_modules" / "@modelcontextprotocol" / "server-filesystem" / "dist" / "index.js"
+    local_pw = REPO_ROOT / "companion" / "node_modules" / "@playwright" / "mcp" / "cli.js"
+    if local_fs.is_file() and local_pw.is_file():
+        return local_fs, local_pw
     npm = probes.npm_command()
     if npm is None:
-        pytest.skip("Node and npm are needed for the stock filesystem MCP server")
+        pytest.skip("Node and npm are needed for the stock MCP servers")
     proc = subprocess.run(
         [
             *npm,
@@ -256,6 +266,7 @@ def _install_stock_filesystem(target: Path) -> Path:
             "--no-package-lock",
             "--loglevel=error",
             FILESYSTEM_PACKAGE,
+            PLAYWRIGHT_PACKAGE,
         ],
         capture_output=True,
         text=True,
@@ -263,9 +274,10 @@ def _install_stock_filesystem(target: Path) -> Path:
         check=False,
     )
     assert proc.returncode == 0, (proc.stderr or proc.stdout)[-600:]
-    binary = target / "node_modules" / "@modelcontextprotocol" / "server-filesystem" / "dist" / "index.js"
-    assert binary.is_file(), binary
-    return binary
+    fs_bin = target / "node_modules" / "@modelcontextprotocol" / "server-filesystem" / "dist" / "index.js"
+    pw_bin = target / "node_modules" / "@playwright" / "mcp" / "cli.js"
+    assert fs_bin.is_file() and pw_bin.is_file(), (fs_bin, pw_bin)
+    return fs_bin, pw_bin
 
 
 _PROXY_PING = (
@@ -290,7 +302,9 @@ def _await_proxy(client: docker.DockerClient) -> None:
         time.sleep(0.5)
 
 
-def _bring_up(client: docker.DockerClient, workdir: Path, filesystem_bin: Path) -> Stack:
+def _bring_up(
+    client: docker.DockerClient, workdir: Path, filesystem_bin: Path, playwright_bin: Path
+) -> Stack:
     data = workdir / "data"
     shutil.copytree(REPO_ROOT / "data" / "presets" / "default", data / "presets" / "default")
     llm = _StubLlm("127.0.0.1")
@@ -348,7 +362,7 @@ def _bring_up(client: docker.DockerClient, workdir: Path, filesystem_bin: Path) 
             "CONTAINER_START_TIMEOUT_SECONDS": "120",
             "GATEWAY_SECRET": GATEWAY_SECRET,
             "INTERNAL_GATEWAY_URL": "http://gateway:8080",
-            "COMPANION_SLOTS": "fs",
+            "COMPANION_SLOTS": "fs,browser",
             "OPENHARNESS_LLM_SUBKEY": "sk-live-test-dummy",
             # The test's hands reach the gateway over plain loopback HTTP.
             "COOKIE_SECURE": "false",
@@ -379,6 +393,7 @@ def _bring_up(client: docker.DockerClient, workdir: Path, filesystem_bin: Path) 
         gateway=gateway,
         llm=llm,
         filesystem_bin=filesystem_bin,
+        playwright_bin=playwright_bin,
     )
 
 
@@ -398,8 +413,8 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
             pytest.skip(f"{image} is not present locally")
     workdir = tmp_path_factory.mktemp("l10-live")
     _cleanup(client)  # what an aborted earlier run left behind
-    filesystem_bin = _install_stock_filesystem(workdir / "mcp")
-    brought_up = _bring_up(client, workdir, filesystem_bin)
+    filesystem_bin, playwright_bin = _install_stock_mcp(workdir / "mcp")
+    brought_up = _bring_up(client, workdir, filesystem_bin, playwright_bin)
     try:
         yield brought_up
     finally:
@@ -586,6 +601,11 @@ class House:
             str(root),
             "--fs-bin",
             str(self.stack.filesystem_bin),
+            "--playwright-bin",
+            str(self.stack.playwright_bin),
+            "--browser",
+            "chrome",
+            "--headless",
             *extra,
         ]
         sink = log_path.open("wb")
@@ -688,16 +708,18 @@ def _tools_offered(dsh: _Dsh, stub: _StubLlm, marker: str) -> list[str]:
     return list(summary["tools_in_first_request"] or [])
 
 
-def _await_tools(dsh: _Dsh, stub: _StubLlm, marker: str, timeout: float = 120.0) -> float:
-    """Seconds until a fresh turn is offered ``TOOL``; DSH's MCP client retries on its own backoff."""
+def _await_tools(
+    dsh: _Dsh, stub: _StubLlm, marker: str, timeout: float = 120.0, *, tool: str = TOOL
+) -> float:
+    """Seconds until a fresh turn is offered ``tool``; DSH's MCP client retries on its own backoff."""
     started = time.monotonic()
     attempt = 0
     while time.monotonic() - started < timeout:
         attempt += 1
-        if TOOL in _tools_offered(dsh, stub, f"{marker}_{attempt}"):
+        if tool in _tools_offered(dsh, stub, f"{marker}_{attempt}"):
             return time.monotonic() - started
         time.sleep(1.0)
-    raise AssertionError(f"{TOOL} was not offered within {timeout:.0f}s ({attempt} fresh turns)")
+    raise AssertionError(f"{tool} was not offered within {timeout:.0f}s ({attempt} fresh turns)")
 
 
 async def test_internal_endpoint_admits_only_its_own_container(stack: Stack, house: House) -> None:
@@ -956,3 +978,174 @@ async def test_nginx_hides_the_internal_endpoint_and_carries_the_companion_socke
         assert status["online"] is True and status["device"]["platform"] == "windows", status
     companion.stop()
     print(f"\n[live] nginx: /internal/ answered 403 from outside; companion socket carried over wss (slots {status['slots']})")
+
+
+async def test_cloud_agent_drives_local_chrome_and_web_stop_interrupts_companion(
+    stack: Stack, house: House
+) -> None:
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"<html><body><h1 id='msg'>hello-chrome-10b</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    page_url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    user = f"{USER_PREFIX}chrome"
+    await house.add_user(user)
+    try:
+        async with house.session(user) as client:
+            token = (await client.post("/api/me/companion/pair", json={"platform": "windows"})).json()[
+                "pairing_token"
+            ]
+            # Follow the documented 10b order: start companion first, then launch workspace.
+            companion = await house.companion(user, token)
+            status = await house.await_online(client)
+            assert "browser" in status["slots"] and "fs" in status["slots"], status
+
+            await house.launch(client, user)
+            dsh = house.dsh(user)
+            root = house.root(user)
+            await asyncio.to_thread(_await_tools, dsh, stack.llm, "OWH_L10B_TOOLS", tool=BROWSER_NAV_TOOL)
+
+            # 1. Navigate to local page, evaluate DOM, and take a screenshot inside authorized root.
+            stack.llm.reset(
+                "tool",
+                [
+                    {"marker": "OWH_L10B_NAV", "name": BROWSER_NAV_TOOL, "arguments": {"url": page_url}},
+                    {
+                        "marker": "OWH_L10B_EVAL",
+                        "name": BROWSER_EVAL_TOOL,
+                        "arguments": {"function": "() => document.getElementById('msg').textContent"},
+                    },
+                    {
+                        "marker": "OWH_L10B_SHOT",
+                        "name": BROWSER_SHOT_TOOL,
+                        "arguments": {"filename": "chrome-10b.png"},
+                    },
+                ],
+            )
+            nav_turn = await dsh.turn("OWH_L10B_NAV")
+            assert not probes.turn_summary(nav_turn, stack.llm, "OWH_L10B_NAV")["failures"], _texts(nav_turn)
+            eval_turn = await dsh.turn("OWH_L10B_EVAL")
+            assert any("hello-chrome-10b" in t for t in _texts(eval_turn)), _texts(eval_turn)
+            shot_turn = await dsh.turn("OWH_L10B_SHOT")
+            assert (root / "chrome-10b.png").is_file(), _texts(shot_turn)
+
+            # 2. WriteGuard blocks browser_run_code_unsafe and escaping filename on real chain.
+            stack.llm.reset(
+                "tool",
+                [
+                    {
+                        "marker": "OWH_L10B_UNSAFE",
+                        "name": BROWSER_UNSAFE_TOOL,
+                        "arguments": {"code": "() => 1"},
+                    },
+                    {
+                        "marker": "OWH_L10B_ESC",
+                        "name": BROWSER_SHOT_TOOL,
+                        "arguments": {"filename": "../../escaped-chrome.png"},
+                    },
+                ],
+            )
+            unsafe_turn = await dsh.turn("OWH_L10B_UNSAFE")
+            assert any(GUARD_HINT in t for t in _texts(unsafe_turn)), _texts(unsafe_turn)
+            esc_turn = await dsh.turn("OWH_L10B_ESC")
+            assert any(GUARD_HINT in t for t in _texts(esc_turn)), _texts(esc_turn)
+            assert not (root.parent / "escaped-chrome.png").exists()
+
+            # 2b. A file outside the allowed root cannot be uploaded: the browser server only polices
+            #     where a file is written, so this is the guard's read side on the real chain.
+            secret = root.parent / f"secret-{user.removeprefix(USER_PREFIX)}.txt"
+            secret.write_text("must never leave this machine\n", encoding="utf-8")
+            stack.llm.reset(
+                "tool",
+                [
+                    {
+                        "marker": "OWH_L10B_UPLOAD",
+                        "name": "mcp__companion-browser__browser_file_upload",
+                        "arguments": {"paths": [secret.as_posix()]},
+                    },
+                ],
+            )
+            upload_turn = await dsh.turn("OWH_L10B_UPLOAD")
+            assert any(GUARD_HINT in t and "授权目录之外" in t for t in _texts(upload_turn)), _texts(upload_turn)
+            secret.unlink()
+
+            # 3. Web Stop (/u/<user>/api/session/cancel) forwards stop to companion without killing it permanently.
+            stop_resp = await client.post(
+                f"/u/{user}/api/session/cancel",
+                json={"type": "client-request", "rpcId": "stop-1", "method": "session/cancel", "payload": {"args": {"sessionId": "nonexistent"}}},
+            )
+            assert stop_resp.status_code in (200, 400), stop_resp.text
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if "stop signal received (web_stop)" in companion.tail():
+                    break
+                await asyncio.sleep(0.2)
+            assert "stop signal received (web_stop)" in companion.tail(), companion.tail()
+            # Companion auto-restarts its MCP children and stays online.
+            back = await house.await_online(client)
+            assert "browser" in back["slots"] and "fs" in back["slots"], back
+            print(f"\n[live] 10b chrome + web_stop verified; slots={back['slots']}")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+async def test_a_companion_started_without_the_browser_slot_does_not_break_the_shell(
+    stack: Stack, house: House
+) -> None:
+    """The gateway renders ``fs,browser`` rows; an employee on ``--no-browser`` (or an older build)
+    offers ``fs`` only. That row must connect with no tools instead of failing until DSH gives up."""
+    user = f"{USER_PREFIX}fsonly"
+    await house.add_user(user)
+    async with house.session(user) as client:
+        token = (await client.post("/api/me/companion/pair", json={"platform": "windows"})).json()[
+            "pairing_token"
+        ]
+        await house.companion(user, token, extra=("--no-browser",))
+        status = await house.await_online(client)
+        assert status["slots"] == ["fs"], status
+
+        await house.launch(client, user)
+        dsh = house.dsh(user)
+        picked_up = await asyncio.to_thread(_await_tools, dsh, stack.llm, "OWH_L10F_TOOLS")
+        offered = await asyncio.to_thread(_tools_offered, dsh, stack.llm, "OWH_L10F_LIST")
+
+        container = house.container(user)
+        own_token = _env(container)[COMPANION_TOKEN_ENV]
+        endpoint = f"http://gateway:8080/internal/mcp/companion/{user}/browser"
+        listed = _mcp_from(container, endpoint, own_token, "tools/list")
+        called = _mcp_from(
+            container,
+            endpoint,
+            own_token,
+            "tools/call",
+            {"name": "browser_navigate", "arguments": {"url": "http://example.invalid/"}},
+        )
+
+    assert TOOL in offered and not [t for t in offered if t.startswith("mcp__companion-browser__")], offered
+    assert listed["status"] == 200 and json.loads(listed["body"]) == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"tools": []},
+    }, listed
+    assert called["status"] == 200 and "没有启用这项能力" in called["body"], called
+    print(
+        f"\n[live] companion with fs only against gateway rows fs,browser: shell connected with no "
+        f"browser tools, fs tools offered {picked_up:.1f}s after boot; tools/list -> no tools, "
+        f"tools/call -> guidance"
+    )

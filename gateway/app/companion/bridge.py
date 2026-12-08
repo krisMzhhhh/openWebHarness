@@ -21,8 +21,15 @@ COMPANION_OFFLINE_GUIDANCE = (
 COMPANION_PANIC_GUIDANCE = (
     "Error: 本地伴侣已触发紧急停止（Panic Stop），当前操作已中止。"
 )
+COMPANION_STOP_GUIDANCE = (
+    "Error: 网页端已停止当前任务，本地伴侣正在终止执行中的子进程。"
+)
 COMPANION_TIMEOUT_GUIDANCE = (
     "Error: 本地伴侣调用超时或已断开连接，请检查伴侣状态后重试。"
+)
+COMPANION_SLOT_DISABLED_GUIDANCE = (
+    "Error: 本地伴侣在线，但没有启用这项能力（槽位 {slot}）。请去掉伴侣启动参数里的"
+    " --no-browser（或在 --slots 里加上 {slot}）并重启伴侣，再重启一次工作空间。"
 )
 
 MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -34,12 +41,20 @@ class CompanionOfflineError(RuntimeError):
     """Raised when no active companion WSS session can serve the requested slot."""
 
 
+class CompanionSlotUnavailableError(CompanionOfflineError):
+    """The companion is online but was not started with this slot."""
+
+
 class CompanionTimeoutError(RuntimeError):
     """Raised when an in-flight RPC times out or loses its WSS peer."""
 
 
 class CompanionPanicError(RuntimeError):
     """Raised when the companion triggers Panic Stop during an RPC."""
+
+
+class CompanionStoppedError(RuntimeError):
+    """Raised when a web Stop request cancels in-flight companion RPCs."""
 
 
 class CompanionProtocolError(ValueError):
@@ -249,7 +264,7 @@ class CompanionBridge:
         if session.panicked:
             raise CompanionPanicError("companion in panic stop")
         if slot not in session.slots:
-            raise CompanionOfflineError(f"slot {slot!r} not advertised by companion")
+            raise CompanionSlotUnavailableError(f"slot {slot!r} not advertised by companion")
         if len(session.pending) >= MAX_PENDING_RPCS_PER_USER:
             raise CompanionTimeoutError("too many concurrent companion RPCs")
 
@@ -270,7 +285,12 @@ class CompanionBridge:
         except TimeoutError as exc:
             session.pending.pop(req_id, None)
             raise CompanionTimeoutError("companion RPC timed out") from exc
-        except (CompanionOfflineError, CompanionPanicError, CompanionTimeoutError):
+        except (
+            CompanionOfflineError,
+            CompanionPanicError,
+            CompanionStoppedError,
+            CompanionTimeoutError,
+        ):
             session.pending.pop(req_id, None)
             raise
         except Exception as exc:  # noqa: BLE001 — transport failure during send
@@ -326,6 +346,31 @@ class CompanionBridge:
             else:
                 reply["error"] = {"code": -32001, "message": "companion panic stop"}
             return reply, headers
+        except CompanionStoppedError:
+            if method == "tools/call":
+                reply["result"] = {
+                    "content": [{"type": "text", "text": COMPANION_STOP_GUIDANCE}],
+                    "isError": True,
+                }
+            else:
+                reply["error"] = {"code": -32001, "message": "companion stopped"}
+            return reply, headers
+        except CompanionSlotUnavailableError:
+            # An error here is what makes DSH's MCP client treat the connection as failed and give
+            # up after ten retries. A slot the companion was not started with is not a failure: it is
+            # a server with no tools, connected, so the row for the other slot keeps working.
+            if method == "tools/call":
+                reply["result"] = {
+                    "content": [
+                        {"type": "text", "text": COMPANION_SLOT_DISABLED_GUIDANCE.format(slot=slot)}
+                    ],
+                    "isError": True,
+                }
+            elif method == "tools/list":
+                reply["result"] = {"tools": []}
+            else:
+                reply["result"] = {}
+            return reply, headers
         except CompanionOfflineError:
             if method == "tools/call":
                 reply["result"] = {
@@ -355,6 +400,20 @@ class CompanionBridge:
                     self._tool_cache[(user_id, slot)] = tools
             reply["result"] = result if result is not None else {}
         return reply, headers
+
+    async def stop_user(self, user_id: str, *, reason: str = "web_stop") -> bool:
+        """Ask an online companion to kill active child MCP tasks immediately."""
+        session = self._sessions.get(user_id)
+        if session is None or session.panicked:
+            return False
+        self._fail_pending(session, CompanionStoppedError(f"companion stopped ({reason})"))
+        try:
+            await session.send_text(
+                json.dumps({"type": "stop", "reason": reason}, ensure_ascii=False)
+            )
+            return True
+        except Exception:  # noqa: BLE001 — best-effort stop signal over WSS
+            return False
 
     async def aclose(self) -> None:
         """Close all connected companion sessions during gateway shutdown."""

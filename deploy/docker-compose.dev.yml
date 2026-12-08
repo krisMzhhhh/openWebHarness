@@ -36,7 +36,7 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://localhost:8443}
       INTERNAL_GATEWAY_URL: ${INTERNAL_GATEWAY_URL:-http://gateway:8080}
       GATEWAY_SECRET: ${GATEWAY_SECRET:-}
-      COMPANION_SLOTS: ${COMPANION_SLOTS:-fs}
+      COMPANION_SLOTS: ${COMPANION_SLOTS:-fs,browser}
       RUNTIME_NETWORK_MODE: docker_network
       DOCKER_NETWORK: ${DOCKER_NETWORK:-openharness}
       DOCKER_HOST: tcp://docker-socket-proxy:2375

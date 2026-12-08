@@ -3,12 +3,14 @@
 from app.companion.bridge import (
     COMPANION_OFFLINE_GUIDANCE,
     COMPANION_PANIC_GUIDANCE,
+    COMPANION_STOP_GUIDANCE,
     COMPANION_TIMEOUT_GUIDANCE,
     CompanionBridge,
     CompanionOfflineError,
     CompanionPanicError,
     CompanionProtocolError,
     CompanionSession,
+    CompanionStoppedError,
     CompanionTimeoutError,
 )
 from app.companion.service import CompanionService
@@ -24,6 +26,7 @@ from app.companion.tokens import (
 __all__ = [
     "COMPANION_OFFLINE_GUIDANCE",
     "COMPANION_PANIC_GUIDANCE",
+    "COMPANION_STOP_GUIDANCE",
     "COMPANION_TIMEOUT_GUIDANCE",
     "COMPANION_TOKEN_ENV",
     "CompanionBridge",
@@ -33,6 +36,7 @@ __all__ = [
     "CompanionProtocolError",
     "CompanionService",
     "CompanionSession",
+    "CompanionStoppedError",
     "CompanionStore",
     "CompanionTimeoutError",
     "SUPPORTED_PLATFORMS",

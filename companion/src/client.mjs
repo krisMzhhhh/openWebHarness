@@ -283,6 +283,10 @@ export class CompanionClient {
       }
       return;
     }
+    if (payload.type === "stop") {
+      this.stopActiveChildren(String(payload.reason || "web_stop"));
+      return;
+    }
     if (payload.type !== "req") return;
 
     const reqId = payload.id;
@@ -329,6 +333,18 @@ export class CompanionClient {
   _sendResponse(ws, reqId, message) {
     if (ws.readyState !== 1) return;
     ws.sendText(JSON.stringify({ type: "res", id: reqId, message }));
+  }
+
+  /**
+   * Immediately terminate all running child MCP processes on remote web Stop
+   * without tearing down the companion WSS session; the child supervisor
+   * restarts clean servers automatically unless stopped/panicked.
+   */
+  stopActiveChildren(reason = "web_stop") {
+    this.log(`stop signal received (${reason}); terminating active MCP child processes`);
+    for (const child of this.children.values()) {
+      child.killImmediate();
+    }
   }
 
   async panicStop(reason = "hotkey") {

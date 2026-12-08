@@ -144,3 +144,20 @@ updated: 2026-12-07
 ## 2026-12-08 — 两条拍板：伴侣后开接不上先不改代码；10b 浏览器复用员工日常登录态
 - **拍板（用户决定）**：① [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 选「先不改代码，只在门户提示先开伴侣再开工作空间」。这是约定不是修复，顺序反了仍会撞上；真机用例的 `xfail` 保留，门户提示本身 `[待实测]`。「让工具清单不依赖伴侣在线」的方案未采纳，留在坑笔记里备查。② 10b 的浏览器**复用员工日常浏览器的登录态**，不再默认拉起独立干净 Profile。用户改了 [[10-本地伴侣反向WSS与标准MCP层]] §3 的那一句，本次据此补全：复用登录态尚未实测，动手前先量清怎么接、权限跟着谁走、下载落在哪里、与员工日常浏览器如何并存。[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §2 同步一句。
 - **写回**：[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]、[[10-本地伴侣反向WSS与标准MCP层]]、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]]、[[status]]（推荐动作改为推进 10b 或第 11 层）。没有改代码，没有提交。
+
+## 2026-12-08 — 完成第 10b 层：本机 Chrome 浏览器自动化、网页「停止」转发、门户提示与离线便携打包
+- **实测与交付**：① 在锁定 `@playwright/mcp@0.0.86` 上实测 25 个工具与落盘行为（落盘参数名为 `filename`、持久化上下文下载自动落入 `--output-dir`、CDP 模式沿用浏览器默认下载目录且停伴侣不杀原浏览器、`browser_run_code_unsafe` 属 RCE 等价工具 `[实测值]`）；② 按用户拍板默认浏览器锁定 **Chrome**（`--browser chrome`，不用 Edge），`companion/src/cli.mjs` 增挂 `browser` 槽（默认持久化 `<root>/.chrome-profile` 与 `<root>/browser-outputs`，并支持 `--cdp-endpoint`、`--extension`、`--no-browser`），`companion/src/guard.mjs` 新增拦截 `browser_run_code_unsafe` 与 `filename` 越界/可执行扩展名；③ `gateway/app/config.py` 与 compose/env 示例默认 `COMPANION_SLOTS=fs,browser`；`gateway/app/companion/{bridge,service}.py` 与 `gateway/app/routes/proxy.py` 在 `POST /u/{user}/api/session/cancel` 时向伴侣发送 `stop` 指令、中止在途 RPC 并记 `companion.web_stop` 审计，伴侣强杀本地子进程后自动拉起恢复；④ `gateway/app/templates/launching.html` 增加「先开伴侣再开工作空间」提示，新增 `data/presets/default/skills/companion/SKILL.md` 与离线便携打包脚本 `companion/scripts/package.mjs`（仅 Windows/Linux，拒绝 macOS）。
+- **核对**：离线 `gateway/` `pytest` `321` 通过、`19` 跳过，`node --test companion/tests/companion.test.mjs` `9` 通过；生产拓扑真机 `gateway/tests/test_layer10_live.py` `4` 通过、`1` 预期失败、`58.49s`（云端 DSH 驱动本机 Chrome 完成导航/DOM 读取/截图、护栏拦截与 `web_stop` 转发 `[实测值]`，Windows / Docker Desktop）。同步刷新 [[10-本地伴侣反向WSS与标准MCP层]]、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[status]]。
+## 2026-12-08 — 10b 复审修复：堵住浏览器上传外泄，槽位不一致不再让工作空间失灵
+- **起因**：用户转来一份对 10b 的复审，六条。逐条核对代码并做了只读验证后判定：第一条完全成立且是数据外泄类漏洞；第三条成立；第二条、第五条描述需收窄；第四条成立（读代码，未实测）；第六条成立。用户同意先修第一、第三条，第二条只写文档。
+- **修复 1（最严重）**：浏览器槽位的护栏只检查「存到哪里」。`@playwright/mcp@0.0.86` 的上传工具参数名是 `paths`，改动前护栏直接放行，`--guard-mode confirm` 也不弹确认，桌面文件与私钥都能被上传；叠加复用登录态后是以员工本人身份上传。`companion/src/guard.mjs` 现在对 `fs` 以外的槽位检查所有参数，凡指向本地文件且在授权目录之外的一律拒绝；`target` 不再被当成写入路径（它是元素选择器，此前 XPath 会被误拦）；读写 Cookie 与登录状态的工具一律禁用。见 [[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]]。
+- **修复 3**：伴侣在线但没有声明 `browser` 槽位时，网关内部端点对该槽位回 JSON-RPC 错误，DSH 把它当成连接失败、重试十次后放弃。`gateway/app/companion/bridge.py` 现在回「已连接、零工具」，调用回可读引导。根因与 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 相同，已在该坑笔记里补记。
+- **只写文档的（第二条）**：`companion/README.md` 写明别在伴侣拉起的 Chrome 窗口里干自己的活，点「停止」会关掉它，随后浏览器服务会被重新拉起。
+- **核对**：离线 `pytest` `322` 通过、`20` 跳过（新增 1 例槽位用例；此前文档写 `19` 跳过有误，以本次为准）；`node --test` `10` 通过（新增「browser slot」读侧用例）。真机 `gateway/tests/test_layer10_live.py` `5` 通过、`1` 预期失败，`71.39` 秒 `[实测值]`（2026-12-08，Windows / Docker Desktop）：授权目录外的文件上传在真实链路上被拦；只开文件功能的伴侣对着云端 `fs,browser` 两行时，壳正常连上、文件工具启动后 `0.6` 秒可用、浏览器槽位回零工具与引导。
+- **核对后没有改的**：Linux 上用 npm 全局命令启动伴侣静默退出（`cli.mjs` 末尾用真实路径比较入口，符号链接不相等；本机建不了符号链接，未实测）；在 Linux 上打 Windows 包悄悄不带 Node 运行时（有报错但不清楚）；网页「停止」没有伴侣回执；`package-lock.json` 未入库。四条都还没修，等用户定。
+- **更正**：`PIT-031` 里「门户提示本身也还没做」已过时——启动页已有提示，已改。
+- **没有做的**：没有提交。
+## 2026-12-08 — 10b 小修：npm 全局命令静默退出、跨平台打包缺运行时不再无声
+- **入口判断**（`companion/src/cli.mjs`）：原来用 `path.resolve` 比较入口，Linux 上 npm 的全局命令是符号链接，路径不相等，程序一行不输出就以 `0` 退出。现在经 `realpath` 比较。核对：直接运行照常启动；相对路径、别的文件、不存在的文件、没有入口四种情况有用例 `[实测值]`。本机（Windows）建不了符号链接，真实 Linux 上的 `npm install -g` 仍 `[待实测]`。
+- **跨平台打包**（`companion/scripts/package.mjs`）：在 Linux 上打 Windows 包（或反过来）时，原来悄悄不带 Node 运行时。现在默认直接报错停下，写明两条路：`--node-bin` 给目标平台的 node，或 `--skip-node` 明确接受「目标机器自装 Node」。选了 `--skip-node` 时清单里记 `needsSystemNode: true`，命令行也提示一句。核对：本机打 Linux 包报错退出 `1`，加 `--skip-node` 后正常产出并带提示 `[实测值]`。
+- **核对**：`node --test companion/tests/companion.test.mjs` `12` 通过；`companion/README.md` 补了全局安装与跨平台打包的写法。没有提交。

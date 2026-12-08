@@ -7,9 +7,12 @@ Enforces strict user ownership (even admins cannot browse another user's
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from app.audit import record_audit
 from app.presets.manager import PresetLoadError
 from app.proxy.http_proxy import HttpProxy, filter_query_bytes
 from app.proxy.ws_proxy import WsProxy
@@ -23,6 +26,7 @@ from app.routes.portal import (
 from app.runtime.base import BackendError, is_user_id, user_prefix
 
 router = APIRouter(tags=["proxy"])
+logger = logging.getLogger(__name__)
 
 _HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 _NO_STORE = {"cache-control": "no-store"}
@@ -81,6 +85,23 @@ async def proxy_http(user: str, path: str, request: Request) -> Response:
     except (BackendError, PresetLoadError) as exc:
         status_code, title, message = map_launch_error(exc)
         return _error_or_json(request, status_code, title, message)
+
+    if request.method.upper() == "POST" and path.lstrip("/") == "api/session/cancel":
+        companion = getattr(request.app.state, "companion", None)
+        if companion is not None:
+            try:
+                stopped = await companion.stop_active_tasks(
+                    identity.user_id, reason="web_stop"
+                )
+                if stopped:
+                    await record_audit(
+                        getattr(request.app.state, "audit", None),
+                        actor=identity.user_id,
+                        action="companion.web_stop",
+                        target=identity.user_id,
+                    )
+            except Exception:  # noqa: BLE001 — never block DSH cancel on companion failure
+                logger.warning("companion web_stop failed user=%s", identity.user_id)
 
     return await http_proxy.forward(request, identity.user_id, path, endpoint)
 

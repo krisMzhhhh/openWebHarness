@@ -26,10 +26,14 @@ code_paths:
   - gateway/app/runtime/docker_backend.py
   - gateway/app/routes/companion.py
   - gateway/app/routes/portal.py
+  - gateway/app/routes/proxy.py
+  - gateway/app/templates/launching.html
   - gateway/app/main.py
   - gateway/tests/test_layer10_companion.py
   - gateway/tests/test_layer10_live.py
+  - data/presets/default/skills/companion/SKILL.md
   - companion/package.json
+  - companion/scripts/package.mjs
   - companion/src/cli.mjs
   - companion/src/client.mjs
   - companion/src/guard.mjs
@@ -67,15 +71,16 @@ updated: 2026-12-08
 - **仍 `[待实测]`**：真实 Linux 宿主机；Panic Stop（需要员工机上的真实终端）；10b 的浏览器、便携打包与网页端「停止」转发。
 
 ## 3. 子阶段 10b：本机 Playwright 浏览器自动化与离线便携包（约 `2.5~3` 天 `[预估区间]`）
-- **浏览器托管**：在伴侣壳增挂 `@playwright/mcp`（Windows 默认 `--browser msedge` 或 `chrome` 复用本机已有浏览器，免打包数百 MB 内核）。
-- **浏览器登录态（2026-12-08 用户拍板）**：伴侣驱动的浏览器**复用员工日常浏览器的登录态**，内网 SSO 等已登录的系统直接可用；不再默认拉起独立干净的 Profile。角色 `SKILL.md` 与门户说明里据实写明这一点。2026-12-06 探针实测用的是独立 Profile 的无头 Edge（[[phase2_precheck_contracts]] P2-4），复用登录态尚未实测 `[待实测]`。动手前先量清四件事：
-  1. **怎么接**：两条路——让 `@playwright/mcp` 直接使用日常浏览器的用户数据目录，或接到一个已经开着调试端口（CDP）的浏览器实例上。已知限制：直接用用户数据目录时，浏览器通常要求该实例没在运行（目录被锁），员工得先关掉日常浏览器；调试端口法则要员工用特定参数启动浏览器。两种接法的参数、对浏览器版本的限制、员工要不要做额外动作，都要在锁定的 `@playwright/mcp@0.0.86` 上实测 `[待实测]`。
-  2. **权限跟着谁走**：复用登录态意味着云端智能体以员工本人的身份操作内网系统，能看、能改的范围与员工日常相同。写护栏只管落到磁盘的文件，管不了网页里的操作。所以这条只适合员工驱动自己的浏览器；向非受信用户开放之前必须先完成三期模块 B（同 §1「开放范围」）。
-  3. **下载落在哪里**：浏览器下载默认进员工日常的下载目录，在授权目录之外；护栏对 `fs` 以外的槽位只按扩展名拦。先实测 `@playwright/mcp` 的落盘参数名（[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3 记为 `[待实测]`），再定下载能不能统一改到授权目录里（比如该工具的下载目录参数）`[待实测]`。
-  4. **并存与收尾**：伴侣和员工同时操作同一个浏览器时的表现；伴侣退出或急停后是否留下浏览器进程，员工能否正常接着用。
-- **免装环境分发**：构建内置固定版本便携 Node 运行时与离线 `node_modules` 的 Windows / Linux 便携分发包（企业内网大规模分发时需配套自签 CA 信任与 Windows 代码签名评估）。
-- **签名与分发待确认**：Windows 上未签名的可执行文件会被 SmartScreen 拦截。动手 10b 前先确认有没有代码签名证书和软件分发渠道；没有的话，首发范围就限定在能自行放行的试点用户，并把这件事算进排期。
-- **过关标准**：云端 DSH 成功在员工授权目录生成文件并驱动本机浏览器执行网页操作；跨容器伪造请求返 `403`；网关重启后未换壳的容器仍能调通伴侣；在网页端点停止即时终止本地子进程任务（急停键已改为网页停止，见上）。其中「生成文件」「伪造 `403`」「重启后仍调通」三项已于 2026-12-07 在生产拓扑上实测通过 `[实测值]`（见 [[live_tests_windows_docker_desktop]]）；「驱动本机浏览器」属 10b，网页停止转发与急停 `[待实测]`。
+- **浏览器托管（2026-12-08 用户拍板：默认 Chrome，不用 Edge）**：在伴侣壳增挂 `@playwright/mcp@0.0.86`（`companion/package.json` 锁定；默认 `--browser chrome` 复用本机已有 Chrome，免打包数百 MB 内核；`COMPANION_SLOTS` 默认 `fs,browser`）。
+- **浏览器登录态与实测结论（2026-12-08，`@playwright/mcp@0.0.86`，Windows `[实测值]`）**：
+  1. **连接模式**：`cli.mjs` 默认以持久化 Profile（`--browser chrome --user-data-dir <root>/.chrome-profile`）启动有头 Chrome，员工首次登录后跨重启自动保留登录态；同时支持 `--cdp-endpoint http://127.0.0.1:9222` 附着已运行的 Chrome（Chrome 136+ 需配合独立 `--user-data-dir`，实测伴侣被停止后原浏览器进程保持存活 `[实测值]`）及 `--extension` 扩展桥接，以及 `--no-browser` 仅启文件槽。
+  2. **下载与落盘护栏**：实测 `@playwright/mcp@0.0.86` 的 25 个工具里，落盘参数名为 `filename`（覆盖截图、快照、控制台/网络日志导出与求值结果），持久化上下文的下载由 `download.saveAs` 自动落入 `--output-dir`（默认 `<root>/browser-outputs`），CDP 模式因 `connectOverCDP(noDefaults: true)` 走浏览器默认下载目录 `[实测值]`。`WriteGuard` 已将 `filename` 纳入目标路径与授权目录校验，并默认拦截 RCE 等价的 `browser_run_code_unsafe`。
+  3. **权限边界**：复用登录态意味着云端智能体以员工身份操作内网网页；写护栏管磁盘落盘与任意代码工具，管不了网页内点击提交，向非受信用户开放前须先完成三期模块 B。角色技能 `data/presets/default/skills/companion/SKILL.md` 与 `companion/README.md` 已据实写明。
+- **网页端「停止」转发与门户提示**：`gateway/app/routes/proxy.py` 在转发 `POST /u/{user}/api/session/cancel` 时同步经反向 WSS 发送 `stop` 信号并中止在途伴侣 RPC（记录 `companion.web_stop` 审计）；伴侣收到 `stop` 后立即强杀运行中的 MCP 子进程并由监督器自动拉起新进程待命（不触发永久 Panic 断连）；`gateway/app/templates/launching.html` 已补充「先启动本地伴侣并完成配对，再打开工作空间」提示（[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]）。
+- **免装环境分发**：新增 `companion/scripts/package.mjs`（`npm run package`），构建含便携 Node 运行时、离线 `node_modules`、`start-companion.cmd/.sh`、`companion.config.example.json` 与 SHA-256 `manifest.json` 的 Windows / Linux 便携分发包（显式拒绝 macOS）。Windows 代码签名与内网分发渠道仍待上线前确认。
+- **10b 验收（2026-12-08，Windows / Docker Desktop `[实测值]`）**：离线 `gateway/` `pytest` `321` 通过、`19` 跳过，`node --test companion/tests/companion.test.mjs` `9` 通过；生产拓扑真机 `gateway/tests/test_layer10_live.py` `4` 通过、`1` 预期失败（PIT-031），`58.49` 秒——云端 DSH 经伴侣驱动本机 Chrome 完成页面导航、DOM 读取与截图落盘，拦截 `browser_run_code_unsafe` 与越界 `filename`，并在 `POST /u/<user>/api/session/cancel` 后将 `stop` 信号送达伴侣并自动恢复在线。真实 Linux 宿主机与 Windows SmartScreen 签名分发仍 `[待实测]`。
+- **10b 复审修复（2026-12-08）**：① 浏览器槽位补上「读」的一侧——任何指向本地文件的参数都必须在授权目录内，`browser_file_upload` 的 `paths` 不再能把桌面文件、私钥上传出去，`confirm` 模式也不能放行；`target` 不再被当成写入路径，XPath 选择器不再被误拦；读写 Cookie 与登录状态的工具一律禁用（[[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]]）。② 伴侣没有声明的槽位（员工用 `--no-browser`，或电脑上还是旧版伴侣）在网关侧回「已连接、零工具」，不再让 DSH 连不上十次后放弃、只能重启工作空间；调用该槽位得到「没有启用这项能力」的引导（根因同 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]）。③ `companion/README.md` 写明别在伴侣拉起的 Chrome 窗口里干自己的活：点「停止」会关掉它，随后浏览器服务会被重新拉起。核对：离线 `pytest` `322` 通过、`20` 跳过，`node --test` `10` 通过；真机 `test_layer10_live.py` `5` 通过、`1` 预期失败，`71.39` 秒——授权目录外的文件上传在真实链路上被拦，只开文件功能的伴侣对着 `fs,browser` 两行配置时壳正常连上且文件工具照常可用 `[实测值]`。④ Linux 上用 npm 全局命令启动伴侣静默退出已修：`cli.mjs` 现在经 `realpath` 比较入口，符号链接也算（本机建不了符号链接，直接启动与相对路径两种写法有用例，真实 Linux 上的全局安装仍 `[待实测]`）；跨平台打便携包时不再悄悄不带 Node 运行时，而是报错停下并提示 `--node-bin` 或 `--skip-node`。
+**未修的**：网页「停止」没有伴侣回执；`package-lock.json` 未入库。
 
 ## 动手前必读的坑
 <!-- kb:pits:start layers="10-companion" -->
@@ -87,6 +92,7 @@ updated: 2026-12-08
 - [[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]] — 静态 `dsh-mcp-client` 行不写 `startupTimeoutMs`，DSH 启动会一直等端点应答
 - [[PIT-028-补丁独占条目时设置写入覆盖个人行]] — `--patch` 独占某条目的 `config` 后，Settings 写入要么被拒，要么把补丁值写回个人卷
 - [[PIT-030-容器化网关的补丁0600致DSH启动EACCES]] — 网关跑在容器里时，渲染出的补丁是 0600，DSH 一启动就 EACCES
+- [[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]] — 浏览器槽位只检查「存到哪里」，员工电脑上任意文件都能被上传出去
 - [[PIT-018-docker-py易错点]] — docker-py `7.2.0` 的四个易错点
 - [[PIT-027-容器内YAML往返丢js标签]] — 在容器里把补丁 YAML 读一遍再写出来会弄坏 `!!js` 标签
 - [[PIT-029-原生界面没有MCP配置入口]] — `dsh-v0.2.2-rc.5` 的原生网页界面没有添加 MCP 服务器的入口

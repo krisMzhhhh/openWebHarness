@@ -20,6 +20,7 @@ from app.auth.base import AuthProvider, UserIdentity
 from app.companion import (
     COMPANION_OFFLINE_GUIDANCE,
     COMPANION_PANIC_GUIDANCE,
+    COMPANION_STOP_GUIDANCE,
     COMPANION_TOKEN_ENV,
     CompanionBridge,
     CompanionService,
@@ -173,6 +174,9 @@ class _FakeContainer:
 
     def remove(self, *, v: bool = False, force: bool = False) -> None:
         self.engine.containers_store.pop(self.name, None)
+
+    def logs(self, **_kwargs: object) -> bytes:
+        return b"dsh web: http://127.0.0.1:3080/?token=fake-launch-token\n"
 
 
 class _FakeContainers:
@@ -1149,3 +1153,207 @@ def test_nginx_and_compose_include_layer10_routes_and_env() -> None:
     assert "INTERNAL_GATEWAY_URL" in gw_env
     assert "GATEWAY_SECRET" in gw_env
     assert "COMPANION_SLOTS" in gw_env
+
+
+def test_default_companion_slots_and_launching_hint(tmp_path: Path) -> None:
+    s_default = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
+    assert s_default.companion_slots == ("fs", "browser")
+
+    launching_html = (
+        REPO_ROOT / "gateway" / "app" / "templates" / "launching.html"
+    ).read_text(encoding="utf-8")
+    assert "先在电脑上启动本地伴侣" in launching_html
+
+
+async def test_web_stop_forwards_to_companion_and_aborts_pending_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import httpx
+    from sqlalchemy import select
+    from app.db.models import AuditLog
+
+    monkeypatch.setenv(KEY_ENV, KEY)
+    presets_dir = _write_preset(tmp_path / "presets")
+    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    engine = _FakeNetworkEngine()
+
+    async def _always_ready(_endpoint: Endpoint) -> bool:
+        return True
+
+    backend = DockerBackend(
+        cfg,
+        client_factory=engine.client,
+        readiness=_always_ready,
+        gateway_secret=resolve_gateway_secret(cfg),
+    )
+    auth = _StubAuth()
+
+    upstream_calls: list[tuple[str, str]] = []
+
+    def _dsh_handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls.append((request.method, request.url.path))
+        if request.url.path == "/" and "token=" in str(request.url):
+            return httpx.Response(
+                303,
+                headers={"set-cookie": "dsh-auth-1=ok; Path=/"},
+                stream=httpx.ByteStream(b""),
+            )
+        if request.url.path == "/api/session/cancel":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=httpx.ByteStream(b'{"type":"server-response","result":{"ok":true}}'),
+            )
+        return httpx.Response(200, stream=httpx.ByteStream(b""))
+
+    proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(_dsh_handler))
+    app = create_app(
+        cfg,
+        auth=auth,
+        runtime=backend,
+        preset_injector=PresetInjector(PresetManager(presets_dir), tmp_path / "rendered"),
+        proxy_http_client=proxy_client,
+        docker_ping=lambda: asyncio.sleep(0),
+    )
+
+    sent_frames: list[dict[str, object]] = []
+
+    async def _send(text: str) -> None:
+        sent_frames.append(json.loads(text))
+
+    async def _close(_code: int, _reason: str) -> None:
+        return None
+
+    async with app.router.lifespan_context(app):
+        token = app.state.sessions.issue("alice")
+        headers = {"host": "portal.local", "origin": "https://portal.local"}
+        cookies = {cfg.effective_cookie_name: token}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://portal.local",
+            cookies=cookies,
+        ) as client:
+            pair_resp = await client.post("/api/me/companion/pair", headers=headers)
+            assert pair_resp.status_code == 200
+
+            launch_resp = await client.post("/api/me/container/launch", headers=headers)
+            assert launch_resp.status_code == 200
+
+            container = engine.containers_store["dsh-user-alice"]
+            comp_token = container.kwargs["environment"][COMPANION_TOKEN_ENV]
+            session = CompanionSession(
+                user_id="alice",
+                device_id=1,
+                platform="windows",
+                device_name="alice-win",
+                slots=frozenset({"fs", "browser"}),
+                send_text=_send,
+                close=_close,
+                connected_at=0.0,
+                last_seen_monotonic=0.0,
+            )
+            await app.state.companion.bridge.register(session)
+
+            async with _client_with_ip(app, container.ip_address) as internal_client:
+                rpc_task = asyncio.create_task(
+                    internal_client.post(
+                        "/internal/mcp/companion/alice/browser",
+                        headers={"Authorization": f"Bearer {comp_token}"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 77,
+                            "method": "tools/call",
+                            "params": {"name": "browser_navigate", "arguments": {"url": "http://intranet"}},
+                        },
+                    )
+                )
+                while not any(f.get("type") == "req" for f in sent_frames):
+                    await asyncio.sleep(0.01)
+
+                cancel_resp = await client.post(
+                    "/u/alice/api/session/cancel",
+                    headers=headers,
+                    json={"type": "client-request", "method": "session/cancel", "payload": {"args": {"sessionId": "s1"}}},
+                )
+                assert cancel_resp.status_code == 200
+                rpc_resp = await rpc_task
+                assert rpc_resp.status_code == 200
+                assert rpc_resp.json()["result"]["isError"] is True
+                assert COMPANION_STOP_GUIDANCE in rpc_resp.json()["result"]["content"][0]["text"]
+
+            assert any(f.get("type") == "stop" and f.get("reason") == "web_stop" for f in sent_frames)
+            assert ("POST", "/api/session/cancel") in upstream_calls
+
+            async with app.state.database.session_factory() as db_session:
+                rows = (
+                    await db_session.execute(
+                        select(AuditLog).where(AuditLog.action == "companion.web_stop")
+                    )
+                ).scalars().all()
+                assert len(rows) == 1
+    await proxy_client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 8. A slot the companion was not started with
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_slot_the_companion_does_not_offer_is_a_server_with_no_tools() -> None:
+    """DSH's MCP client gives up on a connection whose first ``tools/list`` fails.
+
+    The companion started with ``--no-browser`` (or an older build) while the gateway renders a
+    ``browser`` row: that row must answer as connected-with-no-tools, never as an error.
+    """
+    bridge = CompanionBridge()
+    sent: list[str] = []
+
+    async def _send(text: str) -> None:
+        sent.append(text)
+
+    async def _close(_code: int, _reason: str) -> None:
+        return None
+
+    await bridge.register(
+        CompanionSession(
+            user_id="alice",
+            device_id=1,
+            platform="windows",
+            device_name="",
+            slots=frozenset({"fs"}),
+            send_text=_send,
+            close=_close,
+            connected_at=0.0,
+            last_seen_monotonic=0.0,
+        )
+    )
+
+    listed, _ = await bridge.handle_rpc(
+        "alice", "browser", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    )
+    assert listed == {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}
+
+    called, _ = await bridge.handle_rpc(
+        "alice",
+        "browser",
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "browser_navigate", "arguments": {}},
+        },
+    )
+    assert called["result"]["isError"] is True
+    assert "没有启用这项能力" in called["result"]["content"][0]["text"]
+    assert "--no-browser" in called["result"]["content"][0]["text"]
+
+    # The slot the companion does offer is untouched: its requests still travel.
+    pinged, _ = await bridge.handle_rpc("alice", "browser", {"jsonrpc": "2.0", "method": "ping"})
+    assert pinged is None  # a notification has nothing to answer
+    await bridge.handle_rpc(
+        "alice", "fs", {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
+    )
+    assert len(sent) == 1 and '"slot": "fs"' in sent[0]
+    await bridge.aclose()

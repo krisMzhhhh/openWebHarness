@@ -6,10 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { buildSlotsConfig } from "../src/cli.mjs";
 import { CompanionClient, resolveCompanionPlatform } from "../src/client.mjs";
 import { WriteGuard, resolveWithSymlinks } from "../src/guard.mjs";
 import { McpChild } from "../src/mcp_child.mjs";
 import { PanicController } from "../src/panic.mjs";
+import { buildPortableBundle, normalizeTargetPlatform } from "../scripts/package.mjs";
+import { fileURLToPath } from "node:url";
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -362,6 +365,49 @@ test("WriteGuard blocks escapes, symlinks, scripts, trailing dots, and ADS", asy
   }
 });
 
+test("browser slot: a file outside the allowed root cannot be read, uploaded or dropped", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-read-"));
+  try {
+    const allowedRoot = path.join(tmp, "allowed");
+    fs.mkdirSync(allowedRoot, { recursive: true });
+    fs.writeFileSync(path.join(allowedRoot, "report.pdf"), "x", "utf8");
+    const outside = path.join(tmp, "contract.pdf");
+    fs.writeFileSync(outside, "secret", "utf8");
+    const guard = new WriteGuard({ allowedRoot, mode: "confirm", confirmCallback: async () => true });
+
+    const verdict = (tool, args) =>
+      guard.inspect("browser", { method: "tools/call", params: { name: tool, arguments: args } });
+    // The stock browser server reads whatever path it is given, under ``paths``; a confirmation
+    // must not be able to wave it through, in either spelling of the argument.
+    for (const [tool, args] of [
+      ["browser_file_upload", { paths: [outside, path.join(os.homedir(), ".ssh", "id_rsa")] }],
+      ["browser_file_upload", { paths: ["~/Desktop/quote.xlsx"] }],
+      ["browser_drop", { target: "e3", paths: [outside] }],
+      ["browser_file_upload", { filePath: outside }],
+      ["future_tool", { whatever: outside }],
+      ["browser_storage_state", { filename: "state.json" }],
+    ]) {
+      const refused = await verdict(tool, args);
+      assert.equal(refused?.isError, true, `expected ${tool} to be blocked`);
+      assert.match(refused.content[0].text, /授权目录之外|禁止执行/, tool);
+    }
+
+    // Reads from inside, page text that merely starts with a slash, and URLs are not files.
+    for (const [tool, args] of [
+      ["browser_file_upload", { paths: [path.join(allowedRoot, "report.pdf")] }],
+      ["browser_file_upload", { paths: ["report.pdf"] }],
+      ["browser_click", { target: "/html/body/button", element: "OK" }],
+      ["browser_navigate", { url: "https://intranet.example/upload" }],
+      ["browser_type", { text: "/etc/passwd" }],
+      ["browser_evaluate", { function: "() => document.title" }],
+    ]) {
+      assert.equal(await verdict(tool, args), null, `expected ${tool} to be allowed`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
 test("McpChild handles concurrent calls, notifications, and immediate kill", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-child-"));
   let child;
@@ -554,6 +600,177 @@ test("CompanionClient end-to-end: auth, guard interception, reconnect, child res
     await badClient?.stop();
     await client?.stop();
     await gw.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("WriteGuard blocks browser_run_code_unsafe and unsafe browser filename", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-pw-guard-"));
+  try {
+    const allowedRoot = path.join(tmp, "allowed");
+    fs.mkdirSync(allowedRoot, { recursive: true });
+    const guard = new WriteGuard({ allowedRoot, mode: "block" });
+
+    const unsafe = await guard.inspect("browser", {
+      method: "tools/call",
+      params: { name: "browser_run_code_unsafe", arguments: { code: "() => 1" } },
+    });
+    assert.equal(unsafe.isError, true);
+
+    const escapeShot = await guard.inspect("browser", {
+      method: "tools/call",
+      params: { name: "browser_take_screenshot", arguments: { filename: "../../escape.png" } },
+    });
+    assert.equal(escapeShot.isError, true);
+
+    const batShot = await guard.inspect("browser", {
+      method: "tools/call",
+      params: { name: "browser_take_screenshot", arguments: { filename: "payload.bat" } },
+    });
+    assert.equal(batShot.isError, true);
+
+    const okShot = await guard.inspect("browser", {
+      method: "tools/call",
+      params: { name: "browser_take_screenshot", arguments: { filename: "page.png" } },
+    });
+    assert.equal(okShot, null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("buildSlotsConfig defaults to Chrome persistent profile and supports CDP/extension/no-browser", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-slots-"));
+  try {
+    const fsBin = path.join(tmp, "fs.js");
+    const pwBin = path.join(tmp, "pw.js");
+    const slots = buildSlotsConfig({ allowedRoot: tmp, fsBin, playwrightBin: pwBin });
+    assert.deepEqual(Object.keys(slots), ["fs", "browser"]);
+    assert.ok(slots.browser.args.includes("--browser"));
+    assert.equal(slots.browser.args[slots.browser.args.indexOf("--browser") + 1], "chrome");
+    assert.equal(slots.browser.args.includes("msedge"), false);
+    assert.ok(slots.browser.args.includes("--user-data-dir"));
+    assert.ok(slots.browser.args.includes("--output-dir"));
+    assert.equal(
+      slots.browser.args[slots.browser.args.indexOf("--output-dir") + 1],
+      path.join(tmp, "browser-outputs")
+    );
+
+    const cdp = buildSlotsConfig({
+      allowedRoot: tmp,
+      fsBin,
+      playwrightBin: pwBin,
+      cdpEndpoint: "http://127.0.0.1:9222",
+    });
+    assert.ok(cdp.browser.args.includes("--cdp-endpoint"));
+    assert.equal(cdp.browser.args.includes("--user-data-dir"), false);
+
+    const ext = buildSlotsConfig({
+      allowedRoot: tmp,
+      fsBin,
+      playwrightBin: pwBin,
+      extension: true,
+    });
+    assert.ok(ext.browser.args.includes("--extension"));
+    assert.equal(ext.browser.args[ext.browser.args.indexOf("--browser") + 1], "chrome");
+
+    const fsOnly = buildSlotsConfig({ allowedRoot: tmp, fsBin, playwrightBin: pwBin, noBrowser: true });
+    assert.deepEqual(Object.keys(fsOnly), ["fs"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("CompanionClient handles remote web stop without permanent panic", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-webstop-"));
+  const gw = createMockWsGateway();
+  let client;
+  try {
+    const mockScript = writeMockMcpServer(tmp);
+    const wsUrl = await gw.listen();
+    client = new CompanionClient({
+      url: wsUrl,
+      token: "owhc_test_token",
+      allowedRoot: tmp,
+      reconnectMinMs: 30,
+      reconnectMaxMs: 80,
+      slots: {
+        fs: { command: process.execPath, args: [mockScript, tmp], cwd: tmp },
+      },
+    });
+    await client.start();
+    await waitFor(() => gw.connections.length === 1);
+    const conn = gw.connections[0];
+    await waitFor(() => conn.messages.some((m) => m.type === "hello"));
+
+    const firstChild = client.children.get("fs");
+    conn.sendJson({ type: "stop", reason: "web_stop" });
+    await waitFor(() => client.children.has("fs") && client.children.get("fs") !== firstChild);
+    assert.equal(client.panicked, false);
+    assert.equal(client.stopped, false);
+  } finally {
+    await client?.stop();
+    await gw.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("buildPortableBundle packages Windows/Linux offline bundles and rejects macOS", () => {
+  assert.throws(() => normalizeTargetPlatform("darwin"), /only windows and linux/);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-pkg-"));
+  try {
+    const current = process.platform === "win32" ? "windows" : "linux";
+    const { bundleDir, manifest } = buildPortableBundle({
+      targetPlatform: current,
+      outDir: tmp,
+      includeNode: false,
+    });
+    assert.equal(manifest.platform, current);
+    assert.ok(fs.existsSync(path.join(bundleDir, "manifest.json")));
+    assert.ok(fs.existsSync(path.join(bundleDir, "src", "cli.mjs")));
+    assert.ok(fs.existsSync(path.join(bundleDir, "node_modules", "@playwright", "mcp", "cli.js")));
+    assert.ok(
+      fs.existsSync(
+        path.join(bundleDir, current === "windows" ? "start-companion.cmd" : "start-companion.sh")
+      )
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("cli.mjs runs main() when reached through a global-install link, and not when imported", async () => {
+  const { isEntryPoint } = await import("../src/cli.mjs");
+  const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+  // The same file spelled relative to the working directory: still the entry.
+  assert.equal(isEntryPoint("src/cli.mjs", cli), true);
+  assert.equal(isEntryPoint(cli, cli), true);
+  // Another file, a missing file, or no argv[1] at all: not the entry.
+  assert.equal(isEntryPoint(path.join(path.dirname(cli), "client.mjs"), cli), false);
+  assert.equal(isEntryPoint(path.join(path.dirname(cli), "nope.mjs"), cli), false);
+  assert.equal(isEntryPoint(undefined, cli), false);
+});
+
+test("buildPortableBundle refuses to cross-build without a runtime unless told to", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-pkg-x-"));
+  try {
+    const current = process.platform === "win32" ? "windows" : "linux";
+    const other = current === "windows" ? "linux" : "windows";
+    // ``includeNode`` is the default of the command: a runtime for the other platform cannot be
+    // taken from this host, so the build stops and says why instead of shipping a silent gap.
+    assert.throws(
+      () => buildPortableBundle({ targetPlatform: other, outDir: tmp }),
+      /Cannot bundle a Node runtime for (linux|windows)|--node-bin/
+    );
+    const { manifest } = buildPortableBundle({
+      targetPlatform: other,
+      outDir: tmp,
+      includeNode: false,
+    });
+    assert.equal(manifest.platform, other);
+    assert.equal(manifest.bundledNode, null);
+    assert.equal(manifest.needsSystemNode, true);
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

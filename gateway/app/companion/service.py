@@ -176,5 +176,9 @@ class CompanionService:
 
         return (True, 200, "ok")
 
+    async def stop_active_tasks(self, user_id: str, *, reason: str = "web_stop") -> bool:
+        """Forward a web Stop action to ``user_id``'s connected companion."""
+        return await self._bridge.stop_user(user_id, reason=reason)
+
     async def aclose(self) -> None:
         await self._bridge.aclose()

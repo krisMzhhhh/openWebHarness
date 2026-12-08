@@ -135,8 +135,8 @@ class Settings(BaseSettings):
         ),
     )
     companion_slots: Annotated[tuple[str, ...], NoDecode] = Field(
-        default=("fs",),
-        description="Enabled local companion MCP slots (Layer 10a ships fs)",
+        default=("fs", "browser"),
+        description="Enabled local companion MCP slots (Layer 10a fs + 10b browser)",
     )
 
     # --- auth (layer 2) ---
