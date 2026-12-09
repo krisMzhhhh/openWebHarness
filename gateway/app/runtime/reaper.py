@@ -285,13 +285,13 @@ class Reaper:
             await self._tracker.adopt(user_id)
             report.adopted.append(user_id)
             return
-        if idle < self._idle_after or self._tracker.in_flight(user_id) > 0:
+        if idle < self._idle_after or self._tracker.active_requests(user_id) > 0:
             return
         endpoint = await self._runtime.get_endpoint(user_id)
         if endpoint is None:
             return  # it stopped on its own between listing and now
         idle = await self._tracker.idle_for(user_id)
-        if idle is None or idle < self._idle_after or self._tracker.in_flight(user_id) > 0:
+        if idle is None or idle < self._idle_after or self._tracker.active_requests(user_id) > 0:
             return
         verdict = await self._tracker.confirm_idle(user_id, endpoint)
         if not verdict.idle:
@@ -306,7 +306,7 @@ class Reaper:
             )
             return
         idle = await self._tracker.idle_for(user_id)
-        if idle is None or idle < self._idle_after or self._tracker.in_flight(user_id) > 0:
+        if idle is None or idle < self._idle_after or self._tracker.active_requests(user_id) > 0:
             return
         await self._runtime.stop(user_id)
         await self._tracker.stopped(user_id)

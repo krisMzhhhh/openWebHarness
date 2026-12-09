@@ -85,12 +85,16 @@ class WsProxy:
             return
 
         released = False
+        is_stream = False
 
         def _release_once() -> None:
             nonlocal released
             if not released:
                 released = True
-                self._state.release(user_id)
+                if is_stream:
+                    self._state.release_stream(user_id)
+                else:
+                    self._state.release(user_id)
 
         upstream: ClientConnection | None = None
         try:
@@ -169,6 +173,8 @@ class WsProxy:
 
             accepted_subprotocol = upstream.subprotocol
             await websocket.accept(subprotocol=accepted_subprotocol)
+            self._state.convert_to_stream(user_id)
+            is_stream = True
             await self._state.touch(user_id)
 
             client_disconnected = False

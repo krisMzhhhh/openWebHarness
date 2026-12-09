@@ -844,6 +844,34 @@ async def test_lru_skips_in_flight_changed_and_locked_candidates_without_deadloc
     assert engine.store["dsh-user-dave"].attrs["State"]["Status"] == "running"
 
 
+async def test_lru_evicts_idle_container_with_open_stream_but_skips_active_request(
+    tmp_path: Path, database: Database
+) -> None:
+    await database.migrate()
+    backend, engine, _tracker, store, _duration, _audit, clock = _build_lru_rig(
+        tmp_path, database, max_running=2
+    )
+    spec = _make_spec()
+
+    await backend.ensure_running("alice", role="default", spec=spec)
+    await store.touch("alice")
+    assert store.try_acquire("alice")  # blocking request keeps alice protected
+
+    clock.advance(minutes=5)
+    await backend.ensure_running("bob", role="default", spec=spec)
+    await store.touch("bob")
+    assert store.try_acquire("bob")
+    store.convert_to_stream("bob")  # open idle WS/SSE stream does not block LRU
+
+    clock.advance(minutes=35)
+    await backend.ensure_running("carol", role="default", spec=spec)
+
+    assert engine.store["dsh-user-alice"].attrs["State"]["Status"] == "running"
+    assert engine.store["dsh-user-bob"].attrs["State"]["Status"] == "exited"
+    assert engine.store["dsh-user-carol"].attrs["State"]["Status"] == "running"
+    assert backend.lru_evictions_total == 1
+
+
 # --- 4. Static MCP rows, per-user rendering, and preset_hash -----------------
 
 

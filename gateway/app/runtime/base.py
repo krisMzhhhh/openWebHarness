@@ -176,11 +176,27 @@ class StateStore(ABC):
 
     @abstractmethod
     def release(self, user_id: str) -> None:
-        """Return one in-flight slot. Synchronous on purpose — see the module docstring."""
+        """Return one blocking request slot. Synchronous on purpose — see the module docstring."""
+
+    @abstractmethod
+    def convert_to_stream(self, user_id: str) -> None:
+        """Move one slot from blocking requests to long-lived streams (no-op if none)."""
+
+    @abstractmethod
+    def release_stream(self, user_id: str) -> None:
+        """Return one long-lived stream slot. Synchronous on purpose — see the module docstring."""
+
+    @abstractmethod
+    def active_requests(self, user_id: str) -> int:
+        """Blocking (non-persistent) request slots currently held for ``user_id``."""
+
+    @abstractmethod
+    def open_streams(self, user_id: str) -> int:
+        """Persistent WebSocket / SSE stream slots currently held for ``user_id``."""
 
     @abstractmethod
     def in_flight(self, user_id: str) -> int:
-        """Slots currently held for ``user_id``."""
+        """Total concurrent slots (active requests + open streams) held for ``user_id``."""
 
 
 class InMemoryStateStore(StateStore):
@@ -198,6 +214,7 @@ class InMemoryStateStore(StateStore):
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._active: dict[str, datetime] = {}
         self._in_flight: dict[str, int] = {}
+        self._streams: dict[str, int] = {}
 
     async def touch(self, user_id: str) -> None:
         self._active[user_id] = self._clock()
@@ -209,10 +226,10 @@ class InMemoryStateStore(StateStore):
         self._active.pop(user_id, None)
 
     def try_acquire(self, user_id: str) -> bool:
-        used = self._in_flight.get(user_id, 0)
+        used = self._in_flight.get(user_id, 0) + self._streams.get(user_id, 0)
         if used >= self._limit:
             return False
-        self._in_flight[user_id] = used + 1
+        self._in_flight[user_id] = self._in_flight.get(user_id, 0) + 1
         return True
 
     def release(self, user_id: str) -> None:
@@ -224,8 +241,31 @@ class InMemoryStateStore(StateStore):
         else:
             self._in_flight[user_id] = used - 1
 
-    def in_flight(self, user_id: str) -> int:
+    def convert_to_stream(self, user_id: str) -> None:
+        used = self._in_flight.get(user_id, 0)
+        if used <= 0:
+            return
+        if used == 1:
+            self._in_flight.pop(user_id, None)
+        else:
+            self._in_flight[user_id] = used - 1
+        self._streams[user_id] = self._streams.get(user_id, 0) + 1
+
+    def release_stream(self, user_id: str) -> None:
+        used = self._streams.get(user_id, 0)
+        if used <= 1:
+            self._streams.pop(user_id, None)
+        else:
+            self._streams[user_id] = used - 1
+
+    def active_requests(self, user_id: str) -> int:
         return self._in_flight.get(user_id, 0)
+
+    def open_streams(self, user_id: str) -> int:
+        return self._streams.get(user_id, 0)
+
+    def in_flight(self, user_id: str) -> int:
+        return self._in_flight.get(user_id, 0) + self._streams.get(user_id, 0)
 
 
 class RuntimeBackend(ABC):

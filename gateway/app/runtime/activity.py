@@ -228,6 +228,12 @@ class ActivityTracker:
     def now(self) -> datetime:
         return self._clock()
 
+    def active_requests(self, user_id: str) -> int:
+        return self._store.active_requests(user_id)
+
+    def open_streams(self, user_id: str) -> int:
+        return self._store.open_streams(user_id)
+
     def in_flight(self, user_id: str) -> int:
         return self._store.in_flight(user_id)
 
@@ -252,7 +258,7 @@ class ActivityTracker:
     async def confirm_idle(self, user_id: str, endpoint: Endpoint) -> IdleVerdict:
         """Decide whether the container behind ``endpoint`` may sleep now."""
         before = await self._store.last_active(user_id)
-        if self._store.in_flight(user_id) > 0:
+        if self._store.active_requests(user_id) > 0:
             return IdleVerdict.IN_FLIGHT
         verdict = await self._probe.probe(user_id, endpoint)
         self._probes += 1
@@ -263,7 +269,10 @@ class ActivityTracker:
             self._unknown += 1
         # The probe may have taken seconds. A request that arrived meanwhile
         # makes the answer stale, so the clock and the slots decide again.
-        if await self._store.last_active(user_id) != before or self._store.in_flight(user_id) > 0:
+        if (
+            await self._store.last_active(user_id) != before
+            or self._store.active_requests(user_id) > 0
+        ):
             return IdleVerdict.CHANGED
         if verdict is True:
             return IdleVerdict.IDLE

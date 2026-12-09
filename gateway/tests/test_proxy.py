@@ -788,9 +788,13 @@ async def test_sse_keepalive_and_slot_release_on_completion_and_cancel(
                     assert resp2.status_code == 200
                     assert await anext(resp2.aiter_bytes()) == SSE_KEEPALIVE_FRAME
                     assert store.in_flight("alice") == 1
+                    assert store.open_streams("alice") == 1
+                    assert store.active_requests("alice") == 0
                 async with asyncio.timeout(2):
                     while store.in_flight("alice") or not upstream_closed.is_set():
                         await asyncio.sleep(0.01)
+                assert store.open_streams("alice") == 0
+                assert store.active_requests("alice") == 0
         finally:
             server.should_exit = True
             await serving
@@ -964,10 +968,14 @@ def test_ws_dual_authority_no_origin_401_retry_and_disconnect_cleanup(
             sock.send_text("hello")
             assert sock.receive_text() == "echo:hello"
             assert store.in_flight("alice") == 1
+            assert store.open_streams("alice") == 1
+            assert store.active_requests("alice") == 0
 
         # Abrupt / normal disconnect releases slot and closes upstream WS immediately.
         assert upstream.ws_closed_events[-1].wait(timeout=2)
         assert store.in_flight("alice") == 0
+        assert store.open_streams("alice") == 0
+        assert store.active_requests("alice") == 0
 
         ws_req = upstream.ws_requests[-1]
         assert ws_req.path == "/api/remote.mux??mux=1"
@@ -1555,3 +1563,86 @@ async def test_idempotent_get_retries_once_on_stale_pool_connection_but_post_doe
     finally:
         await proxy_client.aclose()
         await db.dispose()
+
+
+def test_passive_ws_and_sse_reconnects_do_not_wake_sleeping_container_and_streams_share_cap(
+    tmp_path: Path, upstream: UpstreamHarness
+) -> None:
+    endpoint = Endpoint("127.0.0.1", upstream.ws_port)
+    runtime = FakeRuntime(endpoint)
+    runtime.logs["alice"] = f"dsh web: http://127.0.0.1:{upstream.ws_port}/?token=ws-sleep\n"
+
+    async def ws_echo(ws: ServerConnection) -> None:
+        async for msg in ws:
+            await ws.send(msg)
+
+    upstream.ws_handler = ws_echo
+
+    def http_handler(req: RecordedHttpRequest, writer: asyncio.StreamWriter) -> bool:
+        if req.raw_target.startswith("/?token="):
+            _write_http_response(
+                writer,
+                303,
+                "See Other",
+                [("Set-Cookie", "dsh-auth-sid=ok; Path=/")],
+                b"",
+            )
+            return True
+        _write_http_response(writer, 200, "OK", [("Content-Type", "text/plain")], b"awake")
+        return True
+
+    upstream.http_handler = http_handler
+
+    store = InMemoryStateStore(in_flight_limit=1)
+    app = create_app(
+        _settings(tmp_path),
+        docker_ping=FakeRuntime().ping,
+        auth=FakeAuth(),
+        runtime=runtime,
+        state_store=store,
+        preset_injector=FakeInjector(),
+    )
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/login",
+                json={"username": "alice", "password": "secret"},
+                headers=ORIGIN,
+            ).status_code
+            == 200
+        )
+
+        # Sleeping container: passive WS & EventSource reconnects must get 503 without waking.
+        with pytest.raises(WebSocketDenialResponse) as denied:
+            with client.websocket_connect("/u/alice/api/remote.mux", headers=ORIGIN):
+                pass
+        assert denied.value.status_code == 503
+        assert runtime.ensure_calls == []
+
+        sse_resp = client.get(
+            "/u/alice/events",
+            headers={"accept": "text/event-stream"},
+        )
+        assert sse_resp.status_code == 503
+        assert runtime.ensure_calls == []
+
+        # Normal HTTP visit wakes/launches the container, switching HTTP endpoint for test.
+        runtime.endpoint = Endpoint("127.0.0.1", upstream.http_port)
+        awake = client.get("/u/alice/ping")
+        assert awake.status_code == 200
+        assert awake.text == "awake"
+        assert runtime.ensure_calls == ["alice"]
+
+        # Open WS stream consumes the 1-slot cap even though active_requests == 0.
+        runtime.running["alice"] = Endpoint("127.0.0.1", upstream.ws_port)
+        with client.websocket_connect("/u/alice/api/remote.mux", headers=ORIGIN) as sock:
+            sock.send_text("hi")
+            assert sock.receive_text() == "hi"
+            assert store.open_streams("alice") == 1
+            assert store.active_requests("alice") == 0
+            assert store.in_flight("alice") == 1
+
+            capped = client.get("/u/alice/ping")
+            assert capped.status_code == 503
+        assert store.in_flight("alice") == 0
+        assert store.open_streams("alice") == 0

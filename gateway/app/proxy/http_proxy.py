@@ -416,6 +416,7 @@ class HttpProxy:
                     response_headers=response_headers,
                     content_encoding=content_encoding,
                 )
+                self._state.convert_to_stream(user_id)
             else:
                 response = self._build_standard_response(
                     method=request.method,
@@ -701,7 +702,7 @@ class HttpProxy:
             _sse_stream(),
             status_code=upstream_resp.status_code,
             raw_headers=headers,
-            on_release=lambda: self._state.release(user_id),
+            on_release=lambda: self._state.release_stream(user_id),
             on_close=_close_sse,
         )
 

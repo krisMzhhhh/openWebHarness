@@ -21,7 +21,7 @@ code_paths:
   - gateway/app/proxy/ws_proxy.py
   - gateway/tests/test_reaper_live.py
   - scripts/verify_v2_contracts.py
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # DSH 协议与代理契约
@@ -48,7 +48,7 @@ updated: 2026-12-08
 4. **JSON 接口必须带 `Content-Type: application/json`**：`POST /api/session/list` 缺省该头时，已激活的容器返回 `415`；未激活时先返回 `401`（鉴权先于请求体校验）`[实测值]`（2026-12-05）。网关的探测请求自己带头；浏览器经代理的请求原样透传。
 
 ## 4. SSE 保活与防误杀忙闲探测
-- **SSE 流式保活**：读超时设 `read=None`；对无 `Content-Length` 的 `text/event-stream` 走上限 `64` 块 `[上游锁定值]` 的有界队列，每 `15` 秒 `[上游锁定值]` 补发 `: keepalive\n\n` 注释帧。
+- **SSE 流式保活**：读超时设 `read=None`；对无 `Content-Length` 的 `text/event-stream` 走上限 `64` 块 `[上游锁定值]` 的有界队列，每 `15` 秒 `[上游锁定值]` 补发 `: keepalive\n\n` 注释帧。页面里唯一的 SSE 是热更新插件 `client-hmr` 用 `fetch` 发起的 `GET /plugins/events`（`Accept: text/event-stream`），拿到非 `200` 后只记一条错误、不再自动重试 `[上游锁定值]`；流被切断后页面会重新请求（本机实测切断后 `3` 秒重请求、收到 `503`，之后 `5` 分钟内没有再请求 `[实测值]`，2026-12-09，Windows / Docker Desktop）。容器被停而这条流还开着时，网关日志会多一条带堆栈的 `unhandled request error … exc=RuntimeError` `[实测值]`（同日，容器重启与空闲休眠时各观察到一次）。
 - **防误杀探测 `POST /api/session/list`**：空闲休眠前必须发送 RPC 载荷 `{"type":"client-request","rpcId":"openharness-probe","method":"session/list","payload":{"args":{"_request":{}}}}`。2026-12-04 实测确认省略 `_request` 仍返 HTTP `200`，但包络内 `result.ok: false` 报 `gateway/arguments-invalid: missing "_request"` `[实测值]`，详见 [[PIT-011-session-list缺request仍返200]]。
   - **判定（Fail-Closed）**：`result.ok` 严格为 `true`、`value.items` 为列表、且每个会话的 `running` 都是布尔值，才算读到了答案。任一 `running: true` 为「忙」；其余一切（超时、报错、非 `200`、结构不认识）都是「未知」。忙与未知一律跳过本轮休眠。实现是 `gateway/app/runtime/activity.py` 的 `parse_session_list`。
   - **探测通道没有浏览器 `Host`**：与 WS 通道一致，用容器拨号地址作 `Host` 握手并请求，`X-Forwarded-Proto` 取网关对外 scheme（`PUBLIC_ORIGIN` → `COOKIE_SECURE` → `http`）。`docker_network` 模式下拨号地址就是容器名 `dsh-user-<uid>:3080`，已在 Docker 网络内用网关自身的 `SessionProbe` + `HandshakeManager` 实测返回空闲，约 `0.04` 秒 `[实测值]`（2026-12-05，Docker Desktop / Windows）。各 `Host` / `X-Forwarded-*` 组合下该接口均未被 Host 白名单拦截 `[实测值]`。
@@ -61,6 +61,7 @@ updated: 2026-12-08
 - **一元接口**：`POST /api/<method>`，请求 `{"type":"client-request","rpcId":…,"method":…,"payload":{"args":{…}}}`，应答 `{"type":"server-response","rpcId":…,"result":{"ok":true,"value":…}}` 或 `{"ok":false,"error":{code,message,details}}`——与 `session/list` 同一种包络，判定一律先看 `result.ok`。参数形状不合是 `gateway/arguments-invalid`：`session/list` 必须带 `_request`，`settings/describe` 则不能带。
 - **流式接口**：一条 WS 上多路复用。客户端帧 `open{streamId,endpoint,payload{args}}` / `item{streamId,value}` / `end{streamId}` / `cancel{streamId}`；服务端帧 `item{streamId,value}` / `error{streamId,error}` / `end{streamId}`。
 - **心跳**：服务端每 `2` 秒发一个 ping，连续 `2` 个周期收不到 pong 就断开（实测约 `5` 秒）；正常回 pong 的连接空闲多久都在。网关转发这条 WS 时，要保证 pong 在 `2` 个周期内回到 DSH（透传或代答都行）。
+- **客户端一直重连**：页面断线后由 `ConnectionController` 自动重开 WS 并重开 `$events`，退避上限依次为 `500 ms`、`1`、`2`、`4`、`8`、`10` 秒并带 `50%~100%` 抖动，到 `10` 秒档后一直重试到恢复为止，页面的手动「重连」也只做这一件事 `[上游锁定值]`（镜像内 `dsh-client-connection` 包的 README）；本机实测相邻 `7` 次重连的 `6` 个间隔为 `1`、`1`、`4`、`5`、`6`、`5` 秒 `[实测值]`（2026-12-09，Windows / Docker Desktop）。所以经网关的 WS 重连不能唤醒已休眠的容器，规则见 [[单Worker防阻塞与背压铁律]] §4。
 - **协议围栏**：同一 `streamId` 重复 `open` → 整条 socket 以 `1008` 关闭；`end` 之后再发该流的 `item` → `gateway/protocol`（`Remote stream uplink item after end`），只废这一条流。
 - **终端控制器**（`terminal/*`；会话在线路上的字段名是 `agentId`）：`environment` → `{cwd: /home/node/.dsh/workspace, maxInputBytes: 65536, maxBufferedBytes: 2097152, maxCols: 500, maxRows: 200, scrollback: 1000}`；shell 为 `/bin/bash -i`；`create` 幂等；每会话最多 `8` 个，第 `9` 个 → `terminal/limit-reached {limit: 8}`；终端以容器用户 `uid 1000` 运行，无沙箱、无审批。归属校验：未知会话 → `session/not-found`；跨会话改名或附着 → `terminal/unavailable`；非法 id → `gateway/internal`；已关闭的 id 不能再附着或重建。
 - **附着流**：首帧 `{type: snapshot, sequence, screen, info, writable: true, inputWindow}`；上行 `{type: write | resize, sequence, …}` 回 `{type: ack, sequence}`；输出 `{type: output, data}`；关闭后先收 `{type: state, …, writable: false}` 再收 `end`。

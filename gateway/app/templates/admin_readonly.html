@@ -205,7 +205,9 @@
               STATE[item.state] || item.state,
               time(item.last_active),
               duration(item.idle_seconds),
-              String(item.in_flight),
+              item.open_streams > 0
+                ? (item.active_requests ?? 0) + "（长连接 " + item.open_streams + "）"
+                : String(item.active_requests ?? item.in_flight),
               probe ? (PROBE[probe.verdict] || probe.verdict) + " · " + time(probe.at) : "—",
               time(item.created_at),
               time(item.finished_at)

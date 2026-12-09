@@ -194,6 +194,8 @@ async def overview(request: Request) -> Response:
                 "last_active": _iso(last_active),
                 "idle_seconds": int(idle.total_seconds()) if idle is not None else None,
                 "in_flight": tracker.in_flight(container.user_id),
+                "active_requests": tracker.active_requests(container.user_id),
+                "open_streams": tracker.open_streams(container.user_id),
                 "current_run_started_at": (
                     _iso(stats.current_run_started_at) if stats is not None else None
                 ),

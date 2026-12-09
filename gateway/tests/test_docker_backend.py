@@ -1530,6 +1530,33 @@ def test_in_flight_slots_are_bounded_per_user_and_safe_in_finally() -> None:
     assert MAX_IN_FLIGHT_PER_USER == 32
 
 
+def test_stream_slots_split_from_active_requests_and_share_cap() -> None:
+    store = InMemoryStateStore(in_flight_limit=2)
+    assert store.try_acquire("alice")
+    assert store.active_requests("alice") == 1
+    assert store.open_streams("alice") == 0
+    assert store.in_flight("alice") == 1
+
+    store.convert_to_stream("alice")
+    assert store.active_requests("alice") == 0
+    assert store.open_streams("alice") == 1
+    assert store.in_flight("alice") == 1
+
+    assert store.try_acquire("alice")
+    assert store.active_requests("alice") == 1
+    assert store.open_streams("alice") == 1
+    assert store.in_flight("alice") == 2
+    assert not store.try_acquire("alice")  # combined active + stream hits limit=2
+
+    store.release("alice")
+    store.release_stream("alice")
+    store.release_stream("alice")  # extra release_stream never goes negative
+    store.convert_to_stream("alice")  # no-op when active_requests == 0
+    assert store.active_requests("alice") == 0
+    assert store.open_streams("alice") == 0
+    assert store.in_flight("alice") == 0
+
+
 def test_names_and_endpoint_encoding() -> None:
     assert container_name("alice") == "dsh-user-alice"
     assert volume_name("alice") == "dsh-home-alice"

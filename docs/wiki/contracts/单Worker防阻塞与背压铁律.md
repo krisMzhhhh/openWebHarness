@@ -20,7 +20,7 @@ code_paths:
   - gateway/app/proxy/http_proxy.py
   - gateway/app/proxy/ws_proxy.py
   - deploy/nginx/dsh-portal.conf
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # 单 Worker 防阻塞与背压铁律
@@ -40,16 +40,18 @@ updated: 2026-12-08
 - **必须三层对齐**：Nginx `client_max_body_size 300m` → 网关 `.env` / `config.py` 中 `MAX_BODY_MB=300` → DSH 上限 `300 MiB`。否则大上传会被网关先于 Nginx 截断返回 `413`（见 [[PIT-001-上游已知高危暗坑汇总]]）。
 
 ## 3. WebSocket 与流式响应背压规范
-- **有界限制**：WS 单帧上限 `16 MiB` `[上游锁定值]`；单用户并发在途请求上限 `32` `[上游锁定值]`（超限 HTTP 返 `503 + Retry-After`，WS 关闭 `1011`）。
+- **有界限制**：WS 单帧上限 `16 MiB` `[上游锁定值]`；单用户并发在途槽位上限 `32` `[上游锁定值]`（由阻塞请求 `active_requests` 与常驻长连接 `open_streams` 共用总上限，超限 HTTP 返 `503 + Retry-After`，WS 关闭 `1011`）。
 - **断连即时清理**：WS 双向转发用 `asyncio.wait(..., return_when=FIRST_COMPLETED)`，任一端断开立刻取消对端任务并关闭上游连接。
-- **无 `await` 原子释放槽位**：`finally` 块中扣减 `in_flight` 计数器必须为纯内存同步操作（不 `await` 锁），防止 `CancelledError` 中断导致槽位永久泄漏、容器永远无法被回收。
+- **无 `await` 原子释放槽位**：`finally` 块中扣减 `active_requests` / `open_streams` 计数器必须为纯内存同步操作（不 `await` 锁），防止 `CancelledError` 中断导致槽位永久泄漏、容器永远无法被回收；SSE 响应返回前与 WS `accept()` 后须无 `await` 原地调用 `convert_to_stream` 转换槽位归属。
 - **客户端静默断连**：读请求体阶段客户端断开返回 `499`，不刷错误堆栈；关闭 Uvicorn 访问日志（`--no-access-log` `[规划配置值]`）。
 - **关闭等待必须有界**：uvicorn 默认没有优雅关闭上限，没收尾的连接会让关闭一直等下去，应用的 lifespan 清理排在它后面、不会执行。Windows 上还有一层：对端「`FIN` 紧跟 `RST`」时，标准库在关闭回调里抛 `ConnectionResetError` 并漏掉一次连接分离，`wait_closed()` 永不返回 `[实测值]`（2026-12-06，见 [[PIT-019-uvicorn关闭挂死]]）。真机测试里的 `await serve_task` 必须包 `asyncio.timeout(...)`；生产部署给 uvicorn 配 `--timeout-graceful-shutdown`，并让 Compose 的 `stop_grace_period` 大于它 `[规划配置值]` `[待实测]`。
 
 ## 4. 活跃时钟与后台回收（第 7 层）
-- **打点即活跃**：HTTP 每个响应块、WS 双向每条消息都会 `StateStore.touch`。**冷启动与用户重启在持有在途槽位之前先打点**：`ensure_user_endpoint` 在创建启动任务之前，`/api/me/container/restart` 在 `stop` 之前。启动阶段还没有槽位，不打点的话回收器会把「正在被唤醒」的容器当成空闲。
-- **探测后复核**：`session/list` 返回之后再校验一次「活跃时间没变，且在途为 0」。探测最长 `5` 秒 `[规划配置值]`，这期间到达的请求会让结论作废。
-- **停止期间就绪门控**：`DockerBackend.stop` 进行中，`get_ready_endpoint` 直接返回未就绪，不查引擎。此时到达的请求转入启动路径，按用户锁排在这次停止之后，而不是被代理进一个即将退出的容器。
+- **打点即活跃**：HTTP 每个响应块、SSE 真实数据块、WS 双向每条消息都会 `StateStore.touch`（SSE 仅保活注释帧 `: keepalive\n\n` 与 WS 协议层 `ping/pong` 不刷新活跃时间）。**冷启动与用户重启在持有在途槽位之前先打点**：`ensure_user_endpoint` 在创建启动任务之前，`/api/me/container/restart` 在 `stop` 之前。启动阶段还没有槽位，不打点的话回收器会把「正在被唤醒」的容器当成空闲。
+- **长连接与阻塞请求分账**：已建连的 WS 与 SSE 长连接转为 `open_streams`，与阻塞请求 `active_requests` 共用单用户并发上限，但不算「在途」：只有 `active_requests > 0` 会让 `Reaper` 跳过本轮休眠、让满载 LRU 跳过该容器，闲置长连接两处都不拦。
+- **重连不唤醒**：`/u/<user>/` 下的 WS 一律只查 `get_ready_endpoint`，`GET` 且 `Accept` 只有 `text/event-stream` 的请求同样只查就绪端点；容器不在运行或未就绪时直接答 `503`，不触发启动。页面会一直重连（见 [[DSH协议与代理契约]] §5），重连若能唤醒，休眠就守不住。代价是回到已休眠的标签页后，只能靠普通请求或重新加载页面唤醒；页面能否自行恢复 `[待实测]`。
+- **探测后复核**：`session/list` 返回之后再校验一次「活跃时间没变，且 `active_requests` 为 0」。探测最长 `5` 秒 `[规划配置值]`，这期间到达的请求会让结论作废。
+- **停止期间就绪门控**：`DockerBackend.stop` 进行中，`get_ready_endpoint` 直接返回未就绪，不查引擎。此时到达的普通 HTTP 请求转入启动路径，按用户锁排在这次停止之后，而不是被代理进一个即将退出的容器；WS 与 SSE 请求按「重连不唤醒」直接答未就绪。
 - **同一把时钟**：`ActivityTracker.now()` 必须与 `StateStore` 打点用的时钟同源，生产环境都是 UTC 当前时间。通过 `create_app(activity=...)` 注入时尤其要注意，否则空闲时长会算错。
 - **后台循环可见性**：`Reaper.run` 自身崩溃时以 ERROR 记录，并在只读视图的 `reaper.error` 里显示异常类型名，不会静默退出。巡检、对账、审计裁剪各自吞掉自身异常，一次失败不结束循环。日志里 `BackendError` 带消息，其余异常只记类型名。
 - **单 Worker 约束不变**：活跃时钟、在途槽位、握手缓存都是进程内状态。网关重启后由 `Reaper.reconcile()` 把存量运行中的容器以「重启时刻」为起点纳入时钟，给足一个完整的空闲窗口，而不是凭空判断。给多副本留口子的仍是 `StateStore` 抽象。

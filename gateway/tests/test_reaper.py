@@ -914,6 +914,50 @@ async def test_an_open_request_keeps_the_container_alive_without_asking_dsh(make
     assert h.calls("stop") == []
 
 
+async def test_an_open_idle_stream_allows_probe_and_stop(make: Make) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    h.clock.advance(minutes=31)
+    assert h.store.try_acquire("alice")
+    h.store.convert_to_stream("alice")
+    assert h.store.active_requests("alice") == 0
+    assert h.store.open_streams("alice") == 1
+    assert await h.reaper.sweep() == SweepReport(stopped=["alice"])
+    assert len(h.dsh.requests) == 1
+    assert h.calls("stop") == ["alice"]
+
+
+async def test_an_open_stream_still_respects_busy_session_list(make: Make) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    h.clock.advance(minutes=31)
+    assert h.store.try_acquire("alice")
+    h.store.convert_to_stream("alice")
+    h.dsh.answer = lambda _request: httpx.Response(200, json=envelope(running=True))
+    assert await h.reaper.sweep() == SweepReport(skipped=1)
+    assert h.calls("stop") == []
+
+
+async def test_an_open_stream_still_respects_mid_probe_activity(make: Make) -> None:
+    h = make()
+    h.runtime.add("alice")
+    await h.store.touch("alice")
+    h.clock.advance(minutes=31)
+    assert h.store.try_acquire("alice")
+    h.store.convert_to_stream("alice")
+
+    async def activity_lands(_request: httpx.Request) -> httpx.Response:
+        h.clock.advance(seconds=1)
+        await h.store.touch("alice")
+        return httpx.Response(200, json=envelope())
+
+    h.dsh.answer = activity_lands
+    assert await h.reaper.sweep() == SweepReport(skipped=1)
+    assert h.calls("stop") == []
+
+
 async def test_a_request_racing_the_probe_keeps_the_container_alive(make: Make) -> None:
     h = make()
     h.runtime.add("alice")
@@ -1391,6 +1435,8 @@ async def test_overview_reports_containers_activity_and_reaper_counters(apps: Ap
         assert alice["last_active"] == START.isoformat()
         assert alice["idle_seconds"] == 31 * 60
         assert alice["in_flight"] == 0
+        assert alice["active_requests"] == 0
+        assert alice["open_streams"] == 0
         assert alice["container_id"] == "alicealiceal"
         assert alice["last_probe"]["verdict"] == "busy"
         assert alice["last_probe"]["at"] == h.clock.now().isoformat()

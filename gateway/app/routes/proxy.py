@@ -38,6 +38,19 @@ def _error_or_json(request: Request, status_code: int, title: str, detail: str) 
     return JSONResponse({"detail": detail}, status_code=status_code, headers=_NO_STORE)
 
 
+def _is_passive_sse_reconnect(request: Request) -> bool:
+    """True for browser ``EventSource`` reconnects (``GET`` with ``Accept: text/event-stream``)."""
+    if request.method.upper() != "GET":
+        return False
+    accept = request.headers.get("accept", "")
+    media_types = {
+        part.split(";", 1)[0].strip().lower()
+        for part in accept.split(",")
+        if part.split(";", 1)[0].strip()
+    }
+    return media_types == {"text/event-stream"}
+
+
 @router.api_route("/u/{user}", methods=_HTTP_METHODS)
 async def proxy_prefix_redirect(user: str, request: Request) -> Response:
     max_len = request.app.state.settings.max_user_len
@@ -80,11 +93,24 @@ async def proxy_http(user: str, path: str, request: Request) -> Response:
             request, 503, "服务暂不可用", "运行时后端未就绪，请稍后重试。"
         )
 
-    try:
-        endpoint = await ensure_user_endpoint(request.app, identity)
-    except (BackendError, PresetLoadError) as exc:
-        status_code, title, message = map_launch_error(exc)
-        return _error_or_json(request, status_code, title, message)
+    if _is_passive_sse_reconnect(request):
+        try:
+            endpoint = await runtime.get_ready_endpoint(identity.user_id)
+        except BackendError as exc:
+            status_code, title, message = map_launch_error(exc)
+            return _error_or_json(request, status_code, title, message)
+        if endpoint is None:
+            return JSONResponse(
+                {"detail": "workspace is sleeping"},
+                status_code=503,
+                headers=_NO_STORE,
+            )
+    else:
+        try:
+            endpoint = await ensure_user_endpoint(request.app, identity)
+        except (BackendError, PresetLoadError) as exc:
+            status_code, title, message = map_launch_error(exc)
+            return _error_or_json(request, status_code, title, message)
 
     if request.method.upper() == "POST" and path.lstrip("/") == "api/session/cancel":
         companion = getattr(request.app.state, "companion", None)
@@ -137,11 +163,16 @@ async def proxy_websocket(user: str, path: str, websocket: WebSocket) -> None:
         return
 
     try:
-        endpoint = await ensure_user_endpoint(websocket.app, identity)
-    except (BackendError, PresetLoadError) as exc:
+        endpoint = await runtime.get_ready_endpoint(identity.user_id)
+    except BackendError as exc:
         status_code, _title, message = map_launch_error(exc)
         await websocket.send_denial_response(
             JSONResponse({"detail": message}, status_code=status_code)
+        )
+        return
+    if endpoint is None:
+        await websocket.send_denial_response(
+            JSONResponse({"detail": "workspace is sleeping"}, status_code=503)
         )
         return
 

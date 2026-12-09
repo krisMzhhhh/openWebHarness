@@ -718,7 +718,7 @@ class DockerBackend(RuntimeBackend):
             if running_count < limit:
                 break
             if (
-                tracker.in_flight(uid) > 0
+                tracker.active_requests(uid) > 0
                 or uid in self._launches
                 or uid in self._stopping
                 or self._lock(uid).locked()
@@ -742,7 +742,7 @@ class DockerBackend(RuntimeBackend):
                 )
                 continue
 
-            if await tracker.last_active(uid) != before or tracker.in_flight(uid) > 0:
+            if await tracker.last_active(uid) != before or tracker.active_requests(uid) > 0:
                 continue
 
             # Deadlock-free non-blocking per-user lock acquisition: no awaits
@@ -755,7 +755,7 @@ class DockerBackend(RuntimeBackend):
                 self._stopping[uid] = self._stopping.get(uid, 0) + 1
                 try:
                     self.invalidate_ready(uid)
-                    if await tracker.last_active(uid) != before or tracker.in_flight(uid) > 0:
+                    if await tracker.last_active(uid) != before or tracker.active_requests(uid) > 0:
                         continue
                     name = container_name(uid)
                     attrs = await self._inspect(name)
