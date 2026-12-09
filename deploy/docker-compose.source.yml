@@ -1,0 +1,14 @@
+# Development-only override: run the gateway from the working tree instead of
+# the copy baked into the image, so a code edit needs only a restart:
+#
+#   docker compose -f docker-compose.dev.yml -f docker-compose.source.yml up -d gateway
+#   docker compose -f docker-compose.dev.yml -f docker-compose.source.yml restart gateway
+#
+# Never pass this file on a server: a deployment runs the code inside its image.
+services:
+  gateway:
+    working_dir: /src
+    environment:
+      PYTHONPATH: /src
+    volumes:
+      - ../gateway:/src:ro
