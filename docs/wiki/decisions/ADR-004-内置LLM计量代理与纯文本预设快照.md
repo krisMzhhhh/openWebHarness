@@ -12,10 +12,11 @@ code_paths:
   - gateway/app/presets/injector.py
   - gateway/app/presets/schemas.py
   - gateway/app/runtime/docker_backend.py
+  - gateway/app/llm_proxy/service.py
   - docker/dsh/entrypoint.sh
   - docker/gateway/Dockerfile
   - scripts/verify_v2_contracts.py
-updated: 2026-12-06
+updated: 2026-12-09
 ---
 
 # ADR-004：网关内置 LLM 流式计量代理与纯文本预设快照
@@ -25,8 +26,8 @@ updated: 2026-12-06
 - **决策**：规划在网关新增 `gateway/app/llm_proxy/`（路由 `/internal/llm/v1/...`），统一承接所有员工容器与 `/t/<role>/` 模板容器的 `openai-completions` 流量：
   1. **每容器虚拟子 Token，网关重启后仍可校验**：令牌经环境变量进容器，而环境变量在建壳时就固定了——同一个壳休眠再唤醒、网关重启之后，容器里仍是建壳时那一个值 `[实测值]`（`gateway/app/runtime/docker_backend.py` 的 `_container_env` 只在 `containers.create` 之前调用）。所以令牌不能是只存在于网关内存的随机数：规划由网关密钥对 `(user_id, role, source_type, 建壳标识)` 做 HMAC 派生，热路径鉴权零 SQLite 查询，网关重启、容器休眠唤醒都不用换壳，删壳或轮换密钥后旧值自然失效；真实上游模型 Key 仅驻留网关进程内存，永不写入容器环境；
   2. **切换时强制轮换一期旧子 Key**：一期曾将真实受限子 Key 注入容器环境，老用户个人卷可能留存记录；上线二期计量前必须在模型网关侧吊销轮换旧 Key，防止直连绕过配额；
-  3. **字节级原样透传、只读不改流**：2026-12-06 实测（[[phase2_precheck_contracts]] P2-5）`[实测值]`：DSH 每次请求都自带 `stream: true` 与 `stream_options.include_usage: true`，从不发非流式请求，网关不需要补这个字段；旁路代理逐字转发、只在流尾读 `usage`，DSH 自己记下的用量与直连时逐字相同。两边的数要对齐着看：上游给 `prompt_tokens: 1234`（其中 `cached_tokens: 100`），DSH 记成 `inputTokens: 1134` 加 `cacheReadTokens: 100`，总数都是 `1290`——网关账本存上游原始值，缓存命中单列。每一轮对话另有一次不带工具的辅助请求（生成会话标题），同样经过网关，同样要入账。
-  4. **性能与重启优雅排水**：单 Worker Python 3.12 + `uvloop` 实测转发吞吐达 `11,900~13,400` 帧/秒 `[实测值]`（见 [[ADR-001-技术栈选Python与Nginx必选]]），数十人并发流式生成余量充裕。排水发生在 lifespan 之前：uvicorn 收到 `SIGTERM` 后先等在途连接自然结束，上限是 `--timeout-graceful-shutdown`，到点就把未完成的请求任务全部取消，然后才进入应用的 lifespan 停机 `[实测值]`（uvicorn `0.55.0` 的 `Server.shutdown`）。所以排水窗口就是这一个参数：规划从镜像里的 `10` 秒 `[实测值]` 调到 `15` 秒 `[规划配置值]`；lifespan 里只落完已结束轮次的用量、停回收器、关运行时，自限 `3` 秒 `[规划配置值]`；两者加余量须小于 `stop_grace_period: 20s` `[规划配置值]`。到点被取消的流拿不到流尾 `usage`，这部分消耗不入账。
+  3. **字节级原样透传、只读不改流**：2026-12-06 实测（[[phase2_precheck_contracts]] P2-5）`[实测值]`：DSH 每次请求都自带 `stream: true` 与 `stream_options.include_usage: true`，从不发非流式请求，网关不需要补这个字段；旁路代理逐字转发、只在流尾读 `usage`，DSH 自己记下的用量与直连时逐字相同。两边的数要对齐着看：上游给 `prompt_tokens: 1234`（其中 `cached_tokens: 100`），DSH 记成 `inputTokens: 1134` 加 `cacheReadTokens: 100`，总数都是 `1290`——网关账本存上游原始值，缓存命中单列。每一轮对话另有一次不带工具的辅助请求（生成会话标题），同样经过网关，同样要入账。对 DSH 之外的客户端，`include_usage` 缺失或被显式写成 `false` 时由网关补成 `true`（2026-12-09 复审补：否则流读完了也不带用量，账本毫无痕迹）；拿不到用量的请求怎么记账，见 [[11-内置LLM计量与配额治理层]] §2 第 2 条。
+  4. **性能与重启优雅排水**：单 Worker Python 3.12 + `uvloop` 实测转发吞吐达 `11,900~13,400` 帧/秒 `[实测值]`（见 [[ADR-001-技术栈选Python与Nginx必选]]），数十人并发流式生成余量充裕。排水发生在 lifespan 之前：uvicorn 收到 `SIGTERM` 后先等在途连接自然结束，上限是 `--timeout-graceful-shutdown`，到点就把未完成的请求任务全部取消，然后才进入应用的 lifespan 停机 `[实测值]`（uvicorn `0.55.0` 的 `Server.shutdown`）。所以排水窗口就是这一个参数：规划从镜像里的 `10` 秒 `[实测值]` 调到 `15` 秒 `[规划配置值]`；lifespan 里只落完已结束轮次的用量、停回收器、关运行时，自限 `3` 秒 `[规划配置值]`；两者加余量须小于 `stop_grace_period: 20s` `[规划配置值]`。到点被取消的流拿不到流尾 `usage`，这部分消耗不占额度，但记一行 0 token 的「未计量」行（2026-12-09 复审补）；uvicorn 取消任务后并不等它们结束就进入 lifespan，所以网关落账前先等这些流记完账，仍在同一份 `3` 秒预算内 `[实测值]`（真机排水用例：`SIGTERM` 后 `15.97s` 退出，已完成的 `2` 行照常入账，被取消的慢流留下 `1` 行未计量记录，2026-12-09，Windows / Docker Desktop）。
   5. **配额超限的响应形状**：网关返回 `429` JSON，`type` 与 `code` 都写 `insufficient_quota`。DSH 只认英文 quota 措辞：纯中文的 `429` 会被当成限流自动重试 `5` 次、约 `16` 秒后才以 `RATE_LIMIT` 失败，并把上游原文显示给用户；归为 `QUOTA` 时前端显示固定文案「当前请求的额度已用尽」`[实测值]`（见 [[PIT-021-普通429被当限流重试五次]]）。
 
 ## 决策 2：剥离在线插件装包，采用几十 KB 纯文本角色快照 + 网关侧按用户合成 MCP 条目

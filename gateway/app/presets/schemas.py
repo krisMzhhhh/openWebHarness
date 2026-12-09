@@ -248,8 +248,16 @@ class ContainerLaunchSpec(BaseModel):
     patch_yaml: str
     patch_path: str
     llm_api_key_env: str
+    llm_proxy_token_env: str | None = Field(default=None)
     preset_hash: str = ""
     companion_token_envs: list[str] = Field(default_factory=list)
+
+    @field_validator("llm_proxy_token_env")
+    @classmethod
+    def _valid_llm_proxy_token_env(cls, value: str | None) -> str | None:
+        if value is not None and not _ENV_NAME.fullmatch(value):
+            raise ValueError("llm_proxy_token_env must be an environment variable name")
+        return value
 
     @field_validator("companion_token_envs")
     @classmethod

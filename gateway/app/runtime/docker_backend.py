@@ -36,6 +36,7 @@ from docker.types import LogConfig
 from app.audit import AuditStore, record_audit
 from app.auth.tokens import derive_container_token
 from app.config import Settings
+from app.llm_proxy.tokens import derive_llm_token
 from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
 from app.runtime.activity import ActivityTracker, IdleVerdict
 from app.runtime.base import (
@@ -538,7 +539,18 @@ class DockerBackend(RuntimeBackend):
                 f"environment variable {spec.llm_api_key_env} is not set in the gateway"
             )
         env = dict(spec.env)
-        env[spec.llm_api_key_env] = secret
+        if spec.llm_proxy_token_env:
+            if self._gateway_secret is None:
+                raise MissingSecretError("gateway secret is not configured for LLM proxy tokens")
+            env[spec.llm_proxy_token_env] = derive_llm_token(
+                self._gateway_secret,
+                user_id=user_id,
+                role=role,
+                source_type="user",
+                shell_id=shell_id,
+            )
+        else:
+            env[spec.llm_api_key_env] = secret
         if spec.companion_token_envs:
             if self._gateway_secret is None:
                 raise MissingSecretError("gateway secret is not configured for companion tokens")

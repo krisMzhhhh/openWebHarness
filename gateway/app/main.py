@@ -26,6 +26,7 @@ from app.audit import AuditStore
 from app.companion import CompanionBridge, CompanionService, CompanionStore, resolve_gateway_secret
 from app.config import Settings, get_settings
 from app.db.database import Database, create_database, init_db
+from app.llm_proxy import LlmProxyService, LlmUsageStore
 from app.presets.injector import PresetInjector
 from app.presets.manager import PresetManager
 from app.proxy.handshake import HandshakeManager
@@ -35,6 +36,7 @@ from app.routes import admin as admin_routes
 from app.routes import auth as auth_routes
 from app.routes import companion as companion_routes
 from app.routes import health
+from app.routes import llm_proxy as llm_proxy_routes
 from app.routes import portal as portal_routes
 from app.routes import proxy as proxy_routes
 from app.runtime.activity import ActivityTracker, SessionProbe
@@ -53,6 +55,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)"), r"\1[REDACTED]"),
     (re.compile(r"\b(owhc_[A-Za-z0-9._~+/-]+)\b"), "[REDACTED]"),
     (re.compile(r"\b(owht_[A-Za-z0-9]+)\b"), "[REDACTED]"),
+    (re.compile(r"\b(owhl_[A-Za-z0-9._~+/-]+)\b"), "[REDACTED]"),
     (re.compile(r"\b(sk-[A-Za-z0-9_-]{6,})\b"), "[REDACTED]"),
 )
 
@@ -83,6 +86,8 @@ def create_app(
     reaper: Reaper | None = None,
     duration: RunDurationStore | None = None,
     companion: CompanionService | None = None,
+    llm_proxy: LlmProxyService | None = None,
+    llm_http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """Application factory.
 
@@ -105,8 +110,9 @@ def create_app(
     gateway_secret = resolve_gateway_secret(cfg)
     store = state_store or InMemoryStateStore()
     presets_dir = cfg.presets_dir if cfg.presets_dir is not None else (cfg.data_dir / "presets")
+    preset_manager = getattr(preset_injector, "manager", None) or PresetManager(presets_dir)
     injector = preset_injector or PresetInjector(
-        PresetManager(presets_dir), cfg.data_dir / "rendered"
+        preset_manager, cfg.data_dir / "rendered"
     )
     default_probe: DockerProbe | None = None
     if runtime is None:
@@ -154,6 +160,35 @@ def create_app(
         gateway_secret,
     )
     owns_companion = companion is None
+    owns_llm_client = llm_http_client is None
+    llm_client = llm_http_client or httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=httpx.Timeout(
+            connect=10.0,
+            read=cfg.llm_upstream_timeout_seconds,
+            write=30.0,
+            pool=10.0,
+        ),
+        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50, keepalive_expiry=30.0),
+    )
+    resolved_llm_proxy = llm_proxy if llm_proxy is not None else LlmProxyService(
+        cfg,
+        (
+            LlmUsageStore(
+                database,
+                clock=tracker.now,
+                utc_offset_hours=cfg.llm_quota_utc_offset_hours,
+            )
+            if database is not None
+            else None
+        ),
+        preset_manager,
+        gateway_secret,
+        llm_client,
+        state_store=store,
+    )
+    owns_llm_proxy = llm_proxy is None
     owns_reaper = reaper is None
     resolved_reaper = reaper if reaper is not None else Reaper(
         resolved_runtime, tracker, cfg, audit=resolved_audit, duration=resolved_duration
@@ -187,6 +222,14 @@ def create_app(
                 resolved_runtime.attach_duration(app.state.duration)
         if owns_companion and database is None:
             resolved_companion.attach_store(CompanionStore(db))
+        if owns_llm_proxy and database is None:
+            resolved_llm_proxy.attach_store(
+                LlmUsageStore(
+                    db,
+                    clock=tracker.now,
+                    utc_offset_hours=cfg.llm_quota_utc_offset_hours,
+                )
+            )
         if injected_auth is None:
             local = LocalDBAuth(db, cfg)
             await local.warmup()
@@ -196,13 +239,14 @@ def create_app(
             app.state.auth = injected_auth
         if cfg.runtime_network_mode != "docker_network":
             logger.warning(
-                "local companion internal endpoints disabled: RUNTIME_NETWORK_MODE=%s "
-                "(requires docker_network)",
+                "companion & llm metering internal endpoints disabled: "
+                "RUNTIME_NETWORK_MODE=%s (requires docker_network)",
                 cfg.runtime_network_mode,
             )
         elif cfg.internal_gateway_url is None:
             logger.warning(
-                "local companion internal endpoints disabled: INTERNAL_GATEWAY_URL is unset"
+                "companion & llm metering internal endpoints disabled: "
+                "INTERNAL_GATEWAY_URL is unset"
             )
         logger.info(
             "gateway ready data_dir=%s max_body_mb=%s cookie_secure=%s",
@@ -215,6 +259,10 @@ def create_app(
         try:
             yield
         finally:
+            # Flush completed LLM usage events first while the database is still open.
+            await resolved_llm_proxy.aclose()
+            if owns_llm_client:
+                await llm_client.aclose()
             # First, so the reaper cannot begin a stop while the runtime closes.
             await resolved_reaper.aclose()
             for task in list(user_launches.values()):
@@ -249,6 +297,7 @@ def create_app(
     app.state.duration = resolved_duration
     app.state.reaper = resolved_reaper
     app.state.companion = resolved_companion
+    app.state.llm_proxy = resolved_llm_proxy
     app.state.http_proxy = HttpProxy(
         cfg,
         handshake,
@@ -285,6 +334,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(auth_routes.router)
     app.include_router(companion_routes.router)
+    app.include_router(llm_proxy_routes.router)
     app.include_router(portal_routes.router)
     app.include_router(proxy_routes.router)
     app.include_router(admin_routes.router)

@@ -139,6 +139,31 @@ class Settings(BaseSettings):
         description="Enabled local companion MCP slots (Layer 10a fs + 10b browser)",
     )
 
+    # --- llm metering proxy (layer 11) ---
+    llm_proxy_enabled: bool = Field(
+        default=True,
+        description=(
+            "Enable built-in LLM metering proxy under /internal/llm/v1/... when "
+            "in docker_network mode with INTERNAL_GATEWAY_URL"
+        ),
+    )
+    llm_upstream_timeout_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description="Read timeout for upstream LLM streaming/non-streaming responses",
+    )
+    llm_usage_flush_timeout_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        description="Lifespan shutdown budget (seconds) to flush completed usage events",
+    )
+    llm_quota_utc_offset_hours: int = Field(
+        default=0,
+        ge=-12,
+        le=14,
+        description="UTC offset hours for daily/monthly quota window boundaries",
+    )
+
     # --- auth (layer 2) ---
     # argon2id preferred after the offline-wheel check; scrypt stays available.
     password_hasher: Literal["argon2id", "scrypt"] = Field(default="argon2id")
@@ -289,6 +314,15 @@ class Settings(BaseSettings):
         """True only when containers share DOCKER_NETWORK and know INTERNAL_GATEWAY_URL."""
         return (
             self.runtime_network_mode == "docker_network"
+            and self.internal_gateway_url is not None
+        )
+
+    @property
+    def llm_proxy_active(self) -> bool:
+        """True when containers route LLM traffic through the gateway metering proxy."""
+        return (
+            self.llm_proxy_enabled
+            and self.runtime_network_mode == "docker_network"
             and self.internal_gateway_url is not None
         )
 

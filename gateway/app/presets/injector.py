@@ -20,6 +20,7 @@ import yaml
 
 from app.presets.manager import PresetManager
 from app.presets.schemas import (
+    _ENV_NAME,
     COMPANION_MCP_PREFIX,
     DEFAULT_MCP_STARTUP_TIMEOUT_MS,
     MCP_CLIENT_PLUGIN,
@@ -31,6 +32,7 @@ from app.presets.schemas import (
     ContainerLaunchSpec,
     MountSpec,
     RolePreset,
+    _require_http_url,
     prefixed_mcp_name,
 )
 
@@ -129,6 +131,8 @@ def render_cordis_patch(
     *,
     companion_mcps: Sequence[CompanionMcpSpec] = (),
     mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+    llm_base_url_override: str | None = None,
+    llm_api_key_env_override: str | None = None,
 ) -> str:
     """Render the patch sections for ``preset`` without owning ``mcp-manager``.
 
@@ -136,6 +140,17 @@ def render_cordis_patch(
     ``@deepseek-ai/dsh-mcp-client`` rows with ``startupTimeoutMs`` forced so
     employees retain ``mcp-manager`` in their personal volume (ADR-004).
     """
+    effective_base_url = (
+        _require_http_url(llm_base_url_override)
+        if llm_base_url_override is not None
+        else preset.llm.base_url
+    )
+    if llm_api_key_env_override is not None:
+        if not _ENV_NAME.fullmatch(llm_api_key_env_override):
+            raise ValueError("llm_api_key_env_override must be an environment variable name")
+        effective_api_key_env = llm_api_key_env_override
+    else:
+        effective_api_key_env = preset.llm.api_key_env
     static_mcp_rows = _build_static_mcp_rows(preset, companion_mcps, mcp_startup_timeout_ms)
     document: list[object] = [
         {
@@ -145,8 +160,8 @@ def render_cordis_patch(
                     preset.llm.route: {
                         "displayName": preset.llm.display_name,
                         "api": preset.llm.api,
-                        "baseURL": preset.llm.base_url,
-                        "apiKeyEnv": preset.llm.api_key_env,
+                        "baseURL": effective_base_url,
+                        "apiKeyEnv": effective_api_key_env,
                         "models": [
                             {
                                 "id": model.id,
@@ -251,6 +266,8 @@ class PresetInjector:
         user_id: str | None = None,
         companion_mcps: Sequence[CompanionMcpSpec] = (),
         mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+        llm_base_url_override: str | None = None,
+        llm_api_key_env_override: str | None = None,
     ) -> ContainerLaunchSpec:
         if companion_mcps and user_id is None:
             raise ValueError("companion_mcps requires user_id")
@@ -259,6 +276,8 @@ class PresetInjector:
             loaded.preset,
             companion_mcps=companion_mcps,
             mcp_startup_timeout_ms=mcp_startup_timeout_ms,
+            llm_base_url_override=llm_base_url_override,
+            llm_api_key_env_override=llm_api_key_env_override,
         )
         if user_id is not None:
             if not _USER_ID_RE.fullmatch(user_id):
@@ -289,6 +308,7 @@ class PresetInjector:
             patch_yaml=patch,
             patch_path=str(patch_path.resolve()),
             llm_api_key_env=loaded.preset.llm.api_key_env,
+            llm_proxy_token_env=llm_api_key_env_override,
             preset_hash=preset_hash,
             companion_token_envs=list(dict.fromkeys(comp.token_env for comp in companion_mcps)),
         )
@@ -300,6 +320,8 @@ class PresetInjector:
         *,
         companion_mcps: Sequence[CompanionMcpSpec] = (),
         mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+        llm_base_url_override: str | None = None,
+        llm_api_key_env_override: str | None = None,
     ) -> ContainerLaunchSpec:
         """Render a per-user ``cordis.patch.yml`` under ``<output_dir>/users/<user_id>/``."""
         return self.render(
@@ -307,6 +329,8 @@ class PresetInjector:
             user_id=user_id,
             companion_mcps=companion_mcps,
             mcp_startup_timeout_ms=mcp_startup_timeout_ms,
+            llm_base_url_override=llm_base_url_override,
+            llm_api_key_env_override=llm_api_key_env_override,
         )
 
 
