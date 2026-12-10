@@ -42,8 +42,9 @@ updated: 2026-12-10
 ## 验收结果（2026-12-10）
 - 离线 `pytest` 全绿，新增 `test_import_order.py` 全模块首导入守卫（防 [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]）及 `LLM_METERING_ENABLED` 开关正反用例 `[实测值]`。
 - 七份真机文件全部通过（`24` 通过、`1` 预期失败 `[实测值]`，Windows / Docker Desktop，引擎 `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`）：
-  - 容器化网关拓扑（`tests/_live_stack.py` 挂载工作区代码）：`test_docker_backend_live.py`（`4` 通过）、`test_proxy_live.py`（`1` 通过）、`test_layer6_nginx_live.py`（`1` 通过）、`test_layer10_live.py`（`6` 通过、`1` 预期失败）、`test_layer11_live.py`（`3` 通过）。
-  - 宿主机进程拼装 + 手拨时钟（`test_reaper_live.py` `5` 通过、`test_layer9_live.py` `4` 通过）：经 `_live_stack.py` 的 `ShellRelays`、`readiness_in_network`、`llm_door` 接入容器网络，并用 `OwnShells` 隔离前缀（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]）。
+  - 容器化网关拓扑（`tests/_live_stack.py` 挂载工作区代码）：`test_proxy_live.py`（`1` 通过）、`test_layer6_nginx_live.py`（`1` 通过）、`test_layer10_live.py`（`6` 通过、`1` 预期失败）、`test_layer11_live.py`（`3` 通过）。
+  - 宿主机进程直接拼装 `DockerBackend`、回收器与台账并手拨时钟（`test_docker_backend_live.py` `4` 通过、`test_reaper_live.py` `5` 通过、`test_layer9_live.py` `4` 通过）：它不起网关容器，够到容器靠 `_live_stack.py` 的网内探活与中继（`readiness_in_network`、`ShellRelays`、`llm_door`），并用 `OwnShells` 隔离前缀（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]）。
+- `2184171` 改了代理的收尾（用 `asyncio.wait` 排空已取消的子任务，见 [[PIT-043-先cancel子任务再gather会抹掉AnyIO取消标记]]）和 `test_docker_backend_live.py`（改用 `OwnShells`）之后，受影响的五个真机文件在改后的代码上重跑通过 `[实测值]`（2026-12-10，Windows / Docker Desktop，一次一个，没有跳过、没有残留）：`test_docker_backend_live.py` `4` 通过 `44.58s`、`test_proxy_live.py` `1` 通过 `13.46s`、`test_layer6_nginx_live.py` `1` 通过 `19.97s`、`test_layer10_live.py` `6` 通过、`1` 预期失败 `81.90s`、`test_layer11_live.py` `3` 通过 `59.24s`。`test_reaper_live.py` 与 `test_layer9_live.py` 不受该提交影响，沿用上面的结果。
 - 验收期间顺带落盘或更正的坑：[[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]]、[[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]、[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]、[[PIT-005-DSH的页面与API每次都要Cookie]]（详细过程见 [[log]]）。
 
 ## 关联笔记

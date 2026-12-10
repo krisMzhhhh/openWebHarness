@@ -307,6 +307,32 @@ def _print_proc(proc: subprocess.CompletedProcess[str]) -> None:
         print(proc.stderr.rstrip(), file=sys.stderr)
 
 
+def _cli_failure(proc: subprocess.CompletedProcess[str]) -> str | None:
+    """The failure the Obsidian CLI reported, or ``None`` when it reported none.
+
+    The CLI prints ``Error: …`` for every failure — a missing parameter, an unknown
+    command, a note not found — and still exits with 0, so the exit code alone cannot
+    tell a failed ``rename`` from a done one (PIT-044). Only the first non-empty line
+    counts: a note whose body merely starts a sentence with ``Error:`` must not turn a
+    successful ``read`` or ``search`` into a failure.
+    """
+    for stream in (proc.stdout, proc.stderr):
+        first = next((line.strip() for line in stream.splitlines() if line.strip()), "")
+        if first.startswith("Error:"):
+            return first
+    return None
+
+
+def _exit_code(proc: subprocess.CompletedProcess[str]) -> int:
+    """The CLI's exit code, turned into ``1`` when the CLI reported a failure but exited 0."""
+    if proc.returncode == 0:
+        failure = _cli_failure(proc)
+        if failure:
+            print(f"[ERROR] Obsidian 命令行报错，按失败处理：{failure}", file=sys.stderr)
+            return 1
+    return proc.returncode
+
+
 def _fallback_search(query: str, rel_path: str, limit: int, with_context: bool) -> int:
     """Degraded read-only search using rg (or pure Python) when Obsidian CLI is unavailable."""
     search_root = VAULT_ROOT / rel_path if rel_path else VAULT_ROOT
@@ -869,7 +895,7 @@ def cmd_search(args: argparse.Namespace) -> int:
                 print(proc.stdout.rstrip())
             if proc.stderr:
                 print(proc.stderr.rstrip(), file=sys.stderr)
-            return proc.returncode
+            return _exit_code(proc)
         reason = err
     else:
         reason = "未找到 Obsidian CLI"
@@ -889,7 +915,7 @@ def cmd_obsidian_passthrough(args: argparse.Namespace, obs_args: list[str], allo
         if vault and not err:
             proc = run_obsidian(cli_bin, vault, obs_args)
             _print_proc(proc)
-            return proc.returncode
+            return _exit_code(proc)
         reason = err
     else:
         reason = "未找到 Obsidian CLI"
@@ -985,7 +1011,7 @@ def cmd_write(
             print("[WARN] Obsidian CLI 返回 0 但未落盘，自动改用本地直接写入。", file=sys.stderr)
             return local()
         _print_proc(proc)
-        return proc.returncode
+        return _exit_code(proc)
     print(f"[DEGRADED] Obsidian CLI 不可用（{err}），降级为直接写当前仓库的文件：", file=sys.stderr)
     return local()
 

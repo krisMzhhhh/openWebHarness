@@ -455,3 +455,68 @@ def test_cmd_write_bypasses_cli_over_4kb_and_recovers_from_silent_drop(
     ) == 0
     assert len(cli_calls) == 1  # tried CLI, noticed silent no-op, fell back to local write
     assert small_entry in log_path.read_text(encoding="utf-8")
+
+
+def test_cli_errors_exit_nonzero_even_when_the_cli_returns_zero(
+    vault: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PIT-044: the Obsidian CLI prints ``Error: …`` and still exits 0; kb.py must report the failure."""
+    import argparse
+    import subprocess
+
+    log_path = vault / "docs/log.md"
+    log_path.write_text("# Log\n", encoding="utf-8", newline="\n")
+
+    monkeypatch.setattr(kb, "find_obsidian_cli", lambda: "obsidian.com")
+    monkeypatch.setattr(kb, "resolve_vault", lambda _bin, _v: ("test-vault", None))
+
+    def cli_answers(stdout: str) -> None:
+        monkeypatch.setattr(
+            kb,
+            "run_obsidian",
+            lambda _bin, _vault, obs_args: subprocess.CompletedProcess(
+                args=obs_args, returncode=0, stdout=stdout, stderr=""
+            ),
+        )
+
+    ns = argparse.Namespace(vault=None)
+    missing = (
+        "Error: Missing required parameter: content=<text>\n"
+        "Usage: append [file=<name>] [path=<path>] content=<text> [heading=<name>] [inline]\n"
+    )
+    not_found = 'Error: File "no-such-note.md" not found.\n'
+
+    # A failed append neither reports success nor falls back to a local write.
+    cli_answers(missing)
+    assert kb.cmd_write(ns, ["append", "path=log.md", "content="], lambda: 99, rel_path="log.md") == 1
+    assert log_path.read_text(encoding="utf-8") == "# Log\n"
+    assert "[ERROR] Obsidian 命令行报错" in capsys.readouterr().err
+
+    # The commands that keep [[wikilinks]] consistent fail the same way instead of "succeeding".
+    cli_answers(not_found)
+    assert kb.cmd_obsidian_passthrough(ns, ["rename", "path=no-such-note.md", "name=whatever"]) == 1
+    assert kb.cmd_obsidian_passthrough(ns, ["move", "path=no-such-note.md", "to=wiki/x.md"]) == 1
+    cli_answers("Error: Missing required parameter: query=<text>\nUsage: search query=<text>\n")
+    assert (
+        kb.cmd_search(
+            argparse.Namespace(
+                vault=None, query="4087", path="", limit=1, json=False, context=False, no_fallback=True
+            )
+        )
+        == 1
+    )
+
+    # What the CLI does report as done stays a success.
+    cli_answers("Appended to: log.md\n")
+    assert kb.cmd_write(ns, ["append", "path=log.md", "content=x"], lambda: 99, rel_path="log.md") == 0
+    cli_answers("Renamed: a.md -> b.md\n")
+    assert kb.cmd_obsidian_passthrough(ns, ["rename", "path=a.md", "name=b"]) == 0
+
+    # Only the first non-empty line counts: a note body that happens to start a
+    # sentence with "Error:", or a search hit that quotes one, is not a CLI failure.
+    def reported(stdout: str) -> str | None:
+        return kb._cli_failure(subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=""))
+
+    assert reported("---\ntype: pitfall\n---\n\nError: is how this note starts a sentence\n") is None
+    assert reported("wiki/pitfalls/PIT-044.md:12: Error: Missing required parameter\n") is None
+    assert reported(missing) == "Error: Missing required parameter: content=<text>"

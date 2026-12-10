@@ -236,7 +236,23 @@ updated: 2026-12-08
 - **收尾时撞到的新坑**：`kb.py append` 追加本条（当时 `4248` 字节）时被静默丢弃却返回成功，本条因此分两段写入并逐段读回确认；二分测得上限是内容 `4087` 字节，见 [[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]]，操作手册 3.2 加了一行提醒。
 - **提交状态**：第一步的代码与文档已随提交 `df088ea`（2026-12-10 10:19）入库；本条的改动（`gateway/tests/` 下三个文件与文档）仍在 `gb/06` 工作区，未提交。
 
-
 ## 2026-12-10 — 代码与知识库巡检：补齐漏项、消除口径矛盾与跨笔记重复、修复 WS 收尾偶发取消逃逸
-- **代码与工具修复**：① gateway/tests/test_docker_backend_live.py 补齐 OwnShells 前缀隔离与 _env_file=None，与 [[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]] 对齐；② .gitignore 补 pytest-of-*/（[[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]]），gateway/app/main.py 与 untime/base.py 更新过时模块说明，	est_layer1_base.py 用例名对齐七张控制面表；③ scripts/kb.py cmd_write 对超过 4000 字节参数或 CLI 静默未落盘自动改走本地写入并补单测，[[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]] 标为 esolved；④ 定位并修复 	est_proxy.py WebSocket 收尾偶发 concurrent.futures.CancelledError（WsProxy/HttpProxy 改用 syncio.wait 排空已取消子任务，保留 AnyIO CancelScope 取消标记，新增 [[PIT-043-先cancel子任务再gather会抹掉AnyIO取消标记]]，目标用例连续 15 轮全过 [实测值]）。
+- **代码与工具修复**：① `gateway/tests/test_docker_backend_live.py` 补齐 `OwnShells` 前缀隔离与 `_env_file=None`，与 [[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]] 对齐；② `.gitignore` 补 `pytest-of-*/`（[[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]]），`gateway/app/main.py` 与 `runtime/base.py` 更新过时模块说明，`test_layer1_base.py` 用例名对齐七张控制面表；③ `scripts/kb.py` `cmd_write` 对超过 `4000` 字节参数或 CLI 静默未落盘自动改走本地写入并补单测，[[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]] 标为 `resolved`；④ 定位并修复 `test_proxy.py` WebSocket 收尾偶发 `concurrent.futures.CancelledError`（`WsProxy`/`HttpProxy` 改用 `asyncio.wait` 排空已取消子任务，保留 AnyIO `CancelScope` 取消标记，新增 [[PIT-043-先cancel子任务再gather会抹掉AnyIO取消标记]]，目标用例连续 `15` 轮全过 `[实测值]`）。
 - **知识库去重与纠偏**：修正 [[安全边界与个人卷红线]]（真实模型密钥只留网关不进容器）、[[07-08-回收治理与离线交付层]] / [[PIT-019-uvicorn关闭挂死]] / [[单Worker防阻塞与背压铁律]]（--timeout-graceful-shutdown 15）、[[01-03-底座认证与预设注入层]] / [[09-二期前置实测与数据弹性底座层]]（七表口径与已清完的旧注释待办）；精简 [[status]]、[[ADR-002-采用前缀路由与双插槽解耦]]、[[ADR-003-容器即边界与零改源码审批]]、[[ADR-005-本地伴侣反向WSS与标准MCP桥接]]、[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]] 及第 4~11 层开发卡中关于 host_port 删除历史与过渡轮次计数的重复叙述。冷启动三文件从 4873/5000 降至 4177/5000 字符，kb.py lint 零错误零告警。
+
+## 2026-12-10 — 复核评审提交 `2184171`：改回 3 处文档与 1 处归类，五个真机文件在改后代码上重跑通过
+- **复核范围**：`2184171`（代理收尾、`kb.py`、`test_docker_backend_live.py` 与 25 篇笔记）。结论：改动合理，可以保留。它修掉了 2026-12-09 起记录的 WebSocket 收尾偶发取消逃逸（[[PIT-043-先cancel子任务再gather会抹掉AnyIO取消标记]]），并补上了我上一步漏掉的几处同步。
+- **复核依据** `[实测值]`：HEAD 离线全量 `pytest` `343` 通过、`25` 跳过。PIT-043 另用确定性实验复核：取消在「刚取消子任务、正在等它结束」之后的第 `1`、`2` 个事件循环节拍到达时，旧写法（`8cc87d4`）有裸 `CancelledError` 逃出 AnyIO 作用域，新写法 `6` 个时机全部被正常吸收。已装的 AnyIO `4.16.0` 用 `Cancelled via cancel scope …` 这条消息区分自己的取消，CPython `3.12` 的 `gather` 被取消时按最后一个子任务重新生成取消错误，与坑笔记写的一致。新旧提交各跑 `6` 遍离线全量都全过，偶发失败没有复现，统计上不构成证据。
+- **文档修复**：① 上一条「代码与工具修复」那一行被 PowerShell 双引号里的反引号转义弄坏（`5` 个控制字符，`runtime/base.py`、`test_layer1_base.py`、`resolved`、`test_proxy.py`、`asyncio.wait` 缺首字母，行内代码标记全丢），只修复这一行，并补回文件末尾的换行；② [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] 把「谁打的标签」从 `[待实测]` 写成了事实，改回「测到的两件事加一条推测」；③ [[04-06-调度代理与Nginx接入层]] 把 2026-12-05 的冷启动基线挂到了 `capacity_and_security` 名下，那篇里是另一组数，已分开写；④ [[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]] 与 04-06 卡把 `test_docker_backend_live.py` 归进「容器化网关」，它其实不起网关容器，已改回。
+- **真机补跑（`2184171`，Windows / Docker Desktop，一次一个，没有跳过、没有残留）** `[实测值]`：`test_docker_backend_live.py` `4` 通过 `44.58s`（冷启动 `8.98` / `5.41` 秒，前者是 Docker Desktop 重启后建的第一个壳；热唤醒 `5.25` 秒、删壳重建 `5.41` 秒，都含网内探活开销）、`test_proxy_live.py` `1` 通过 `13.46s`、`test_layer6_nginx_live.py` `1` 通过 `19.97s`、`test_layer10_live.py` `6` 通过、`1` 预期失败 `81.90s`、`test_layer11_live.py` `3` 通过 `59.24s`（优雅排水 `16.06s`）。回收器与第 9 层两份不受该提交影响，没有重跑。
+- **拍板（2026-12-10）**：三期模块 B 的优先级暂不调整；暂不给部署加命名空间。都以后再说。已记入 [[status]]、[[PIT-005-DSH的页面与API每次都要Cookie]]、[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]。
+- **核对**：`kb.py lint`（Obsidian 在线）`62` 篇笔记、`0` 断链、`0` 孤儿、`0` 结构问题，冷启动三文件 `4204/5000` 字符。
+- **提交状态**：以上改动仍在 `gb/06` 工作区，未提交。
+
+## 2026-12-10 — 堵上 `kb.py` 的第二个漏洞：Obsidian 命令行报了错、退出码却是 `0` 时，按失败处理
+- **现象**：`python scripts/kb.py append log.md ""` 打印了 `Error: Missing required parameter: content`，退出码却是 `0`。用不改文件的命令逐个试过，命令行的每一种失败都是「标准输出第一个非空行以 `Error:` 开头、退出码 `0`」`[实测值]`：参数缺失、子命令不存在、笔记不存在时的 `read` / `rename` / `move`。新坑 [[PIT-044-Obsidian命令行报错时退出码仍是0]]。
+- **影响**：`kb.py` 里写日志（`append` / `create`）、`rename` / `move` 等透传命令和 `search` 原来都把命令行的退出码原样返回，只看退出码的调用方会把失败当成功。`rename` / `move` 最要紧，它们负责改名后同步全库双链。
+- **修复**：`scripts/kb.py` 新增 `_cli_failure` 与 `_exit_code`，标准输出或标准错误的第一个非空行以 `Error:` 开头就按失败处理（退出码 `1`，并在标准错误上补一行说明），上述三处都改走它。只看第一个非空行，避免把笔记正文里以 `Error:` 开头的句子误判成失败。新增 `gateway/tests/test_kb_tooling.py::test_cli_errors_exit_nonzero_even_when_the_cli_returns_zero`；换回修复前的 `kb.py`，该用例失败 `[实测值]`。
+- **核对** `[实测值]`：在真实的 Obsidian 命令行上，`append log.md ""` 与给不存在的笔记改名都返回 `1`，日志文件大小不变；`search` 照常返回 `0`。离线全量 `pytest` `344` 通过、`25` 跳过；`kb.py lint`（Obsidian 在线）`63` 篇笔记、`0` 断链、`0` 孤儿、`0` 结构问题，冷启动三文件 `4204/5000` 字符。
+- **手册**：`.agents/skills/openharness-kb/SKILL.md` 3.2 补了两句：命令行报错时 `kb.py` 的退出码是 `1`；带反引号的条目不要经 PowerShell 的双引号传，上一条日志被弄坏就是这个原因。
+- **提交状态**：仍在 `gb/06` 工作区，未提交。
