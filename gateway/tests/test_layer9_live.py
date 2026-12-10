@@ -2,9 +2,10 @@
 
 Not part of the default run: it starts real containers from the locked image and
 drives real DSH turns. Enable with ``OPENHARNESS_LIVE_DOCKER=1``; it skips
-itself when the engine or the image is absent::
+itself when the engine or the image is absent (run with ``-rs`` to see a skip's
+reason)::
 
-    OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_layer9_live.py -s -v
+    OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_layer9_live.py -s -v -rs
 
 过关标准: the run ledger follows what the engine really did; a full house sleeps
 the oldest idle container for the newcomer and never one that is busy — busy
@@ -12,9 +13,18 @@ here is a real DSH turn in flight, read through the gateway's own
 ``session/list`` probe; a changed preset replaces the shell and the employee's
 own files survive in the personal volume. The Phase-1 database upgrade needs no
 engine and is covered by ``test_layer9_base_v2.py``.
-Everything it creates is named ``l9live-*`` and removed afterwards.
 
-Parked, not deleted: see ``PARKED_IN_PROCESS`` in ``tests/_live_stack.py``.
+The ledger, the tracker and the reaper are the gateway's own objects, assembled
+in this process so that the clock can be moved by hand; only the wires are not
+the gateway's, since a process on this host cannot open a connection into the
+Docker network. ``tests/_live_stack.ShellRelays`` carries what this process
+sends to a shell through a relay container, with the request itself unchanged.
+A shell sends its model calls to ``http://gateway:8080`` (ADR-006) and there is
+no gateway container here, so ``llm_door`` answers to that name and carries the
+calls on to the model stub on this host. The backend looks at this module's
+shells only (``OwnShells``): a real stack may be running on the same engine,
+and a reaper built here must not retire it.
+Everything it creates is named ``l9live-*`` or ``dsh-user-l9live-*`` and removed afterwards.
 """
 
 from __future__ import annotations
@@ -35,7 +45,7 @@ import docker
 import httpx
 import pytest
 import yaml
-from docker.errors import DockerException, ImageNotFound, NotFound
+from docker.errors import NotFound
 from sqlalchemy import select
 
 from app.audit import AuditStore
@@ -61,17 +71,31 @@ from app.runtime.docker_backend import DockerBackend
 from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper
 from tests._live_stack import DSH_IMAGE as IMAGE
-from tests._live_stack import StubLlm as _StubLlm
-from tests._live_stack import exec_in as _exec
-from tests._live_stack import is_ours as _is_ours
-from tests._live_stack import PARKED_IN_PROCESS, live_mark
+from tests._live_stack import (
+    GATEWAY_IMAGE,
+    OwnShells,
+    REPO_ROOT,
+    ShellRelays,
+    StubLlm as _StubLlm,
+    cleanup,
+    connect_engine,
+    exec_in as _exec,
+    is_ours as _is_ours,
+    llm_door,
+    live_mark,
+    readiness_in_network,
+    require_images,
+)
 
-pytestmark = [live_mark, pytest.mark.skip(reason=PARKED_IN_PROCESS)]
+pytestmark = live_mark
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+PREFIX = "l9live"
+NETWORK = f"{PREFIX}-open"
+LABELS = {"managed-by": f"openharness-{PREFIX}"}
 ALICE, BOB, CAROL, DAVE = "l9live-a", "l9live-b", "l9live-c", "l9live-d"
 USERS = (ALICE, BOB, CAROL, DAVE)
 SUBKEY = "sk-live-test-dummy"
+GATEWAY_SECRET = b"l9live-unit-test-secret-0123456789abcdef"
 SESSION_CWD = "/home/node/.dsh/workspace"
 TURN_MARKER = "OWH_L9LIVE_"
 # Where an employee's own things live: inside the personal volume, never in the shell.
@@ -108,6 +132,7 @@ class LiveRig:
     workdir: Path
     presets: Path  # the real role preset directory
     spec: Any  # rendered from it
+    relays: ShellRelays
 
 
 @dataclass
@@ -135,8 +160,8 @@ class Gateway:
         await self.db.dispose()
 
 
-def _cleanup(client: docker.DockerClient) -> None:
-    """Remove only what this module names: its own containers and volumes."""
+def _drop_shells(client: docker.DockerClient) -> None:
+    """Remove this module's shells and their volumes; the relays stay up for the next test."""
     for user_id in USERS:
         try:
             container = client.containers.get(container_name(user_id))
@@ -166,15 +191,8 @@ def _state(live: LiveRig, user_id: str) -> str:
 
 @pytest.fixture(scope="module")
 def live(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveRig]:
-    client = docker.from_env(timeout=30)
-    try:
-        client.ping()
-    except DockerException as exc:
-        pytest.skip(f"Docker engine unreachable: {exc}")
-    try:
-        client.images.get(IMAGE)
-    except ImageNotFound:
-        pytest.skip(f"{IMAGE} is not built (see docker/dsh/Dockerfile)")
+    client = connect_engine()
+    require_images(client, IMAGE, GATEWAY_IMAGE)
     presets = REPO_ROOT / "data" / "presets"
     if not (presets / "default" / "preset.yaml").is_file():
         pytest.skip("data/presets/default/preset.yaml is missing")
@@ -185,9 +203,13 @@ def live(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveRig]:
     assert not uncovered, f"{IMAGE} declares volumes {sorted(uncovered)} that no mount covers"
     workdir = tmp_path_factory.mktemp("l9-live")
     spec = PresetInjector(PresetManager(presets), workdir / "rendered").render("default")
-    _cleanup(client)
-    yield LiveRig(client=client, workdir=workdir, presets=presets, spec=spec)
-    _cleanup(client)
+    cleanup(client, PREFIX)
+    client.networks.create(NETWORK, labels=LABELS)
+    relays = ShellRelays(client, NETWORK, LABELS, PREFIX)
+    for user_id in USERS:  # started here, not inside a timed request
+        relays.ensure(container_name(user_id))
+    yield LiveRig(client=client, workdir=workdir, presets=presets, spec=spec, relays=relays)
+    cleanup(client, PREFIX)
     client.close()
 
 
@@ -200,13 +222,15 @@ def _fresh_shells(live: LiveRig) -> Iterator[None]:
     would quietly answer with that test's preset.
     """
     yield
-    _cleanup(live.client)
+    _drop_shells(live.client)
 
 
 async def _gateway(live: LiveRig, db_path: Path, **overrides: Any) -> Gateway:
     """Assemble what ``create_app`` assembles, minus FastAPI: ledger, tracker and reaper over one engine."""
     values: dict[str, Any] = {
         "data_dir": live.workdir,
+        # This module's own network, never the name a real deployment uses.
+        "docker_network": NETWORK,
         "allow_insecure_cookies": True,
         "container_start_timeout_seconds": 120,
         "_env_file": None,
@@ -217,10 +241,19 @@ async def _gateway(live: LiveRig, db_path: Path, **overrides: Any) -> Gateway:
     db = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     await db.migrate()
     store = InMemoryStateStore(clock=clock)
-    handshake_http = httpx.AsyncClient(trust_env=False, follow_redirects=False)
-    backend = DockerBackend(settings, secrets=lambda _name: SUBKEY)
+    # Both the handshake and the probe ask through this one client: the probe
+    # would otherwise make a client of its own that cannot reach a shell.
+    handshake_http = live.relays.client(follow_redirects=False)
+    # Only this module's shells: a real stack may be running on this engine.
+    backend = OwnShells(
+        settings,
+        user_prefix=f"{PREFIX}-",
+        readiness=readiness_in_network(live.client, NETWORK, LABELS),
+        secrets=lambda _name: SUBKEY,
+        gateway_secret=GATEWAY_SECRET,
+    )
     handshake = HandshakeManager(backend, handshake_http)
-    tracker = ActivityTracker(store, SessionProbe(handshake), clock=clock)
+    tracker = ActivityTracker(store, SessionProbe(handshake, client=handshake_http), clock=clock)
     duration = RunDurationStore(db, clock=clock)
     audit = AuditStore(db)
     backend.attach_evictor(tracker, audit=audit, duration=duration)
@@ -254,13 +287,11 @@ async def _rows(gateway: Gateway, user_id: str) -> list[ContainerRun]:
         )
 
 
-def _copy_preset(target: Path, live: LiveRig, *, base_url: str | None = None, mcp_servers: Any = None) -> Path:
-    """A private copy of the real role preset, so a test may repoint or change it."""
+def _copy_preset(target: Path, live: LiveRig, *, mcp_servers: Any = None) -> Path:
+    """A private copy of the real role preset, so a test may change it."""
     shutil.copytree(live.presets / "default", target / "default")
     path = target / "default" / "preset.yaml"
     preset = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if base_url is not None:
-        preset["llm"]["base_url"] = base_url
     if mcp_servers is not None:
         preset["mcp_servers"] = mcp_servers
     path.write_text(yaml.safe_dump(preset, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -269,11 +300,14 @@ def _copy_preset(target: Path, live: LiveRig, *, base_url: str | None = None, mc
 
 # --- talking to DSH the way the gateway's own probe does ------------------------
 
+# One open session: the shell's dial authority, the cookie the gateway holds for
+# it, and the session id. ``(authority, cookie, session_id)``.
+Session = tuple[str, str, str]
+
 
 async def _rpc(
-    http: httpx.AsyncClient, port: int, cookie: str, method: str, args: dict, timeout: float = 60.0
+    http: httpx.AsyncClient, authority: str, cookie: str, method: str, args: dict, timeout: float = 60.0
 ) -> Any:
-    authority = f"127.0.0.1:{port}"
     body = {
         "type": "client-request",
         "rpcId": f"l9live-{uuid4().hex[:10]}",
@@ -281,7 +315,7 @@ async def _rpc(
         "payload": {"args": args},
     }
     response = await http.post(
-        f"http://127.0.0.1:{port}/api/{method}",
+        f"http://{authority}/api/{method}",
         json=body,
         headers={
             "Host": authority,
@@ -300,34 +334,32 @@ def _value(envelope: Any) -> Any:
     return result.get("value") if isinstance(result, dict) and result.get("ok") is True else None
 
 
-async def _session_running(http: httpx.AsyncClient, session: tuple[int, str, str]) -> bool | None:
+async def _session_running(http: httpx.AsyncClient, session: Session) -> bool | None:
     """``running`` as ``session/list`` reports it for one session: what idle checks read."""
-    port, cookie, session_id = session
-    value = _value(await _rpc(http, port, cookie, "session/list", {"_request": {}}))
+    _, cookie, session_id = session
+    value = _value(await _rpc(http, session[0], cookie, "session/list", {"_request": {}}))
     items = value.get("items") if isinstance(value, dict) else None
     hit = next((item for item in items or [] if item.get("sessionId") == session_id), None)
     return hit.get("running") if hit else None
 
 
-async def _open_session(
-    gateway: Gateway, http: httpx.AsyncClient, user_id: str, endpoint: Endpoint
-) -> tuple[int, str, str]:
+async def _open_session(gateway: Gateway, http: httpx.AsyncClient, user_id: str, endpoint: Endpoint) -> Session:
     """Open a session for ``user_id`` through the gateway's own handshake with DSH."""
     cookie = await gateway.handshake.get_cookie(user_id, endpoint, endpoint.authority, "http")
     created = _value(
-        await _rpc(http, endpoint.port, cookie, "session/create", {"request": {"cwd": SESSION_CWD}})
+        await _rpc(http, endpoint.authority, cookie, "session/create", {"request": {"cwd": SESSION_CWD}})
     )
     assert isinstance(created, dict) and created.get("sessionId"), created
-    return endpoint.port, cookie, str(created["sessionId"])
+    return endpoint.authority, cookie, str(created["sessionId"])
 
 
-async def _queue_prompt(http: httpx.AsyncClient, session: tuple[int, str, str], user_id: str) -> None:
+async def _queue_prompt(http: httpx.AsyncClient, session: Session, user_id: str) -> None:
     """Queue one prompt on an open session: the agent picks it up on its own."""
-    port, cookie, session_id = session
+    authority, cookie, session_id = session
     ack = _value(
         await _rpc(
             http,
-            port,
+            authority,
             cookie,
             "session/prompt",
             {
@@ -344,7 +376,7 @@ async def _queue_prompt(http: httpx.AsyncClient, session: tuple[int, str, str], 
 
 
 async def _await_running(
-    http: httpx.AsyncClient, sessions: dict[str, tuple[int, str, str]], running: bool, timeout: float
+    http: httpx.AsyncClient, sessions: dict[str, Session], running: bool, timeout: float
 ) -> dict[str, Any]:
     """Wait until every session reports ``running``; returns the last answer seen per user."""
     deadline = time.monotonic() + timeout
@@ -495,17 +527,16 @@ async def test_a_container_mid_turn_is_never_the_one_slept(
     stub = _StubLlm("127.0.0.1")
     stub.start()
     gateway: Gateway | None = None
+    door: Any = None
     try:
-        presets = _copy_preset(
-            tmp_path / "presets",
-            live,
-            base_url=f"http://host.docker.internal:{stub.port}/v1",
-            mcp_servers=[],
-        )
+        # A shell calls the gateway for its model; with no gateway container here,
+        # this door answers to that name and carries the calls on to the stub.
+        door = llm_door(live.client, NETWORK, LABELS, PREFIX, stub.port)
+        presets = _copy_preset(tmp_path / "presets", live, mcp_servers=[])
         gateway = await _gateway(live, tmp_path / "busy.db", max_running_containers=2, presets_dir=presets)
         spec = PresetInjector(PresetManager(presets), tmp_path / "rendered").render("default")
-        async with httpx.AsyncClient(trust_env=False) as http:
-            sessions: dict[str, tuple[int, str, str]] = {}
+        async with live.relays.client() as http:
+            sessions: dict[str, Session] = {}
             for user_id in (ALICE, BOB):
                 endpoint = await gateway.backend.ensure_running(user_id, role="default", spec=spec)
                 await gateway.store.touch(user_id)
@@ -563,6 +594,8 @@ async def test_a_container_mid_turn_is_never_the_one_slept(
     finally:
         if gateway is not None:
             await gateway.aclose()
+        if door is not None:
+            door.remove(force=True, v=True)
         stub.stop()
 
 
@@ -622,7 +655,7 @@ async def test_preset_change_replaces_the_shell_and_personal_files_survive(
         assert "id: mcp-platform-corp-kb" in patch
         assert "startupTimeoutMs: 4000" in patch
         assert "id: mcp-manager" not in patch
-        assert await SessionProbe(gateway.handshake).probe(ALICE, endpoint) is True
+        assert await SessionProbe(gateway.handshake, client=gateway.handshake_http).probe(ALICE, endpoint) is True
         print("\n[live] preset change replaced the shell; personal skill and MCP row survived")
     finally:
         await gateway.aclose()

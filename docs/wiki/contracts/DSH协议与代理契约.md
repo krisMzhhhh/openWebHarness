@@ -21,7 +21,7 @@ code_paths:
   - gateway/app/proxy/ws_proxy.py
   - gateway/tests/test_reaper_live.py
   - scripts/verify_v2_contracts.py
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # DSH 协议与代理契约
@@ -31,21 +31,21 @@ updated: 2026-12-09
 ## 1. 启动、监听与就绪探活
 - **端口与版本锁**：DSH Web 监听 `:3080` `[上游锁定值]`，版本与基础镜像 digest 统一锁在 `docker/dsh/versions.env`（`PNPM_VERSION=11.28.5`、`node:24-trixie-slim` `[上游锁定值]`）。
 - **禁止通配符绑定**：DSH 拒绝监听 `0.0.0.0` `[上游锁定值]`，`entrypoint.sh` 须动态探测容器首个非回环 IPv4（`--network none` 诊断时回退 `127.0.0.1`），并显式传入 `--public-url` 与 `--trusted-host`。
-- **就绪探活走 `/favicon.svg`**：未握手前裸访问 `/` 恒返回 `401` `[上游锁定值]`，调度层探活必须轮询 `GET /favicon.svg`（返回 `200` 即就绪）。
+- **就绪探活走 `/favicon.svg`**：不带 Cookie 访问 `/` 恒返回 `401` `[上游锁定值]`，调度层探活必须轮询 `GET /favicon.svg`（返回 `200` 即就绪）。
 - **telemetry 枚举**：`DSH_TELEMETRY_MODE` 只接受 `FEEDBACK_ONLY` / `DISABLED`。镜像默认的 `OFF` 会让 `session-telemetry-otel` 激活失败（非致命，Web 仍就绪），调度层启动容器时须显式注入 `DISABLED` `[实测值]`（2026-12-05，详见 [[PIT-013-Telemetry枚举非法]]）。
 
 ## 2. 服务端免密握手（Launch Token → `dsh-auth-*`）
 - **日志抓取**：扫描容器尾部最多 `2000` 行日志 `[上游锁定值]`，按正则 `dsh web:\s+(?P<url>https?://\S+)` 提取**最后一条**匹配中的 `?token=`（防重启命中旧凭证）。
 - **Cookie 换取与隔离**：服务端发起 `GET /?token=...`（禁止自动重定向），提取响应 `Set-Cookie` 中的 `dsh-auth-*` 键值对缓存，并仅由网关注入上游；**浏览器永不接触 launch token 与上游 Cookie**。
 - **401 自动重握**：上游返回 `401` 且命中了旧缓存时，清缓存强制重握并重放一次请求。
-- **握手即激活，之后不验 Cookie**：一次成功的 `GET /?token=` 之后，DSH 对**不带 Cookie** 的 `GET /` 与 `POST /api/session/list` 同样放行，只有携带错误的 `dsh-auth-*` 才返回 `401` `[实测值]`（2026-12-05，`dsh-v0.2.2-rc.5`）。所以容器端口本身就是鉴权边界：网关注入 Cookie 是为了激活与兼容上游，不是为了挡人。§1 的「未握手前 `/` 恒 `401`」只描述激活之前的状态，详见 [[PIT-005-DSH握手激活后免Cookie放行]]。
+- **Cookie 是逐请求的凭证**：`GET /` 与 `POST /api/*` 每次都要带该主机的 `dsh-auth-*` Cookie，不带一律 `401`，启动握手做没做过都一样；`Host` 不受信任则是 `403`，排在鉴权前面 `[实测值]`（2026-12-10，`dsh-v0.2.2-rc.5`，并与镜像内源码一致 `[上游锁定值]`）。Cookie 只能拿启动令牌换，并且绑定签发时的主机。所以能连到容器端口还不够，还得有启动令牌或 Cookie；网关每次都注入 Cookie，是因为上游每次都要。2026-12-05 记的「握手即激活，之后不验 Cookie」是测试误判，见 [[PIT-005-DSH的页面与API每次都要Cookie]]。
 - **握手端点不受 Host 白名单约束**：`GET /?token=` 对任意 `Host`（包括未信任的 `evil.example`）都返回 `303` 并下发 Cookie `[实测值]`（2026-12-05）。`--trusted-host` 保护的是鉴权后的路由，不保护 launch token 换 Cookie 这一步，所以容器端口必须只在回环地址或容器网络内可达。
 
 ## 3. 代理透传三大铁律
 1. **原始 Query 字节级保真**：DSH 合并模块请求形如 `plugins/??@deepseek-ai/dsh-client-modules/client.js`，必须原样按字节透传（仅按 `&` 切分剥离 `token=`），**严禁经过 `parse_qsl`/`urlencode` 重编码**，否则 `?` 变 `%3F` 导致 404 白屏 `[上游锁定值]`。
 2. **HTTP 与 WS 双 Authority 握手**：DSH 将 `dsh-auth-*` Cookie 与握手时的 `Host` 绑定，而 `websockets.connect` 会以拨号地址作为 `Host`；因此 HTTP 通道按浏览器 `Host` 握手缓存，WS 通道（如 `/api/remote.mux`）必须按容器拨号地址（容器名加端口）单独握手缓存，且不向上游透传 `Origin`（同源校验在网关入口完成）`[上游锁定值]`。拨号地址是容器名 `dsh-user-<uid>:3080`（唯一的网络方式，见 [[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）：DSH 自动信任自身监听 IP 但不信任容器名，调度层启动时须把容器名写入 `DSH_TRUSTED_HOSTS`（不支持 CIDR），否则 WS 握手 `403` `[实测值]`（2026-12-05）。
 3. **Host/Origin 协议围栏**：HTTPS 场景下必须透传 `X-Forwarded-Proto: https` 与 `Host`，否则页面能打开但所有 `/api` 与 `remote.mux` 返回 `403` `[上游锁定值]`。
-4. **JSON 接口必须带 `Content-Type: application/json`**：`POST /api/session/list` 缺省该头时，已激活的容器返回 `415`；未激活时先返回 `401`（鉴权先于请求体校验）`[实测值]`（2026-12-05）。网关的探测请求自己带头；浏览器经代理的请求原样透传。
+4. **JSON 接口必须带 `Content-Type: application/json`**：`POST /api/session/list` 缺省该头时，带有效 Cookie 的请求返回 `415`；Cookie 无效时先返回 `401`（鉴权先于请求体校验）`[实测值]`（2026-12-05）。网关的探测请求自己带头；浏览器经代理的请求原样透传。
 
 ## 4. SSE 保活与防误杀忙闲探测
 - **SSE 流式保活**：读超时设 `read=None`；对无 `Content-Length` 的 `text/event-stream` 走上限 `64` 块 `[上游锁定值]` 的有界队列，每 `15` 秒 `[上游锁定值]` 补发 `: keepalive\n\n` 注释帧。页面里唯一的 SSE 是热更新插件 `client-hmr` 用 `fetch` 发起的 `GET /plugins/events`（`Accept: text/event-stream`），拿到非 `200` 后只记一条错误、不再自动重试 `[上游锁定值]`；流被切断后页面会重新请求（本机实测切断后 `3` 秒重请求、收到 `503`，之后 `5` 分钟内没有再请求 `[实测值]`，2026-12-09，Windows / Docker Desktop）。容器被停而这条流还开着时，网关日志会多一条带堆栈的 `unhandled request error … exc=RuntimeError` `[实测值]`（同日，容器重启与空闲休眠时各观察到一次）。
@@ -80,7 +80,7 @@ updated: 2026-12-09
 - [[PIT-013-Telemetry枚举非法]]
 - [[PIT-014-容器名不被信任与CIDR]]
 - [[PIT-015-握手端点不受Host约束]]
-- [[PIT-005-DSH握手激活后免Cookie放行]]
+- [[PIT-005-DSH的页面与API每次都要Cookie]]
 - [[PIT-021-普通429被当限流重试五次]]
 - [[PIT-028-补丁独占条目时设置写入覆盖个人行]]
 - [[phase2_precheck_contracts]]

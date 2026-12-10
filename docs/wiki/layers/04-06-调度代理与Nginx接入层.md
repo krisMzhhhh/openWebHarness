@@ -81,19 +81,21 @@ updated: 2026-12-10
 ## 动手前必读的坑
 <!-- kb:pits:start layers="04-runtime 05-proxy 06-nginx" -->
 - [[PIT-001-上游已知高危暗坑汇总]] — 上游已知高危暗坑速查表
-- [[PIT-005-DSH握手激活后免Cookie放行]] — DSH 的鉴权由启动握手「激活」，之后不带 Cookie 也放行
 - [[PIT-012-EXEC拦截点在exec-start]] — `docker-socket-proxy` 设 `EXEC=0` 时，拦截点在 `/exec/<id>/start`
 - [[PIT-014-容器名不被信任与CIDR]] — 网关按容器名拨号时 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
 - [[PIT-015-握手端点不受Host约束]] — 握手端点 `GET /?token=` 不受 Host 白名单约束
 - [[PIT-023-锁定开关仍放行删除卷]] — `docker-socket-proxy` 的 `VOLUMES=1` 连 `DELETE /volumes/<name>` 一起放行，能删掉个人卷
 - [[PIT-030-容器化网关的补丁0600致DSH启动EACCES]] — 网关跑在容器里时，渲染出的补丁是 0600，DSH 一启动就 EACCES
+- [[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]] — 在跑着真实栈的机器上拼装回收器，它会把别人栈里的壳也当成自己的回收掉
 - [[PIT-004-第5层代理复审遗留的信任边界与热路径开销]] — 第 5 层代理合入前复审的遗留问题（P2 与主要 P3 已修复）
+- [[PIT-005-DSH的页面与API每次都要Cookie]] — DSH 的 `/` 与 `/api/*` 每次请求都要 Cookie，用会自动存 Cookie 的客户端去测会误判成「握手后放行」
 - [[PIT-017-匿名卷泄漏]] — 镜像声明了 `VOLUME /home/node/.dsh`，删容器不带 `-v` 会泄漏匿名卷
 - [[PIT-018-docker-py易错点]] — docker-py `7.2.0` 的四个易错点
 - [[PIT-019-uvicorn关闭挂死]] — Windows 上对端 `FIN` 紧跟 `RST`，会让 uvicorn 关闭挂死
 - [[PIT-020-假上游keep-alive竞争]] — 握手后立刻断开的假上游，会让下一个请求偶发 `502`
 - [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] — 仓库目录带「低完整性」标签时，真机测试全部静默跳过，Python 连不上 Docker
 - [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] — 底层模块为了拿一个常量去 import 上层的包，会形成循环导入，换一个入口才报 `ImportError`
+- [[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]] — 用 `kb.py append` 追加超过 `4087` 字节的内容时，Obsidian 静默丢弃却返回成功
 - [[PIT-013-Telemetry枚举非法]] — 镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 - [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
 - [[PIT-037-httpx流式读取不保留迭代器会悄悄断开连接]] — `httpx` 流式读取不保留迭代器引用，连接会被悄悄关掉，服务端看到的是「客户端断开」

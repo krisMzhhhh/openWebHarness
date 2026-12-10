@@ -16,10 +16,12 @@ Docker Desktop cannot route from the host into a user-defined network, and no
 container publishes a port any more. So the test's own hands reach a user's DSH
 through a raw TCP relay on the open network (``House.forward``): a loopback port
 that changes nothing in the bytes, so ``Host: dsh-user-<uid>:3080`` still
-arrives as sent and the cookie DSH issues for it still counts. Code that runs
-on the host but must stand where the gateway stands — a ``DockerBackend``, a
-probe — uses ``run_in_network`` instead: a snippet in a throwaway container
-next to the user container.
+arrives as sent and the cookie DSH issues for it still counts. A module that
+assembles the gateway's own parts in this process instead — the reaper and its
+probe, the run ledger — keeps that style with three helpers: ``ShellRelays``
+lets its HTTP clients dial shells by name, ``readiness_in_network`` answers a
+``DockerBackend``'s readiness check from next to the shell, and ``llm_door``
+stands in for the LLM endpoint a shell is told to call.
 
 Everything a module creates carries its ``openharness-<prefix>`` label or its
 ``dsh-user-<prefix>-*`` name, and ``cleanup`` removes exactly that.
@@ -51,7 +53,8 @@ import yaml
 from docker.errors import DockerException, ImageNotFound, NotFound
 
 from app.proxy.handshake import extract_dsh_auth_cookie
-from app.runtime.base import MANAGED_BY, USER_LABEL, container_name, volume_name
+from app.runtime.base import MANAGED_BY, USER_LABEL, Endpoint, container_name, volume_name
+from app.runtime.docker_backend import DockerBackend
 from app.runtime.token_extractor import extract_launch_token
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -62,13 +65,6 @@ DSH_IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
 live_mark = pytest.mark.skipif(
     not os.environ.get("OPENHARNESS_LIVE_DOCKER"),
     reason="starts real containers; set OPENHARNESS_LIVE_DOCKER=1 to run",
-)
-
-PARKED_IN_PROCESS = (
-    "parked since host_port was removed (2026-12-09), not deleted: this module assembles the reaper and "
-    "the probe in the host process and moves the clock by hand, and a host process can no longer reach a "
-    "shell (no port is published; Docker Desktop does not route into a user-defined network). Step two of "
-    "the removal gives it an in-network probe; until then it is kept and not run. See docs/status.md."
 )
 
 # The switches ``deploy/docker-compose.dev.yml`` gives the socket proxy.
@@ -303,6 +299,156 @@ def forward(
         assert time.monotonic() < deadline, relay.logs().decode("utf-8", errors="replace")
         time.sleep(0.2)
     return relay, port
+
+
+# --- gateway parts assembled in this process -------------------------------------
+
+
+# The gateway's readiness check, asked from next to the shell.
+_FAVICON = """
+import asyncio, sys, time
+import httpx
+
+async def main():
+    deadline = time.monotonic() + 8
+    async with httpx.AsyncClient(trust_env=False, timeout=5) as http:
+        while True:
+            try:
+                if (await http.get(f"http://{sys.argv[1]}/favicon.svg")).status_code == 200:
+                    return 0
+            except httpx.HTTPError:
+                pass
+            if time.monotonic() >= deadline:
+                return 1
+            await asyncio.sleep(0.25)
+
+sys.exit(asyncio.run(main()))
+"""
+
+
+def readiness_in_network(client: docker.DockerClient, network: str, labels: dict[str, str]) -> Any:
+    """The readiness check of a ``DockerBackend`` assembled in this process.
+
+    The gateway's own check asks ``GET /favicon.svg`` over the Docker network. A
+    process on this host cannot, so each poll is a throwaway container next to
+    the shell asking instead; it waits a few seconds itself, so a normal boot
+    costs one such container and a shell that crashed is noticed on the next.
+    """
+
+    async def favicon(endpoint: Endpoint) -> bool:
+        code, output = await in_network(client, network, labels, _FAVICON, endpoint.authority)
+        assert code in (0, 1), output  # a prober that crashed is a test error, not "not ready"
+        return code == 0
+
+    return favicon
+
+
+class OwnShells(DockerBackend):
+    """A ``DockerBackend`` for gateway parts assembled next to a real deployment.
+
+    The gateway finds its shells by label alone, which is right in production,
+    where one gateway owns an engine. Assembled in a test on a machine that also
+    runs a real stack, it would treat that stack's shells as its own, and a
+    sweep would retire them by the test's clock: on 2026-12-10 one removed a
+    stopped shell of the developer's own stack (the volume stayed). So this
+    backend only ever lists — counts, adopts, sleeps or removes — shells whose
+    user id starts with ``user_prefix``.
+    """
+
+    def __init__(self, settings: Any, *, user_prefix: str, **options: Any) -> None:
+        super().__init__(settings, **options)
+        self._user_prefix = user_prefix
+
+    async def list_managed(self) -> list[Any]:
+        return [
+            shell for shell in await super().list_managed() if shell.user_id.startswith(self._user_prefix)
+        ]
+
+
+class _ThroughRelays(httpx.AsyncBaseTransport):
+    def __init__(self, relays: ShellRelays) -> None:
+        self._relays = relays
+        self._inner = httpx.AsyncHTTPTransport(trust_env=False)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # DSH binds its cookie to the ``Host`` it issued it for, and the gateway
+        # sends the container's name; keep that, whatever the caller set.
+        authority = request.headers.get("Host") or request.url.netloc.decode("ascii")
+        port = await self._relays.port(authority.split(":", 1)[0])
+        request.url = request.url.copy_with(host="127.0.0.1", port=port)
+        request.headers["Host"] = authority
+        return await self._inner.handle_async_request(request)
+
+
+class ShellRelays:
+    """HTTP clients, for a process in this host, that dial shells by name as the gateway does.
+
+    The gateway asks ``http://dsh-user-<uid>:3080`` with ``Host:
+    dsh-user-<uid>:3080``, a name that resolves only on the Docker network. Each
+    name gets one relay container (``forward``) with a loopback port; a client
+    made here sends the request to that port with nothing else changed, so what
+    DSH reads is what it reads in production. A shell that is asleep answers
+    with a closed connection, as a name that no longer resolves would.
+    """
+
+    def __init__(self, client: docker.DockerClient, network: str, labels: dict[str, str], prefix: str) -> None:
+        self._client = client
+        self._network = network
+        self._labels = labels
+        self._prefix = prefix
+        self._ports: dict[str, int] = {}
+        self._lock = asyncio.Lock()
+
+    def client(self, **options: Any) -> httpx.AsyncClient:
+        """An ``AsyncClient`` with no environment proxy, whose requests reach shells by name."""
+        return httpx.AsyncClient(transport=_ThroughRelays(self), trust_env=False, **options)
+
+    async def port(self, name: str) -> int:
+        """The loopback port that leads to ``name``, after starting its relay the first time."""
+        if name not in self._ports:
+            async with self._lock:
+                if name not in self._ports:
+                    self._ports[name] = await asyncio.to_thread(self._open, name)
+        return self._ports[name]
+
+    def ensure(self, name: str) -> int:
+        """The same, for a caller outside the event loop that would rather not pay for the
+        relay inside a timed request: a fixture starting a module's relays up front."""
+        if name not in self._ports:
+            self._ports[name] = self._open(name)
+        return self._ports[name]
+
+    def _open(self, name: str) -> int:
+        assert name.startswith("dsh-user-"), f"only a shell can be dialled by name here, not {name!r}"
+        username = name.removeprefix("dsh-user-")
+        return forward(self._client, self._network, self._labels, self._prefix, username)[1]
+
+
+def llm_door(client: docker.DockerClient, network: str, labels: dict[str, str], prefix: str, stub_port: int) -> Any:
+    """The LLM endpoint a shell is told to call, for a setup without a gateway container.
+
+    A shell sends its model calls to ``http://gateway:8080/internal/llm/v1/...``
+    (ADR-006), where the gateway forwards them to the model service. Parts
+    assembled in this process come without that container, so a relay that
+    answers to the name ``gateway`` carries the calls on to the model stub on
+    this host. The stub goes by the end of the path, so nothing is rewritten.
+    """
+    door = client.containers.create(
+        GATEWAY_IMAGE,
+        ["python", "-c", RELAY, "host.docker.internal", str(stub_port), "8080"],
+        name=f"{prefix}-llm-door",
+        labels=labels,
+    )
+    client.networks.get(network).connect(door, aliases=["gateway"])
+    door.start()
+    deadline = time.monotonic() + 60
+    while b"relay listening" not in door.logs():
+        assert time.monotonic() < deadline, door.logs().decode("utf-8", errors="replace")
+        time.sleep(0.2)
+    return door
 
 
 # --- the model stub and the DSH turn helpers ------------------------------------
