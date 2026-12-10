@@ -55,6 +55,7 @@ from app.runtime.docker_backend import DockerBackend
 from app.runtime.token_extractor import extract_launch_token
 from tests._live_stack import (
     DSH_IMAGE as IMAGE,
+    OwnShells,
     REPO_ROOT,
     cleanup,
     connect_engine,
@@ -88,10 +89,14 @@ def _backend(live: LiveRig, *, readiness: Any = None, **settings: Any) -> Docker
         "docker_network": NETWORK,
         "allow_insecure_cookies": True,
         "container_start_timeout_seconds": 120,
+        "_env_file": None,
     }
     values.update(settings)
-    return DockerBackend(
+    # Scope list_managed() to this module's prefix so a running dev stack on the
+    # same Docker engine does not consume MAX_RUNNING_CONTAINERS (PIT-041).
+    return OwnShells(
         Settings(**values),
+        user_prefix=f"{PREFIX}-",
         readiness=readiness,
         secrets=lambda name: SUBKEY,
         gateway_secret=GATEWAY_SECRET,
@@ -237,7 +242,7 @@ async def test_two_users_get_independent_hardened_containers(live: LiveRig) -> N
             assert environment["DSH_TRUSTED_HOSTS"] == container_name(user_id)
 
         listed = {item.user_id for item in await backend.list_managed()}
-        assert {"l4live-a", "l4live-b"} <= listed
+        assert listed == {"l4live-a", "l4live-b"}
         print(f"\n[live] cold start: l4live-a {cold_a:.2f}s, l4live-b {cold_b:.2f}s over {prober.probes} in-network probes")
     finally:
         await backend.aclose()

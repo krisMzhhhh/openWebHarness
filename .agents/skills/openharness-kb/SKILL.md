@@ -96,7 +96,7 @@ python scripts/kb.py tags --counts
 python scripts/kb.py append "log.md" "\n## YYYY-MM-DD — 简短标题\n- 变更摘要与关联 [[双链]]"
 ```
 
-一次 `append` 的内容不要超过 `4000` 字节（UTF-8）：再长会被 Obsidian 命令行静默丢弃，命令却返回成功。长了就在行边界拆成多次，每次写完读回文件确认，见 [[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]]。
+`kb.py` 对超过 `4000` 字节（UTF-8）的内容或 Obsidian CLI 静默未落盘的情况会自动改走本地文件写入（见 [[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]]）。
 
 ### 3.3 Frontmatter 规范
 

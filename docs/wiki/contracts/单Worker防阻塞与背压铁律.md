@@ -44,7 +44,7 @@ updated: 2026-12-09
 - **断连即时清理**：WS 双向转发用 `asyncio.wait(..., return_when=FIRST_COMPLETED)`，任一端断开立刻取消对端任务并关闭上游连接。
 - **无 `await` 原子释放槽位**：`finally` 块中扣减 `active_requests` / `open_streams` 计数器必须为纯内存同步操作（不 `await` 锁），防止 `CancelledError` 中断导致槽位永久泄漏、容器永远无法被回收；SSE 响应返回前与 WS `accept()` 后须无 `await` 原地调用 `convert_to_stream` 转换槽位归属。
 - **客户端静默断连**：读请求体阶段客户端断开返回 `499`，不刷错误堆栈；关闭 Uvicorn 访问日志（`--no-access-log` `[规划配置值]`）。
-- **关闭等待必须有界**：uvicorn 默认没有优雅关闭上限，没收尾的连接会让关闭一直等下去，应用的 lifespan 清理排在它后面、不会执行。Windows 上还有一层：对端「`FIN` 紧跟 `RST`」时，标准库在关闭回调里抛 `ConnectionResetError` 并漏掉一次连接分离，`wait_closed()` 永不返回 `[实测值]`（2026-12-06，见 [[PIT-019-uvicorn关闭挂死]]）。真机测试里的 `await serve_task` 必须包 `asyncio.timeout(...)`；生产部署给 uvicorn 配 `--timeout-graceful-shutdown`，并让 Compose 的 `stop_grace_period` 大于它 `[规划配置值]` `[待实测]`。
+- **关闭等待必须有界**：uvicorn 默认没有优雅关闭上限，没收尾的连接会让关闭一直等下去，应用的 lifespan 清理排在它后面、不会执行。Windows 上对端「`FIN` 紧跟 `RST`」时，标准库在关闭回调里抛 `ConnectionResetError` 并漏掉一次连接分离，`wait_closed()` 永不返回 `[实测值]`（2026-12-06，见 [[PIT-019-uvicorn关闭挂死]]）。离线测试里的 `await serve_task` 必须包 `asyncio.timeout(...)`；`docker/gateway/Dockerfile` 已配 `--timeout-graceful-shutdown 15`、`deploy/docker-compose.dev.yml` 已配 `stop_grace_period: 20s` `[规划配置值]`（本机容器化排水已实测 `[实测值]`，目标 Linux 宿主机复验仍 `[待实测]`）。
 
 ## 4. 活跃时钟与后台回收（第 7 层）
 - **打点即活跃**：HTTP 每个响应块、SSE 真实数据块、WS 双向每条消息都会 `StateStore.touch`（SSE 仅保活注释帧 `: keepalive\n\n` 与 WS 协议层 `ping/pong` 不刷新活跃时间）。**冷启动与用户重启在持有在途槽位之前先打点**：`ensure_user_endpoint` 在创建启动任务之前，`/api/me/container/restart` 在 `stop` 之前。启动阶段还没有槽位，不打点的话回收器会把「正在被唤醒」的容器当成空闲。

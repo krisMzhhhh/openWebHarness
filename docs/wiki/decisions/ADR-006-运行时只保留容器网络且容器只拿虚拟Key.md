@@ -39,12 +39,12 @@ updated: 2026-12-10
 ## 决策 3：本地联调用源码挂载
 - `deploy/docker-compose.source.yml` 是开发用的 compose 覆盖文件：把 `gateway/` 只读挂进容器的 `/src` 并设 `PYTHONPATH=/src`，网关读的就是工作区代码。不带它启动时跑的是镜像里的旧代码，见 [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]]。服务器上不要带这个文件。
 
-## 验收状态（2026-12-10）
-- 离线 `pytest`：`342` 通过、`25` 跳过 `[实测值]`（Windows）。
-- 真机五个文件全部通过 `[实测值]`（2026-12-10，Windows / Docker Desktop，引擎 `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`）：`test_docker_backend_live.py` `4` 通过（`42.04s`）、`test_proxy_live.py` `1` 通过（`14.96s`）、`test_layer6_nginx_live.py` `1` 通过（`20.06s`）、`test_layer10_live.py` `6` 通过、`1` 预期失败（`77.92s`）、`test_layer11_live.py` `3` 通过（`57.68s`）。网关都跑在容器里、读的是工作区代码。改写后到实跑之间隔了一天，当时被 [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] 挡住。
-- 首次实跑抓到并修掉四处，都是这次改动在实现上留下的错：测试里建 `DockerBackend` 没指定网络，容器落到了默认的 `openharness` 上；`injector.py` 为拿一个常量去依赖 `app.llm_proxy`，形成循环导入（[[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]）；第 11 层文件抽公共代码时丢了 `import time` 和一个常量；公共的 `launch()` 没带 `Origin`，被网关的同源校验拒绝。
-- `test_reaper_live.py` 与 `test_layer9_live.py` 于 2026-12-10 恢复并实跑通过（`5` 通过 `36.42s`、`4` 通过 `116.42s`）`[实测值]`。它们在宿主机进程里拼装回收器、台账并手拨时钟，靠 `tests/_live_stack.py` 的三个帮手够到容器：`ShellRelays`（按容器名发请求，经中继容器）、`readiness_in_network`（网内代问 `/favicon.svg`）、`llm_door`（替不在场的网关转发模型请求）。至此七份真机文件全部通过：`24` 通过、`1` 预期失败。
-- 恢复这两份时又抓到两件事：拼装出来的回收器会把同一台机器上真实栈的壳当成自己的（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]，测试后端改用只看自己前缀的 `OwnShells`）；DSH 的 `/` 与 `/api/*` 其实每次都要 Cookie，2026-12-05 的记录是反的（[[PIT-005-DSH的页面与API每次都要Cookie]]）。
+## 验收结果（2026-12-10）
+- 离线 `pytest` 全绿，新增 `test_import_order.py` 全模块首导入守卫（防 [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]）及 `LLM_METERING_ENABLED` 开关正反用例 `[实测值]`。
+- 七份真机文件全部通过（`24` 通过、`1` 预期失败 `[实测值]`，Windows / Docker Desktop，引擎 `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`）：
+  - 容器化网关拓扑（`tests/_live_stack.py` 挂载工作区代码）：`test_docker_backend_live.py`（`4` 通过）、`test_proxy_live.py`（`1` 通过）、`test_layer6_nginx_live.py`（`1` 通过）、`test_layer10_live.py`（`6` 通过、`1` 预期失败）、`test_layer11_live.py`（`3` 通过）。
+  - 宿主机进程拼装 + 手拨时钟（`test_reaper_live.py` `5` 通过、`test_layer9_live.py` `4` 通过）：经 `_live_stack.py` 的 `ShellRelays`、`readiness_in_network`、`llm_door` 接入容器网络，并用 `OwnShells` 隔离前缀（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]）。
+- 验收期间顺带落盘或更正的坑：[[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]]、[[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]、[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]、[[PIT-005-DSH的页面与API每次都要Cookie]]（详细过程见 [[log]]）。
 
 ## 关联笔记
 - [[04-06-调度代理与Nginx接入层]]、[[10-本地伴侣反向WSS与标准MCP层]]、[[11-内置LLM计量与配额治理层]]

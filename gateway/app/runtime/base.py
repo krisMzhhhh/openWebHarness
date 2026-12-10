@@ -1,11 +1,11 @@
 """Runtime slot: the ``RuntimeBackend`` and ``StateStore`` abstractions.
 
 The proxy, reaper and admin routes call these and never import ``docker``.
-Phase 1 ships ``DockerBackend``; phase 2 adds ``K8sBackend`` behind the same
+Phase 1 ships ``DockerBackend``; Phase 3 reserves ``K8sBackend`` behind the same
 interface. Methods are keyed by ``user_id`` rather than ``UserIdentity``
 because the reaper only knows container labels, never a logged-in principal.
 
-``StateStore`` is async where a remote store (Redis) is conceivable in phase 2,
+``StateStore`` is async where a remote store (Redis, Phase 3) is conceivable,
 and synchronous for in-flight slots on purpose: the proxy releases a slot in a
 ``finally`` block, and an ``await`` there can be interrupted by
 ``CancelledError`` and leak the slot for good.

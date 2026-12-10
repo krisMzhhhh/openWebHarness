@@ -42,7 +42,7 @@ updated: 2026-12-09
 - `await serve_task` 一律包 `asyncio.timeout(30)`：真机测试里的关闭等待必须有界，挂死要变成失败而不是卡住整轮。
 - 2026-12-09 起真机用例不再在宿主机上起网关：网关跑在容器里（Linux 加 `uvloop`，启动参数自带 `--timeout-graceful-shutdown`，见 `gateway/tests/_live_stack.py`），上面两条测试写法只对离线用例里直接起 uvicorn 的 `test_proxy.py`、`test_layer11_llm_proxy.py` 和 Windows 本地调试仍然适用（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。
 - Windows 本地调试加 `--timeout-graceful-shutdown 5`。
-- 生产编排：`docker/gateway/Dockerfile` 已于 2026-12-06 补 `--timeout-graceful-shutdown 10`，`deploy/docker-compose.dev.yml` 已加 `stop_grace_period: 20s`；三期的生产编排 `deploy/docker-compose.lan.yml` 须保持同样配比，并在目标 Linux 宿主机复验 `[待实测]`。
+- 生产编排：`docker/gateway/Dockerfile` 已配 `--timeout-graceful-shutdown 15`（第 11 层由 `10` 调至 `15`），`deploy/docker-compose.dev.yml` 已加 `stop_grace_period: 20s`；三期的生产编排 `deploy/docker-compose.lan.yml` 须保持同样配比，并在目标 Linux 宿主机复验 `[待实测]`。
 
 ## 关联笔记
 - [[PIT-006-第6层Nginx真机测试的关闭挂死与假上游竞争]]

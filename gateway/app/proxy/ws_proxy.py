@@ -239,21 +239,24 @@ class WsProxy:
             c2u = asyncio.create_task(_client_to_upstream())
             u2c = asyncio.create_task(_upstream_to_client())
             try:
-                done, pending = await asyncio.wait(
+                # Drain cancelled children with ``asyncio.wait`` rather than
+                # ``asyncio.gather(..., return_exceptions=True)``: cancelling a
+                # child with ``msg=None`` first causes CPython's ``gather`` to
+                # re-raise a bare ``CancelledError()`` when the outer ASGI task
+                # is cancelled concurrently, stripping AnyIO's cancel-scope marker
+                # (PIT-043).
+                await asyncio.wait(
                     {c2u, u2c}, return_when=asyncio.FIRST_COMPLETED
                 )
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-                for task in done:
-                    if not task.cancelled():
-                        task.exception()
             finally:
+                remaining = [task for task in (c2u, u2c) if not task.done()]
+                for task in remaining:
+                    task.cancel()
+                if remaining:
+                    await asyncio.wait(remaining)
                 for task in (c2u, u2c):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(c2u, u2c, return_exceptions=True)
+                    if task.done() and not task.cancelled():
+                        task.exception()
 
             # Release the per-user slot before potentially slow close handshakes.
             _release_once()

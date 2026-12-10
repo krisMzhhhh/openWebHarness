@@ -247,7 +247,7 @@ async def test_readyz_does_not_pile_up_probe_threads(tmp_path: Path, database: D
 
 
 @pytest.mark.asyncio
-async def test_database_creates_three_tables_and_wal(tmp_path: Path) -> None:
+async def test_database_creates_control_plane_tables_and_wal(tmp_path: Path) -> None:
     db_path = tmp_path / "openharness.db"
     database = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     await database.create_all()

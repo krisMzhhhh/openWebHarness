@@ -948,17 +948,42 @@ def _local_create(rel_path: str, content: str, *, overwrite: bool) -> int:
     return 0
 
 
-def cmd_write(args: argparse.Namespace, obs_args: list[str], local: Callable[[], int]) -> int:
+# Obsidian CLI silently drops ``content=`` arguments once ``content=<payload>``
+# reaches 4096 UTF-8 bytes while still exiting 0 (PIT-042).
+CLI_ARG_MAX_BYTES = 4000
+
+
+def cmd_write(
+    args: argparse.Namespace,
+    obs_args: list[str],
+    local: Callable[[], int],
+    *,
+    rel_path: str | None = None,
+) -> int:
     """Vault write via the CLI, else by hand in this repo's ``docs/``.
 
     ``append`` and ``create`` cannot break ``[[wikilinks]]``, so unlike ``move`` /
-    ``rename`` they stay available when the CLI is offline or cannot address this
-    worktree's vault.
+    ``rename`` they stay available when the CLI is offline, cannot address this
+    worktree's vault, or would exceed the CLI's 4 KiB argument ceiling (PIT-042).
     """
+    if any(len(arg.encode("utf-8")) > CLI_ARG_MAX_BYTES for arg in obs_args):
+        return local()
     cli_bin = find_obsidian_cli()
     vault, err = resolve_vault(cli_bin, args.vault) if cli_bin else (None, "未找到 Obsidian CLI")
     if vault and not err:
+        target = _local_note(rel_path) if rel_path else None
+        before = target.read_bytes() if (target and target.is_file()) else None
         proc = run_obsidian(cli_bin, vault, obs_args)
+        after = target.read_bytes() if (target and target.is_file()) else None
+        if (
+            proc.returncode == 0
+            and target is not None
+            and not proc.stdout.strip()
+            and not proc.stderr.strip()
+            and after == before
+        ):
+            print("[WARN] Obsidian CLI 返回 0 但未落盘，自动改用本地直接写入。", file=sys.stderr)
+            return local()
         _print_proc(proc)
         return proc.returncode
     print(f"[DEGRADED] Obsidian CLI 不可用（{err}），降级为直接写当前仓库的文件：", file=sys.stderr)
@@ -1115,7 +1140,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Inline content follows the CLI's `\n` convention; a file is taken as-is.
         local_content = content if args.from_file else content.replace("\\n", "\n")
         return cmd_write(
-            args, oargs, lambda: _local_create(args.path, local_content, overwrite=args.overwrite)
+            args,
+            oargs,
+            lambda: _local_create(args.path, local_content, overwrite=args.overwrite),
+            rel_path=args.path,
         )
     if args.command == "append":
         content = args.content
@@ -1123,6 +1151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args,
             ["append", f"path={args.path}", f"content={content}"],
             lambda: _local_append(args.path, content),
+            rel_path=args.path,
         )
     if args.command == "move":
         return cmd_obsidian_passthrough(args, ["move", f"path={args.path}", f"to={args.to}"])

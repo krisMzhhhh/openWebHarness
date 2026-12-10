@@ -1,7 +1,12 @@
 """FastAPI entry — settings, SQLite, health probes, and the auth / runtime slots.
 
-Run locally (from ``gateway/``; ``--timeout-graceful-shutdown`` prevents
-Windows Proactor ``wait_closed()`` hangs on aborted SSE streams)::
+User containers join ``DOCKER_NETWORK`` and publish no host port (ADR-006), so
+full-stack local development runs the containerised gateway with source mount::
+
+    docker compose -f deploy/docker-compose.dev.yml -f deploy/docker-compose.source.yml --env-file deploy/.env up -d
+
+Running ``uvicorn`` directly on the host is only for containerless portal / API
+debugging (``--timeout-graceful-shutdown`` avoids Windows Proactor hangs)::
 
     uv run uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080 --timeout-graceful-shutdown 5
 """

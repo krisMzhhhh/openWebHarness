@@ -413,3 +413,45 @@ def test_repository_docs_are_in_sync(tmp_path: Path, monkeypatch: pytest.MonkeyP
     before = _snapshot(root)
     assert "已是最新" in _sync()
     assert _snapshot(root) == before
+
+
+def test_cmd_write_bypasses_cli_over_4kb_and_recovers_from_silent_drop(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PIT-042: >4 KiB payloads skip the CLI ceiling; silent exit-0 drops fall back locally."""
+    import argparse
+    import subprocess
+
+    log_path = vault / "docs/log.md"
+    log_path.write_text("# Log\n", encoding="utf-8", newline="\n")
+    cli_calls: list[list[str]] = []
+
+    monkeypatch.setattr(kb, "find_obsidian_cli", lambda: "obsidian.com")
+    monkeypatch.setattr(kb, "resolve_vault", lambda _bin, _v: ("test-vault", None))
+
+    def fake_silent_drop(_bin: str, _vault: str, obs_args: list[str]) -> subprocess.CompletedProcess[str]:
+        cli_calls.append(obs_args)
+        return subprocess.CompletedProcess(args=obs_args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(kb, "run_obsidian", fake_silent_drop)
+    ns = argparse.Namespace(vault=None)
+
+    big_entry = "## big\n" + ("中" * 1500)
+    assert kb.cmd_write(
+        ns,
+        ["append", "path=log.md", f"content={big_entry}"],
+        lambda: kb._local_append("log.md", big_entry),
+        rel_path="log.md",
+    ) == 0
+    assert cli_calls == []  # skipped CLI directly
+    assert big_entry in log_path.read_text(encoding="utf-8")
+
+    small_entry = "## small\n- fallback works"
+    assert kb.cmd_write(
+        ns,
+        ["append", "path=log.md", f"content={small_entry}"],
+        lambda: kb._local_append("log.md", small_entry),
+        rel_path="log.md",
+    ) == 0
+    assert len(cli_calls) == 1  # tried CLI, noticed silent no-op, fell back to local write
+    assert small_entry in log_path.read_text(encoding="utf-8")

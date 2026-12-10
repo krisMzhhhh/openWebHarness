@@ -33,7 +33,7 @@ updated: 2026-12-10
 ## 1. 核心架构与前置条件
 - **规划新增路径**：`gateway/app/llm_proxy/`（虚拟子令牌池、OpenAI 兼容 SSE 流式代理、配额检查器与优雅排水器），挂载于内部路由 `/internal/llm/v1/...`；容器的 `baseURL` 规划经 `cordis.patch.yml` 改指向本路由（P2-5 先把它指向本地测试桩验证）。
 - **单一协议简化**：现有预设 Schema 仅开放 `api: openai-completions`（`gateway/app/presets/schemas.py`），代理层仅需适配单一标准流式/非流式协议。
-- **内部端点的前提（与第 10 层共用）**：容器里填的是单独配置的容器内可达网关地址（`INTERNAL_GATEWAY_URL`，默认 `http://gateway:8080`），不是 `PUBLIC_ORIGIN`；内部路由从同源校验里豁免，改用令牌加源 IP 校验（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。原先另有一条「只在 `RUNTIME_NETWORK_MODE=docker_network` 下提供」，随 `host_port` 的删除而不再需要（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。
+- **内部端点的前提（与第 10 层共用）**：容器里填容器内可达网关地址 `INTERNAL_GATEWAY_URL`（默认 `http://gateway:8080`，不用 `PUBLIC_ORIGIN`）；内部路由从同源校验豁免，改用派生令牌加源 IP 双校验（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] 与 [[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。
 - **上线强制动作（轮换旧子 Key）**：一期曾将真实受限子 Key 注入容器环境，老用户个人卷可能留存该值；切入本层前必须在内网模型网关轮换吊销旧子 Key，确保所有容器流量强制经本层计量。
 
 ## 2. 转发、记账与排水四条铁律
@@ -49,11 +49,10 @@ updated: 2026-12-10
 - 达到个人或角色日/月上限后新请求稳定返回 `429`；客户端中途断连不泄漏上游连接槽位；
 - 网关重启后，不换壳的容器仍能通过鉴权；带在途流重启网关，`20` 秒内退出且已结束轮次的用量全部落账。
 
-## 4. 实现状态与实测收口（2026-12-09）
-- **核心落地**：`gateway/app/llm_proxy/`（`tokens.py` `owhl_v1.` HMAC 派生虚拟子令牌、`usage.py` 旁路只读 `SseUsageTap`/`JsonUsageTap` 与条件补齐 `include_usage`、`store.py` 异步批写入 + 同步 `_pending_by_user` 记账防竞态与日/月配额校验、`service.py` 源 IP + 壳身份双校验与字节透传代理）、`gateway/app/routes/llm_proxy.py`（`/internal/llm/v1/...`、`/api/me/llm/quota`、`/api/admin/quotas*`、`/api/admin/llm/usage`）、`injector.py` / `docker_backend.py` 始终把容器 `baseURL` 指向内部计量代理、只给容器虚拟令牌，不再随开关退回直连（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]），`docker/gateway/Dockerfile` 已调至 `--timeout-graceful-shutdown 15` 并在 `main.py` lifespan 优先刷新落账（`LLM_USAGE_FLUSH_TIMEOUT_SECONDS=3`）。
-- **本机验证（2026-12-09，Windows / Docker Desktop）**：离线全量 `pytest` `336` 通过、`25` 跳过（含 `test_layer11_llm_proxy.py` `7` 例与解耦红线测试）`[实测值]`；生产拓扑真机 `test_layer11_live.py` `3` 通过（`65.22s`，真实 DSH 对话与标题请求入账、容器环境无真实 Key、配额超限 `429 insufficient_quota` 零重试、伪造 IP 与 Nginx `/internal/` 封禁 `403`、网关重启保活与带 `30s` 慢流 `SIGTERM` `16.06s` 优雅退出且未完成流不入账；复审后改为记未计量行，见下一条）`[实测值]`；真机回归 `test_layer10_live.py` `6` 通过、`1` 预期失败（`79.03s`）`[实测值]`。
-- **复审补丁（2026-12-09）：未计量请求留痕**。复审发现账本只记「流完整读完且带 `usage`」的请求：点停止、断网，或脚本读完正文后在 `usage` 块到达前掐断连接，都不入账且毫无痕迹；客户端显式写 `include_usage: false`，还能让流读完了也不带用量。已按 §2 第 2 条改为每个 `POST` 恰好落一行，`include_usage` 不容关闭，`aclose()` 先等被取消的流记完账再落库。复跑：离线全量 `pytest` `339` 通过、`25` 跳过（`gateway/tests/test_layer11_llm_proxy.py` `10` 例）`[实测值]`；真机 `test_layer11_live.py` `3` 通过（`59.42s`，排水用例 `SIGTERM` 后 `15.99s` 退出、已完成的 `2` 行照常入账、被取消的慢流留下 `1` 行未计量记录），真机回归 `test_layer10_live.py` `6` 通过、`1` 预期失败（`80.34s`）`[实测值]`（2026-12-09，Windows / Docker Desktop）。
-- **2026-12-09 变更（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）**：转发与鉴权常开，`LLM_METERING_ENABLED`（替代 `LLM_PROXY_ENABLED`，默认 `true`）只管计费与配额，设为 `false` 时不拦 `429`、不写账本。离线全量 `pytest` `342` 通过、`25` 跳过 `[实测值]`，新补两例：开关开或关，容器都只拿虚拟 Key；关闭后照常转发、无配额拦截、账本无行。`test_layer11_live.py` 已迁到公共脚手架 `tests/_live_stack.py`，2026-12-10 在 Windows / Docker Desktop 上实跑 `3` 通过（`57.68s`）`[实测值]`：零真实 Key 暴露、计量对齐、配额 `429`、伪造与 Nginx `/internal/` 封禁、网关重启保活；排水用例 `SIGTERM` 后 `16.06s` 退出、已完成的 `2` 行照常入账、被取消的慢流留下 `1` 行未计量记录。本页上面各条的数字是这次变更之前测的。
+## 4. 实现状态与实测收口（2026-12-10）
+- **核心落地**：`gateway/app/llm_proxy/`（`tokens.py` `owhl_v1.` HMAC 派生虚拟令牌、`usage.py` 旁路只读 `SseUsageTap`/`JsonUsageTap` 与强制补齐 `include_usage: true`、`store.py` 异步批写入 + 同步 `_pending_by_user` 防竞态与日/月配额校验、`service.py` 源 IP + 壳身份双校验、字节透传与每个 `POST` 必落一行未计量留痕）、`gateway/app/routes/llm_proxy.py`（`/internal/llm/v1/...`、`/api/me/llm/quota`、`/api/admin/quotas*`、`/api/admin/llm/usage` 含 `unmetered_count`）。
+- **转发常开、开关只管计费（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）**：`injector.py` / `docker_backend.py` 恒把容器 `baseURL` 指向网关代理、只给容器注入虚拟令牌；`LLM_METERING_ENABLED`（默认 `true`）设为 `false` 时仅跳过配额 `429` 与 `llm_usage_events` 写库，转发与鉴权照常。`docker/gateway/Dockerfile` 已调至 `--timeout-graceful-shutdown 15`，`main.py` lifespan 优先等待在途取消流记账并落库（`LLM_USAGE_FLUSH_TIMEOUT_SECONDS=3`）。
+- **本机验证（Windows / Docker Desktop `[实测值]`）**：离线 `gateway/tests/test_layer11_llm_proxy.py` 全绿（覆盖虚拟 Key 恒注入、计费开关关闭不入账、未计量留痕与排水收尾顺序）；生产拓扑真机 `test_layer11_live.py`（公共脚手架 `tests/_live_stack.py`）`3` 通过（`57.68s`~`59.92s`）：真实 DSH 对话与标题请求入账对齐、容器环境零真实 Key、配额超限 `429 insufficient_quota` 零重试、伪造 IP 与 Nginx `/internal/` 封禁 `403`、网关重启旧壳免换壳保活、带 `30s` 慢流 `SIGTERM` `16.06s` 优雅退出（已完成 `2` 行入账、被取消慢流落 `1` 行未计量记录）。
 - **仍 `[待实测]`**：真实 Linux 宿主机与真实生产模型网关长对话下的表现；上线切换前仍须在内网模型网关侧吊销轮换一期旧 `OPENHARNESS_LLM_SUBKEY`。
 
 ## 动手前必读的坑
@@ -67,7 +66,6 @@ updated: 2026-12-10
 - [[PIT-021-普通429被当限流重试五次]] — 不带英文 quota 措辞的 `429` 会被 DSH 当成限流重试 5 次，配额超限要写明 `insufficient_quota`
 - [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] — 仓库目录带「低完整性」标签时，真机测试全部静默跳过，Python 连不上 Docker
 - [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] — 底层模块为了拿一个常量去 import 上层的包，会形成循环导入，换一个入口才报 `ImportError`
-- [[PIT-042-知识库追加内容超过4087字节时静默丢弃且返回成功]] — 用 `kb.py append` 追加超过 `4087` 字节的内容时，Obsidian 静默丢弃却返回成功
 - [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
 - [[PIT-037-httpx流式读取不保留迭代器会悄悄断开连接]] — `httpx` 流式读取不保留迭代器引用，连接会被悄悄关掉，服务端看到的是「客户端断开」
 - [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]] — 不带 `docker-compose.source.yml` 启动时，网关跑的是镜像里的旧代码，改完重启也不生效

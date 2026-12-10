@@ -694,8 +694,11 @@ class HttpProxy:
                 yield item
 
         async def _close_sse() -> None:
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
+            if not reader_task.done():
+                reader_task.cancel()
+                await asyncio.wait((reader_task,))
+            if not reader_task.cancelled():
+                reader_task.exception()
             await upstream_resp.aclose()
 
         return _GuardedStreamingResponse(
