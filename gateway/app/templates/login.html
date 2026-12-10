@@ -4,37 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>登录 · OpenWebHarness</title>
-  <style>
-    :root { color-scheme: light dark; }
-    body {
-      font-family: system-ui, sans-serif;
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-    }
-    form {
-      width: min(22rem, calc(100% - 2rem));
-      display: grid;
-      gap: 0.75rem;
-    }
-    h1 { font-size: 1.25rem; margin: 0; }
-    label { display: grid; gap: 0.25rem; }
-    input, button { font: inherit; padding: 0.45rem 0.5rem; }
-    .error { margin: 0; }
-  </style>
+  <link rel="stylesheet" href="/static/owh.css">
 </head>
-<body>
-  <form method="post" action="/login">
+<body class="center">
+  <form class="panel auth" method="post" action="/login">
+    <div class="mark" aria-hidden="true"></div>
     <h1>OpenWebHarness</h1>
+    <p class="muted center-text">登录后进入你的工作空间</p>
     <!--error-->
-    <label>用户名
-      <input name="username" autocomplete="username" required>
+    <label class="field">用户名
+      <input name="username" autocomplete="username" required autofocus>
     </label>
-    <label>密码
+    <label class="field">密码
       <input name="password" type="password" autocomplete="current-password" required>
     </label>
-    <button type="submit">登录</button>
+    <button class="btn btn-primary" type="submit">登录</button>
   </form>
 </body>
 </html>

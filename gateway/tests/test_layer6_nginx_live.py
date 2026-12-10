@@ -332,6 +332,35 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
         )
         assert answered["type"] == "item", answered
 
+    # 1b. The gateway's own pages over the same Nginx: their stylesheet and script,
+    # the sign-in page that needs them, and the admin console at its one address.
+    async with httpx.AsyncClient(base_url=origin, verify=context, trust_env=False, timeout=30.0) as pages:
+        stylesheet = await pages.get("/static/owh.css")
+        assert stylesheet.status_code == 200, stylesheet.text[:200]
+        assert stylesheet.headers["content-type"].startswith("text/css")
+        assert stylesheet.headers["cache-control"] == "no-cache"
+        script = await pages.get("/static/admin.js")
+        assert script.status_code == 200, script.text[:200]
+        assert "javascript" in script.headers["content-type"]
+        assert (await pages.get("/static/no-such-file.js")).status_code == 404
+        sign_in = await pages.get("/login")
+        assert sign_in.status_code == 200 and "/static/owh.css" in sign_in.text
+
+        admin_login = await pages.post(
+            "/login",
+            json={"username": ADMIN[0], "password": ADMIN[1]},
+            headers={"origin": origin},
+        )
+        assert admin_login.status_code == 200, admin_login.text[:200]
+        moved = await pages.get("/admin/containers", follow_redirects=False)
+        assert (moved.status_code, moved.headers["location"]) == (303, "/admin")
+        console = await pages.get("/admin")
+        assert console.status_code == 200, console.text[:200]
+        assert console.headers["cache-control"] == "no-store"
+        assert 'src="/static/admin.js"' in console.text
+        overview = await pages.get("/api/admin/overview")
+        assert overview.status_code == 200 and "companion_online" in overview.text
+
     # 2. >32 MiB upload + high-rate SSE abrupt disconnect over Nginx HTTPS
     async with httpx.AsyncClient(base_url=origin, verify=context, trust_env=False, timeout=60.0) as stream_client:
         login = await stream_client.post(
@@ -407,6 +436,7 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
         assert 429 in statuses
     print(
         f"\n[live] nginx https: real DSH shell up in {boot:.1f}s, page + bundle + session/list + WebSocket "
-        f"served; {upload_size // (1024 * 1024)} MiB uploaded and 301 MiB refused with 413; SSE flood "
+        f"served; gateway's own stylesheet, script and admin console served; "
+        f"{upload_size // (1024 * 1024)} MiB uploaded and 301 MiB refused with 413; SSE flood "
         f"dropped by the gateway when the client went"
     )

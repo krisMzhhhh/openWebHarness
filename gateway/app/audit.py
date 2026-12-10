@@ -7,7 +7,8 @@ older than ``AUDIT_RETENTION_DAYS``.
 This is a slot beside ``AuthProvider`` and ``PresetInjector``: the composition
 root builds it on the database and hands it to routes as ``app.state.audit``,
 so ``routes/`` and ``proxy/`` keep their distance from ``app.db`` (AGENTS.md
-red line 2, enforced by ``test_routes_do_not_import_the_user_table_or_docker``).
+red line 2, enforced by ``test_routes_never_import_docker`` and
+``test_routes_and_proxy_never_reach_the_database_directly``).
 
 ``detail`` is free text for humans. Callers put field names, reasons and
 durations there — never a password, token or key.
@@ -27,8 +28,9 @@ from app.db.models import AuditLog
 logger = logging.getLogger(__name__)
 
 AUDIT_PAGE_MAX = 200
-_ACTION_MAX = 64
-_TARGET_MAX = 255
+# Column widths: a longer ``action`` or ``target`` is cut, and the admin API refuses to filter on one.
+AUDIT_ACTION_MAX = 64
+AUDIT_TARGET_MAX = 255
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +64,8 @@ class AuditStore:
             session.add(
                 AuditLog(
                     actor_user_id=actor,
-                    action=action[:_ACTION_MAX],
-                    target=target[:_TARGET_MAX] if target else None,
+                    action=action[:AUDIT_ACTION_MAX],
+                    target=target[:AUDIT_TARGET_MAX] if target else None,
                     detail=detail,
                 )
             )
@@ -79,13 +81,33 @@ class AuditStore:
             await session.commit()
         return int(result.rowcount or 0)
 
-    async def recent(self, *, limit: int = 50, offset: int = 0) -> list[AuditEntry]:
-        """Newest first."""
+    async def recent(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        action: str | None = None,
+        target: str | None = None,
+    ) -> list[AuditEntry]:
+        """Newest first, narrowed to one exact ``action`` and/or one exact ``target`` when given.
+
+        Neither column is indexed: a filtered read scans what retention left
+        (``AUDIT_RETENTION_DAYS``), which is why the filters are exact.
+        """
         limit = max(1, min(limit, AUDIT_PAGE_MAX))
+        conditions = []
+        if action:
+            conditions.append(AuditLog.action == action)
+        if target:
+            conditions.append(AuditLog.target == target)
         async with self._db.session_factory() as session:
             rows = (
                 await session.scalars(
-                    select(AuditLog).order_by(AuditLog.id.desc()).limit(limit).offset(max(0, offset))
+                    select(AuditLog)
+                    .where(*conditions)
+                    .order_by(AuditLog.id.desc())
+                    .limit(limit)
+                    .offset(max(0, offset))
                 )
             ).all()
         return [
@@ -99,6 +121,16 @@ class AuditStore:
             )
             for row in rows
         ]
+
+    async def actions(self) -> list[str]:
+        """Every ``action`` currently in the trail, alphabetically."""
+        async with self._db.session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(AuditLog.action).distinct().order_by(AuditLog.action.asc())
+                )
+            ).all()
+        return list(rows)
 
 
 async def record_audit(

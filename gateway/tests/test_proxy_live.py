@@ -71,9 +71,13 @@ async def test_end_to_end_gateway_proxy_against_real_dsh(stack: Stack, house: Ho
         cookie_val = client.cookies.get(COOKIE)
         assert cookie_val is not None
 
+        # The launching page's logic lives in /static/portal.js; the gateway serves that file too.
         launching = await client.get("/")
         assert launching.status_code == 200
-        assert "/api/me/container/launch" in launching.text
+        assert 'src="/static/portal.js"' in launching.text
+        script = await client.get("/static/portal.js")
+        assert script.status_code == 200, script.text[:200]
+        assert "/api/me/container/launch" in script.text
 
         boot = await house.launch(client, USER_ID)
 

@@ -7,61 +7,31 @@ never accesses database models directly.
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
-from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.audit import record_audit
-from app.auth.base import UserIdentity
+from app.auth.llm_tokens import VALID_SOURCE_TYPES
 from app.config import LLM_INTERNAL_PATH
 from app.llm_proxy import (
     VALID_QUOTA_SCOPES,
     VALID_SORT_FIELDS,
-    VALID_SOURCE_TYPES,
     LlmProxyService,
 )
 from app.routes.auth import resolve_identity
+from app.routes.common import NO_STORE, json_error, read_json_object, require_admin
 from app.runtime.base import RuntimeBackend
 
 router = APIRouter(tags=["llm-proxy"])
 
-_NO_STORE = {"cache-control": "no-store"}
-_MAX_BODY = 4096
 _SCOPE_KEY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
-
-
-def _json(status_code: int, detail: str) -> JSONResponse:
-    return JSONResponse({"detail": detail}, status_code=status_code, headers=_NO_STORE)
 
 
 def _llm_proxy(request: Request) -> LlmProxyService | None:
     return getattr(request.app.state, "llm_proxy", None)
-
-
-async def _require_admin(request: Request) -> UserIdentity | Response:
-    identity = await resolve_identity(request)
-    if identity is None:
-        return _json(401, "unauthenticated")
-    if not identity.is_admin:
-        return _json(403, "forbidden")
-    return identity
-
-
-async def _read_object(request: Request) -> dict[str, Any] | Response:
-    raw = await request.body()
-    if len(raw) > _MAX_BODY:
-        return _json(400, "invalid request")
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return _json(400, "invalid request")
-    if not isinstance(payload, dict):
-        return _json(400, "invalid request")
-    return payload
 
 
 def _parse_iso_datetime(raw: str | None) -> datetime | None:
@@ -90,7 +60,7 @@ async def internal_llm_proxy(request: Request, subpath: str) -> Response:
                 }
             },
             status_code=503,
-            headers=_NO_STORE,
+            headers=NO_STORE,
         )
     runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
     return await proxy.forward(request, subpath, runtime)
@@ -100,22 +70,22 @@ async def internal_llm_proxy(request: Request, subpath: str) -> Response:
 async def my_llm_quota(request: Request) -> JSONResponse:
     identity = await resolve_identity(request)
     if identity is None:
-        return _json(401, "unauthenticated")
+        return json_error(401, "unauthenticated")
     proxy = _llm_proxy(request)
     if proxy is None or proxy.store is None:
-        return _json(503, "llm metering unavailable")
+        return json_error(503, "llm metering unavailable")
     status = await proxy.get_user_quota_status(identity.user_id, identity.role)
-    return JSONResponse(status, headers=_NO_STORE)
+    return JSONResponse(status, headers=NO_STORE)
 
 
 @router.get("/api/admin/quotas")
 async def list_quotas(request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     proxy = _llm_proxy(request)
     if proxy is None or proxy.store is None:
-        return _json(503, "llm metering unavailable")
+        return json_error(503, "llm metering unavailable")
     policies = await proxy.store.list_quotas()
     return JSONResponse(
         {
@@ -131,37 +101,42 @@ async def list_quotas(request: Request) -> Response:
                 for item in policies
             ]
         },
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )
 
 
 @router.put("/api/admin/quotas/{scope_type}/{scope_key}")
 async def upsert_quota(scope_type: str, scope_key: str, request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     proxy = _llm_proxy(request)
     if proxy is None or proxy.store is None:
-        return _json(503, "llm metering unavailable")
+        return json_error(503, "llm metering unavailable")
     if scope_type not in VALID_QUOTA_SCOPES or not _SCOPE_KEY_RE.fullmatch(scope_key):
-        return _json(400, "invalid quota scope")
+        return json_error(400, "invalid quota scope")
 
-    payload = await _read_object(request)
+    payload = await read_json_object(request)
     if isinstance(payload, Response):
         return payload
 
     allowed_fields = {"daily_limit_tokens", "monthly_limit_tokens"}
     unknown = set(payload) - allowed_fields
     if unknown:
-        return _json(400, f"unknown field: {sorted(unknown)[0]}")
+        return json_error(400, f"unknown field: {sorted(unknown)[0]}")
     if not payload:
-        return _json(400, "no quota fields provided")
+        return json_error(400, "no quota fields provided")
+    # The store replaces the whole policy. A missing limit would silently
+    # become "unlimited", so a caller must state both; ``null`` means unlimited.
+    missing = sorted(allowed_fields - set(payload))
+    if missing:
+        return json_error(400, f"missing field: {missing[0]}; send both limits, null for unlimited")
 
     daily_raw = payload.get("daily_limit_tokens")
     monthly_raw = payload.get("monthly_limit_tokens")
     for name, val in (("daily_limit_tokens", daily_raw), ("monthly_limit_tokens", monthly_raw)):
         if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
-            return _json(400, f"invalid {name}")
+            return json_error(400, f"invalid {name}")
 
     policy = await proxy.store.upsert_quota(
         scope_type,
@@ -188,20 +163,20 @@ async def upsert_quota(scope_type: str, scope_key: str, request: Request) -> Res
                 "updated_at": policy.updated_at.isoformat(),
             }
         },
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )
 
 
 @router.delete("/api/admin/quotas/{scope_type}/{scope_key}")
 async def delete_quota(scope_type: str, scope_key: str, request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     proxy = _llm_proxy(request)
     if proxy is None or proxy.store is None:
-        return _json(503, "llm metering unavailable")
+        return json_error(503, "llm metering unavailable")
     if scope_type not in VALID_QUOTA_SCOPES or not _SCOPE_KEY_RE.fullmatch(scope_key):
-        return _json(400, "invalid quota scope")
+        return json_error(400, "invalid quota scope")
 
     deleted = await proxy.store.delete_quota(scope_type, scope_key)
     if deleted:
@@ -211,7 +186,7 @@ async def delete_quota(scope_type: str, scope_key: str, request: Request) -> Res
             action="admin.quota_delete",
             target=f"{scope_type}:{scope_key}",
         )
-    return JSONResponse({"deleted": deleted}, headers=_NO_STORE)
+    return JSONResponse({"deleted": deleted}, headers=NO_STORE)
 
 
 @router.get("/api/admin/llm/usage")
@@ -227,22 +202,22 @@ async def admin_llm_usage(
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     proxy = _llm_proxy(request)
     if proxy is None or proxy.store is None:
-        return _json(503, "llm metering unavailable")
+        return json_error(503, "llm metering unavailable")
     if source_type is not None and source_type not in VALID_SOURCE_TYPES:
-        return _json(400, "invalid source_type")
+        return json_error(400, "invalid source_type")
     if sort_by not in VALID_SORT_FIELDS:
-        return _json(400, "invalid sort_by")
+        return json_error(400, "invalid sort_by")
 
     try:
         start_dt = _parse_iso_datetime(start)
         end_dt = _parse_iso_datetime(end)
     except ValueError:
-        return _json(400, "invalid start or end timestamp")
+        return json_error(400, "invalid start or end timestamp")
 
     result = await proxy.store.query_usage(
         user_id=user_id,
@@ -255,10 +230,18 @@ async def admin_llm_usage(
         limit=limit,
         offset=offset,
     )
+    # The console's "today" and "this month" count usage from these instants,
+    # in the zone the quota itself counts in — not in the browser's zone.
+    day_start, month_start = proxy.store.quota_window_starts()
     return JSONResponse(
         {
             "metering_enabled": proxy.metering_enabled,
             "active_streams": proxy.active_streams,
+            "quota_windows": {
+                "day_start": day_start.isoformat(),
+                "month_start": month_start.isoformat(),
+                "utc_offset_hours": request.app.state.settings.llm_quota_utc_offset_hours,
+            },
             "summary": {
                 "request_count": result.summary.request_count,
                 "prompt_tokens": result.summary.prompt_tokens,
@@ -320,5 +303,5 @@ async def admin_llm_usage(
             "limit": limit,
             "offset": offset,
         },
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )

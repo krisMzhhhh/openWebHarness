@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
+from app.auth.llm_tokens import LlmTokenClaims, parse_and_verify_llm_token
 from app.companion.tokens import normalize_ip
 from app.config import Settings
 from app.llm_proxy.store import (
@@ -25,7 +26,6 @@ from app.llm_proxy.store import (
     QuotaCheckResult,
     UsageRecord,
 )
-from app.llm_proxy.tokens import LlmTokenClaims, parse_and_verify_llm_token
 from app.llm_proxy.usage import (
     JsonUsageTap,
     SseUsageTap,

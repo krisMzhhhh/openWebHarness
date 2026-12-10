@@ -3,260 +3,321 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>运维概览 · OpenWebHarness</title>
-  <style>
-    :root { color-scheme: light dark; }
-    body {
-      font-family: system-ui, sans-serif;
-      margin: 0;
-      padding: 1.5rem 1rem;
-      line-height: 1.5;
-    }
-    main {
-      max-width: 76rem;
-      margin: 0 auto;
-      display: grid;
-      gap: 1.5rem;
-    }
-    header, nav {
-      display: flex;
-      align-items: baseline;
-      gap: 1rem;
-      flex-wrap: wrap;
-    }
-    header { justify-content: space-between; }
-    h1 { font-size: 1.25rem; margin: 0; }
-    h2 { font-size: 1.05rem; margin: 0 0 0.5rem; }
-    p { margin: 0; }
-    .cards {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-      gap: 0.75rem;
-    }
-    .card {
-      border: 1px solid currentColor;
-      border-radius: 0.4rem;
-      padding: 0.7rem 0.9rem;
-    }
-    .card .value { font-size: 1.5rem; font-weight: 600; }
-    .muted { opacity: 0.7; font-size: 0.9rem; }
-    .error { color: #c0392b; font-size: 0.9rem; }
-    .table-wrap { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
-    th, td {
-      text-align: left;
-      padding: 0.35rem 0.6rem;
-      border-bottom: 1px solid currentColor;
-      white-space: nowrap;
-    }
-    .hidden { display: none; }
-  </style>
+  <title>管理后台 · OpenWebHarness</title>
+  <link rel="stylesheet" href="/static/owh.css">
 </head>
 <body>
-  <main>
-    <header>
-      <h1>运维概览（只读）</h1>
-      <nav><a href="/">返回首页</a></nav>
-    </header>
-    <p class="muted">管理员：<strong><!--username--></strong></p>
-    <p id="meta" class="muted">正在读取…</p>
-    <p id="error" class="error hidden">读取失败，显示的是上一次成功获取的数据。</p>
+  <header class="topbar">
+    <span class="brand">OpenWebHarness <span class="brand-sub">管理后台</span></span>
+    <div class="topbar-right">
+      <span class="muted">管理员：<strong><!--username--></strong></span>
+      <a href="/">返回首页</a>
+      <form class="inline-form" method="post" action="/logout">
+        <button class="btn btn-small" type="submit">退出登录</button>
+      </form>
+    </div>
+  </header>
 
-    <div class="cards">
-      <div class="card">
-        <div class="value" id="running">—</div>
-        <div>运行中容器</div>
-      </div>
-      <div class="card">
-        <div class="value" id="stopped">—</div>
-        <div>已休眠容器</div>
-      </div>
-      <div class="card">
-        <div class="value" id="skips">—</div>
-        <div>防误杀跳过次数</div>
-        <div class="muted" id="skips-detail"></div>
-      </div>
-      <div class="card">
-        <div class="value" id="reaper">—</div>
-        <div>回收器</div>
-        <div class="muted" id="reaper-detail"></div>
+  <nav class="tabs">
+    <a class="tab" id="tab-containers" href="#containers">容器</a>
+    <a class="tab" id="tab-tokens" href="#tokens">Token</a>
+    <a class="tab" id="tab-accounts" href="#accounts">账号</a>
+    <a class="tab" id="tab-audit" href="#audit">审计</a>
+  </nav>
+
+  <main class="page">
+    <div class="toolbar">
+      <p class="muted" id="meta"></p>
+      <div class="actions">
+        <p class="banner banner-bad" id="error" hidden></p>
+        <button class="btn" id="refresh" type="button">刷新</button>
       </div>
     </div>
 
-    <section>
-      <h2>容器</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>用户</th><th>角色</th><th>状态</th><th>最近活跃</th><th>空闲时长</th>
-              <th>在途请求</th><th>最近探测</th><th>创建时间</th><th>停机时间</th>
-            </tr>
-          </thead>
-          <tbody id="containers"></tbody>
-        </table>
+    <section class="view" id="view-containers" hidden>
+      <div class="cards">
+        <div class="card">
+          <div class="value" id="c-running">—</div>
+          <div class="label">运行中 / 上限</div>
+        </div>
+        <div class="card">
+          <div class="value" id="c-stopped">—</div>
+          <div class="label">已休眠</div>
+        </div>
+        <div class="card">
+          <div class="value" id="c-evictions">—</div>
+          <div class="label">满载腾位（累计）</div>
+        </div>
+        <div class="card">
+          <div class="value" id="c-skips">—</div>
+          <div class="label">防误杀跳过</div>
+          <div class="note" id="c-skips-note"></div>
+        </div>
+        <div class="card">
+          <div class="value" id="c-reaper">—</div>
+          <div class="label">回收器</div>
+          <div class="note" id="c-reaper-note"></div>
+        </div>
       </div>
+      <section class="panel">
+        <div class="section-head">
+          <h2>容器</h2>
+          <span class="muted">只读视图：这里不提供休眠或重启</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>用户</th><th>角色</th><th>状态</th><th title="本次连续运行的时长">本次运行</th>
+                <th title="历史累计运行时长">累计运行</th>
+                <th>最近活跃</th><th>空闲</th><th title="在途请求与常驻长连接数">在途</th>
+                <th title="回收器最近一次向 DSH 探测的结果">探测</th><th title="该用户的本地伴侣是否在线">伴侣</th>
+                <th title="当前生效的预设版本">预设版本</th><th>创建时间</th><th>停机时间</th>
+              </tr>
+            </thead>
+            <tbody id="containers"></tbody>
+          </table>
+        </div>
+      </section>
     </section>
 
-    <section>
-      <h2>审计记录</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>详情</th></tr>
-          </thead>
-          <tbody id="audit"></tbody>
-        </table>
+    <section class="view" id="view-tokens" hidden>
+      <p class="banner banner-warn" id="t-metering" hidden></p>
+      <div class="cards">
+        <div class="card">
+          <div class="value" id="t-total">—</div>
+          <div class="label">累计消耗（当前筛选）</div>
+          <div class="note" id="t-total-note"></div>
+        </div>
+        <div class="card">
+          <div class="value" id="t-day">—</div>
+          <div class="label">今日消耗</div>
+          <div class="note" id="t-day-note"></div>
+        </div>
+        <div class="card">
+          <div class="value" id="t-month">—</div>
+          <div class="label">本月消耗</div>
+          <div class="note" id="t-month-note"></div>
+        </div>
       </div>
+      <form class="filters" id="t-filters">
+        <label class="field">账号
+          <input class="input" name="user_id" placeholder="user_id" autocomplete="off">
+        </label>
+        <label class="field">角色
+          <input class="input" name="role" placeholder="如 default" autocomplete="off">
+        </label>
+        <label class="field">模型
+          <input class="input" name="model" placeholder="模型名" autocomplete="off">
+        </label>
+        <label class="field">容器类型
+          <select class="select" name="source_type">
+            <option value="">全部</option>
+            <option value="user">员工</option>
+            <option value="template">模板</option>
+          </select>
+        </label>
+        <label class="field">起始时间
+          <input class="input" type="datetime-local" name="start">
+        </label>
+        <label class="field">结束时间
+          <input class="input" type="datetime-local" name="end">
+        </label>
+        <label class="field">排序
+          <select class="select" name="sort_by">
+            <option value="created_at">时间最新</option>
+            <option value="total_tokens">合计最多</option>
+            <option value="prompt_tokens">输入最多</option>
+            <option value="completion_tokens">输出最多</option>
+            <option value="cached_tokens">缓存命中最多</option>
+            <option value="latency_ms">延迟最高</option>
+          </select>
+        </label>
+        <label class="field">每页
+          <select class="select" name="limit">
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+        </label>
+        <button class="btn btn-primary" type="submit">查询</button>
+        <button class="btn" type="button" id="t-reset">清空条件</button>
+      </form>
+      <div class="split">
+        <section class="panel">
+          <h2>按角色</h2>
+          <div class="bars" id="t-by-role"></div>
+        </section>
+        <section class="panel">
+          <h2>按模型</h2>
+          <div class="bars" id="t-by-model"></div>
+        </section>
+        <section class="panel">
+          <h2>账号排行</h2>
+          <div class="bars" id="t-by-user"></div>
+        </section>
+      </div>
+      <section class="panel">
+        <div class="section-head">
+          <h2>用量明细</h2>
+          <span class="muted" id="t-streams"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th><th>账号</th><th>角色</th><th>类型</th><th>模型</th>
+                <th class="num">输入</th><th class="num">输出</th><th class="num">缓存命中</th>
+                <th class="num">合计</th><th class="num">延迟</th><th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="t-rows"></tbody>
+          </table>
+          <div class="pager">
+            <button class="btn btn-small" id="t-prev" type="button">上一页</button>
+            <span id="t-offset"></span>
+            <button class="btn btn-small" id="t-next" type="button">下一页</button>
+          </div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="section-head">
+          <h2>配额</h2>
+          <button class="btn" id="q-new" type="button">新增配额</button>
+        </div>
+        <p class="muted">个人配额优先于角色默认配额。留空表示不限。</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>范围</th><th>对象</th><th class="num">每日上限</th><th class="num">每月上限</th>
+                <th>修改人</th><th>修改时间</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="q-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="view" id="view-accounts" hidden>
+      <section class="panel">
+        <div class="section-head">
+          <h2>账号</h2>
+          <button class="btn" id="a-new" type="button">新建账号</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>用户名</th><th>角色</th><th>管理员</th><th>状态</th>
+                <th>创建时间</th><th>最近登录</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="a-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>角色</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>角色</th><th>名称</th><th>说明</th><th class="num">账号数</th></tr>
+            </thead>
+            <tbody id="a-roles"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="view" id="view-audit" hidden>
+      <form class="filters" id="au-filters">
+        <label class="field">动作
+          <select class="select" name="action">
+            <option value="">全部</option>
+          </select>
+        </label>
+        <label class="field">目标（精确匹配）
+          <input class="input" name="target" placeholder="用户名或 user_id" autocomplete="off">
+        </label>
+        <button class="btn btn-primary" type="submit">查询</button>
+        <button class="btn" type="button" id="au-reset">清空条件</button>
+      </form>
+      <section class="panel">
+        <div class="section-head">
+          <h2>操作审计</h2>
+          <span class="muted">只追加，不可修改</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>详情</th></tr>
+            </thead>
+            <tbody id="au-rows"></tbody>
+          </table>
+          <div class="pager">
+            <button class="btn btn-small" id="au-prev" type="button">上一页</button>
+            <span id="au-offset"></span>
+            <button class="btn btn-small" id="au-next" type="button">下一页</button>
+          </div>
+        </div>
+      </section>
     </section>
   </main>
-  <script>
-    (function () {
-      const REFRESH_MS = 10000;
-      const STATE = {
-        running: "运行中", exited: "已休眠", created: "已创建", dead: "已失效",
-        paused: "已暂停", restarting: "重启中", removing: "移除中"
-      };
-      const PROBE = { idle: "无运行任务", busy: "任务运行中", unknown: "无法确认" };
 
-      function $(id) { return document.getElementById(id); }
-      function setText(id, text) { $(id).textContent = text; }
-      function toggle(id, visible) { $(id).classList.toggle("hidden", !visible); }
+  <dialog id="quota-dialog">
+    <form class="dialog-body" id="quota-form">
+      <h2 id="quota-title">配额</h2>
+      <p class="muted">保存即整体替换：以这里的两项为准，留空表示不限。</p>
+      <label class="field">范围
+        <select class="select" name="scope_type">
+          <option value="role">角色</option>
+          <option value="user">个人</option>
+        </select>
+      </label>
+      <label class="field">对象（角色名或 user_id）
+        <input class="input" name="scope_key" maxlength="64" required autocomplete="off">
+      </label>
+      <label class="field">每日上限（Token）
+        <input class="input" name="daily" type="number" min="0" step="1" placeholder="不限">
+      </label>
+      <label class="field">每月上限（Token）
+        <input class="input" name="monthly" type="number" min="0" step="1" placeholder="不限">
+      </label>
+      <p class="error" id="quota-error" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="quota-cancel">取消</button>
+        <button class="btn btn-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
 
-      // Every dynamic value goes through textContent: nothing from the API is ever parsed as HTML.
-      function fill(id, rows) {
-        const body = $(id);
-        while (body.firstChild) body.removeChild(body.firstChild);
-        for (const values of rows) {
-          const row = document.createElement("tr");
-          for (const value of values) {
-            const cell = document.createElement("td");
-            cell.textContent = value;
-            row.appendChild(cell);
-          }
-          body.appendChild(row);
-        }
-      }
+  <dialog id="account-dialog">
+    <form class="dialog-body" id="account-form">
+      <h2 id="account-title">新建账号</h2>
+      <label class="field">用户名
+        <input class="input" name="username" autocomplete="off" maxlength="64">
+      </label>
+      <label class="field" id="account-password-field">
+        <span id="account-password-label">密码</span>
+        <input class="input" name="password" type="password" autocomplete="new-password">
+      </label>
+      <label class="field">角色
+        <select class="select" name="role"></select>
+      </label>
+      <div class="checks">
+        <label class="check"><input type="checkbox" name="is_admin"> 管理员</label>
+        <label class="check" id="account-disabled-field"><input type="checkbox" name="is_disabled"> 已停用</label>
+      </div>
+      <p class="error" id="account-error" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="account-cancel">取消</button>
+        <button class="btn btn-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
 
-      function time(iso) {
-        return iso ? new Date(iso).toLocaleString() : "—";
-      }
-
-      function duration(seconds) {
-        if (seconds === null || seconds === undefined) return "—";
-        const minutes = Math.floor(seconds / 60);
-        if (minutes < 1) return "不足 1 分钟";
-        if (minutes < 60) return minutes + " 分钟";
-        return Math.floor(minutes / 60) + " 小时 " + (minutes % 60) + " 分";
-      }
-
-      async function getJson(url) {
-        const resp = await fetch(url, { credentials: "same-origin", cache: "no-store" });
-        if (resp.status === 401) {
-          window.location.replace("/login");
-          return null;
-        }
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        return resp.json();
-      }
-
-      function renderOverview(data) {
-        const totals = data.totals || {};
-        setText("running", totals.running + " / " + data.capacity);
-        setText("stopped", String(totals.stopped));
-        const activity = data.reaper && data.reaper.activity;
-        if (activity) {
-          setText("skips", String(activity.probe_skips));
-          setText(
-            "skips-detail",
-            "任务运行中 " + activity.skips_busy + " · 无法确认 " + activity.skips_unknown +
-              " · 共探测 " + activity.probes + " 次"
-          );
-        } else {
-          setText("skips", "—");
-          setText("skips-detail", "");
-        }
-        if (!data.reaper) {
-          setText("reaper", "未装配");
-          setText("reaper-detail", "");
-        } else if (data.reaper.error) {
-          setText("reaper", "异常退出");
-          setText("reaper-detail", data.reaper.error + " · 重启网关前不会回收任何容器");
-        } else if (!data.reaper.running) {
-          setText("reaper", "已停用");
-          setText("reaper-detail", "容器将保持运行，直到手动停止");
-        } else {
-          setText("reaper", "运行中");
-          setText(
-            "reaper-detail",
-            "每 " + data.reaper.interval_seconds + " 秒巡检 · 空闲 " +
-              data.reaper.idle_stop_minutes + " 分钟休眠 · 停机 " +
-              data.reaper.stopped_remove_hours + " 小时清壳 · 审计留存 " +
-              data.reaper.audit_retention_days + " 天"
-          );
-        }
-        fill(
-          "containers",
-          (data.containers || []).map(function (item) {
-            const probe = item.last_probe;
-            return [
-              item.user_id,
-              item.role || "—",
-              STATE[item.state] || item.state,
-              time(item.last_active),
-              duration(item.idle_seconds),
-              item.open_streams > 0
-                ? (item.active_requests ?? 0) + "（长连接 " + item.open_streams + "）"
-                : String(item.active_requests ?? item.in_flight),
-              probe ? (PROBE[probe.verdict] || probe.verdict) + " · " + time(probe.at) : "—",
-              time(item.created_at),
-              time(item.finished_at)
-            ];
-          })
-        );
-      }
-
-      function renderAudit(data) {
-        fill(
-          "audit",
-          (data.items || []).map(function (entry) {
-            return [
-              time(entry.created_at),
-              entry.actor_user_id || "系统",
-              entry.action,
-              entry.target || "—",
-              entry.detail || ""
-            ];
-          })
-        );
-      }
-
-      async function refresh() {
-        let redirecting = false;
-        try {
-          const results = await Promise.all([
-            getJson("/api/admin/overview"),
-            getJson("/api/admin/audit?limit=50")
-          ]);
-          if (results[0] === null || results[1] === null) {
-            redirecting = true;
-            return;
-          }
-          renderOverview(results[0]);
-          renderAudit(results[1]);
-          toggle("error", false);
-          setText("meta", "更新于 " + new Date().toLocaleTimeString() + " · 每 10 秒自动刷新");
-        } catch (_err) {
-          toggle("error", true);
-        } finally {
-          if (!redirecting) {
-            setTimeout(refresh, REFRESH_MS);
-          }
-        }
-      }
-
-      refresh();
-    })();
-  </script>
+  <script type="module" src="/static/admin.js"></script>
 </body>
 </html>

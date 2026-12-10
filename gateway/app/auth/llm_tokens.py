@@ -4,6 +4,10 @@ Tokens are derived via HMAC-SHA256 from ``GATEWAY_SECRET`` and the container's
 identity ``(user_id, role, source_type, shell_id)``, so they survive gateway
 restarts and container sleep/wake without storing secrets in SQLite or
 exposing the real upstream LLM key inside user containers (ADR-004).
+
+It lives in ``app.auth``, beside the arithmetic it builds on, because two
+packages need it and neither may import the other for it: ``app.runtime``
+mints the token into a container's environment, ``app.llm_proxy`` verifies it.
 """
 
 from __future__ import annotations

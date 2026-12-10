@@ -30,9 +30,9 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 import app.main as main_module
-from app.config import Settings
+from app.auth.llm_tokens import parse_and_verify_llm_token
+from app.config import LLM_TOKEN_ENV, Settings
 from app.db.database import Database
-from app.llm_proxy import LLM_TOKEN_ENV, parse_and_verify_llm_token
 from app.main import create_app
 from app.presets.schemas import (
     PATCH_MOUNT,

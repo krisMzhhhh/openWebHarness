@@ -65,6 +65,7 @@ REAPER_LOGGER = "app.runtime.reaper"
 ADMIN_PATHS = (
     "/api/admin/overview",
     "/api/admin/audit",
+    "/api/admin/audit/actions",
     "/api/admin/users",
     "/api/admin/roles",
 )
@@ -1374,11 +1375,11 @@ async def test_audit_rows_are_cut_to_their_columns_and_read_back_in_utc(
 # --- admin: the read-only operations view --------------------------------------
 
 
-async def test_the_ops_view_and_its_apis_are_for_admins_only(apps: Apps) -> None:
+async def test_the_console_and_its_apis_are_for_admins_only(apps: Apps) -> None:
     h = apps()
     async with running(h.app) as client:
         assert (await client.get("/api/admin/overview")).status_code == 401
-        page = await client.get("/admin/containers", follow_redirects=False)
+        page = await client.get("/admin", follow_redirects=False)
         assert page.status_code == 303
         assert page.headers["location"] == "/login"
         # A cross-site write never reaches a handler.
@@ -1389,21 +1390,28 @@ async def test_the_ops_view_and_its_apis_are_for_admins_only(apps: Apps) -> None
 
         await login(client, "admin", ADMIN_PASSWORD)
         assert (await create(client, "bob", password=BOB_PASSWORD)).status_code == 201
-        page = await client.get("/admin/containers", headers={"accept": "text/html"})
+        page = await client.get("/admin", headers={"accept": "text/html"})
         assert page.status_code == 200
         assert page.headers["cache-control"] == "no-store"
-        assert "运维概览" in page.text
+        assert "管理后台" in page.text
         assert "<strong>admin</strong>" in page.text
         assert "<!--username-->" not in page.text
-        # Nothing from the API is ever parsed as HTML by the page.
-        assert "innerHTML" not in page.text
-        assert "insertAdjacentHTML" not in page.text
+        # Nothing from the API is ever parsed as HTML, by the page or by its script.
+        script = (GATEWAY_DIR / "app" / "static" / "admin.js").read_text(encoding="utf-8")
+        for forbidden in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            assert forbidden not in page.text
+            assert forbidden not in script
+        # The operations view used to live at /admin/containers; a bookmark still lands on the console.
+        moved = await client.get("/admin/containers", follow_redirects=False)
+        assert moved.status_code == 303
+        assert moved.headers["location"] == "/admin"
+        assert moved.headers["cache-control"] == "no-store"
 
         await client.post("/logout", headers=ORIGIN)
         await login(client, "bob", BOB_PASSWORD)
         for path in ADMIN_PATHS:
             assert (await client.get(path)).status_code == 403, path
-        denied = await client.get("/admin/containers", headers={"accept": "text/html"})
+        denied = await client.get("/admin", headers={"accept": "text/html"})
         assert denied.status_code == 403
         assert "仅管理员" in denied.text
         assert (await create(client, "carol", password="x")).status_code == 403

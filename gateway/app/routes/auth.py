@@ -8,7 +8,6 @@ rejected by ``SameOriginMiddleware`` before this module runs.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
@@ -18,12 +17,10 @@ from starlette.requests import HTTPConnection
 from app.auth.base import UserIdentity
 from app.auth.session import attach_session_cookie, clear_session_cookie
 from app.config import Settings
+from app.routes.pages import template
 
 router = APIRouter(tags=["auth"])
 
-_TEMPLATE = (Path(__file__).resolve().parents[1] / "templates" / "login.html").read_text(
-    encoding="utf-8"
-)
 _ERROR_HTML = '<p class="error">用户名或密码不正确</p>'
 _INVALID = {"detail": "invalid credentials"}
 _UNAUTHENTICATED = {"detail": "unauthenticated"}
@@ -32,7 +29,7 @@ _NO_STORE = {"cache-control": "no-store"}
 
 def _page(*, failed: bool) -> str:
     # The error snippet is a constant. The submitted username is never interpolated.
-    return _TEMPLATE.replace("<!--error-->", _ERROR_HTML if failed else "")
+    return template("login.html").replace("<!--error-->", _ERROR_HTML if failed else "")
 
 
 def _wants_json(request: Request) -> bool:

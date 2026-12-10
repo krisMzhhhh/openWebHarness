@@ -143,6 +143,13 @@ class Settings(BaseSettings):
         default=("fs", "browser"),
         description="Enabled local companion MCP slots (Layer 10a fs + 10b browser)",
     )
+    companion_download_url: str | None = Field(
+        default=None,
+        description=(
+            "Where employees download the local companion package; the launching "
+            "page links to it when set and tells them to ask the administrator otherwise"
+        ),
+    )
 
     # --- llm metering proxy (layer 11) ---
     # Forwarding and auth are always on: a container only ever holds the virtual
@@ -182,6 +189,7 @@ class Settings(BaseSettings):
         "bootstrap_admin_password",
         "host_data_dir",
         "gateway_secret",
+        "companion_download_url",
         mode="before",
     )
     @classmethod
@@ -283,6 +291,16 @@ class Settings(BaseSettings):
                 "INTERNAL_GATEWAY_URL must be an origin such as http://gateway:8080"
             )
         return f"{parts.scheme}://{parts.netloc}"
+
+    @field_validator("companion_download_url")
+    @classmethod
+    def _download_url_is_http(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(value.strip())
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            raise ValueError("COMPANION_DOWNLOAD_URL must be an http(s) URL")
+        return value.strip()
 
     @field_validator("companion_slots", mode="before")
     @classmethod

@@ -8,7 +8,7 @@ sources:
 tags: [layer, phase2, llm-proxy, token-metering, quota, sse, graceful-drain]
 code_paths:
   - gateway/app/llm_proxy/__init__.py
-  - gateway/app/llm_proxy/tokens.py
+  - gateway/app/auth/llm_tokens.py
   - gateway/app/llm_proxy/usage.py
   - gateway/app/llm_proxy/store.py
   - gateway/app/llm_proxy/service.py
@@ -50,7 +50,7 @@ updated: 2026-12-10
 - 网关重启后，不换壳的容器仍能通过鉴权；带在途流重启网关，`20` 秒内退出且已结束轮次的用量全部落账。
 
 ## 4. 实现状态与实测收口（2026-12-10）
-- **核心落地**：`gateway/app/llm_proxy/`（`tokens.py` `owhl_v1.` HMAC 派生虚拟令牌、`usage.py` 旁路只读 `SseUsageTap`/`JsonUsageTap` 与强制补齐 `include_usage: true`、`store.py` 异步批写入 + 同步 `_pending_by_user` 防竞态与日/月配额校验、`service.py` 源 IP + 壳身份双校验、字节透传与每个 `POST` 必落一行未计量留痕）、`gateway/app/routes/llm_proxy.py`（`/internal/llm/v1/...`、`/api/me/llm/quota`、`/api/admin/quotas*`、`/api/admin/llm/usage` 含 `unmetered_count`）。
+- **核心落地**：`gateway/app/llm_proxy/`（`usage.py` 旁路只读 `SseUsageTap`/`JsonUsageTap` 与强制补齐 `include_usage: true`、`store.py` 异步批写入 + 同步 `_pending_by_user` 防竞态与日/月配额校验、`service.py` 源 IP + 壳身份双校验、字节透传与每个 `POST` 必落一行未计量留痕）、`gateway/app/auth/llm_tokens.py`（`owhl_v1.` HMAC 派生虚拟令牌；2026-12-10 从 `llm_proxy/tokens.py` 挪到这里，`runtime` 与 `llm_proxy` 不再互相引用，见 [[分层与解耦契约]]）、`gateway/app/routes/llm_proxy.py`（`/internal/llm/v1/...`、`/api/me/llm/quota`、`/api/admin/quotas*`、`/api/admin/llm/usage` 含 `unmetered_count`）。配额接口与用量接口在 2026-12-10 为第 12 层的后台补了两处（[[12-门户焕新与统一管理后台层]]）：`PUT /api/admin/quotas/...` 的请求体必须同时带 `daily_limit_tokens` 与 `monthly_limit_tokens`，缺一项返回 `400`（它整体替换策略，漏掉的一项会悄悄变成不限；`null` 才表示不限）；`/api/admin/llm/usage` 另带 `quota_windows`，即当前配额日、配额月的起点（按 `LLM_QUOTA_UTC_OFFSET_HOURS` 算，与 `get_usage_totals` 用同一个 `quota_window_starts`）。
 - **转发常开、开关只管计费（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）**：`injector.py` / `docker_backend.py` 恒把容器 `baseURL` 指向网关代理、只给容器注入虚拟令牌；`LLM_METERING_ENABLED`（默认 `true`）设为 `false` 时仅跳过配额 `429` 与 `llm_usage_events` 写库，转发与鉴权照常。`docker/gateway/Dockerfile` 已调至 `--timeout-graceful-shutdown 15`，`main.py` lifespan 优先等待在途取消流记账并落库（`LLM_USAGE_FLUSH_TIMEOUT_SECONDS=3`）。
 - **本机验证（Windows / Docker Desktop `[实测值]`）**：离线 `gateway/tests/test_layer11_llm_proxy.py` 全绿（覆盖虚拟 Key 恒注入、计费开关关闭不入账、未计量留痕与排水收尾顺序）；生产拓扑真机 `test_layer11_live.py`（公共脚手架 `tests/_live_stack.py`）`3` 通过（`57.68s`~`59.92s`）：真实 DSH 对话与标题请求入账对齐、容器环境零真实 Key、配额超限 `429 insufficient_quota` 零重试、伪造 IP 与 Nginx `/internal/` 封禁 `403`、网关重启旧壳免换壳保活、带 `30s` 慢流 `SIGTERM` `16.06s` 优雅退出（已完成 `2` 行入账、被取消慢流落 `1` 行未计量记录）。
 - **仍 `[待实测]`**：真实 Linux 宿主机与真实生产模型网关长对话下的表现；上线切换前仍须在内网模型网关侧吊销轮换一期旧 `OPENHARNESS_LLM_SUBKEY`。
@@ -74,6 +74,7 @@ updated: 2026-12-10
 ## 关联笔记
 - [[ADR-004-内置LLM计量代理与纯文本预设快照]]
 - [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]
+- [[分层与解耦契约]]
 - [[单Worker防阻塞与背压铁律]]
 - [[安全边界与个人卷红线]]
 - [[09-二期前置实测与数据弹性底座层]]

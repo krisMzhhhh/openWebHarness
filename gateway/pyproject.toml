@@ -33,7 +33,9 @@ packages = ["app"]
 "app/templates/login.html" = "app/templates/login.html"
 "app/templates/launching.html" = "app/templates/launching.html"
 "app/templates/error.html" = "app/templates/error.html"
-"app/templates/admin_readonly.html" = "app/templates/admin_readonly.html"
+"app/templates/admin.html" = "app/templates/admin.html"
+# ``app/static`` needs no entry: every non-Python file under ``packages`` is
+# picked up unless a force-include adds it a second time (the build then fails).
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

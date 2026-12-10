@@ -10,9 +10,10 @@ sources:
 tags: [pitfall, troubleshooting, import, architecture, test]
 code_paths:
   - gateway/app/presets/injector.py
-  - gateway/app/llm_proxy/tokens.py
+  - gateway/app/auth/llm_tokens.py
   - gateway/app/config.py
   - gateway/tests/test_import_order.py
+  - gateway/tests/test_structure.py
 updated: 2026-12-10
 ---
 
@@ -32,10 +33,12 @@ updated: 2026-12-10
 - 一次 pytest 会话只按一种顺序导入 `app`，所以离线用例天然看不到这个问题；真机脚手架的第一个导入是 `app.proxy.handshake`，才把它撞了出来。
 
 ## 修复与防复发
-- 常量下沉：`LLM_TOKEN_ENV` 定义在 `app/config.py`（`app` 里谁都不依赖的模块），`app/llm_proxy/tokens.py` 从那里导入后照常对外提供，`injector.py` 也从 `app.config` 取。`from app.llm_proxy import LLM_TOKEN_ENV` 的旧写法继续有效。
+- 常量下沉：`LLM_TOKEN_ENV` 定义在 `app/config.py`（`app` 里谁都不依赖的模块），`injector.py` 直接从 `app.config` 取；`from app.llm_proxy import LLM_TOKEN_ENV` 的写法仍然有效，包的 `__init__` 转出口这个常量。
 - 守卫用例 `gateway/tests/test_import_order.py::test_every_app_module_can_be_the_first_import`：在子进程里把 `app` 下每个模块轮流当作第一个导入（每次之间清掉 `sys.modules` 里全部 `app.*`），任何一个报错就失败并点名。约 `3` 秒 `[实测值]`。把那一行环加回去，这个用例会失败 `[实测值]`（2026-12-10）。
+- **同类的第二处，上面的守卫用例看不见**（2026-12-10）：`runtime/docker_backend.py` 为了 `derive_llm_token` 引用 `llm_proxy/tokens.py`，`llm_proxy/service.py` 又引用 `runtime/base.py`。互相引用的两行落在不同模块上，谁先导入都不报错，只是两个包谁也动不了。已把令牌模块整个挪到 `app/auth/llm_tokens.py`，并由 `gateway/tests/test_structure.py` 在包的层面守着（把互相引用加回去，该用例失败 `[实测值]`）。规矩与欠账见 [[分层与解耦契约]]。
 - 写新 import 时的判断方法：要拿的只是一个常量或一个纯函数时，看它能不能放进更底层的模块；确实需要依赖上层的整个包时，先想想会不会绕回来。
 
 ## 关联笔记
 - [[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]（这次改动的来源）
 - [[ADR-002-采用前缀路由与双插槽解耦]]（分层与单向依赖的决策）
+- [[分层与解耦契约]]

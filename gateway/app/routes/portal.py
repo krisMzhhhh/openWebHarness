@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import html
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
@@ -19,6 +18,7 @@ from app.audit import record_audit
 from app.presets.manager import PresetLoadError
 from app.presets.schemas import ContainerLaunchSpec
 from app.routes.auth import resolve_identity
+from app.routes.pages import render, script_json, template
 from app.runtime.base import (
     BackendError,
     CapacityError,
@@ -36,27 +36,33 @@ from app.runtime.duration import safe_record_start, safe_record_stop
 
 router = APIRouter(tags=["portal"])
 
-_TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
-_LAUNCHING_TEMPLATE = (_TEMPLATES_DIR / "launching.html").read_text(encoding="utf-8")
-_ERROR_TEMPLATE = (_TEMPLATES_DIR / "error.html").read_text(encoding="utf-8")
 _UNAUTHENTICATED = {"detail": "unauthenticated"}
 _NO_STORE = {"cache-control": "no-store"}
 
 
-def render_launching(username: str, target_url: str) -> HTMLResponse:
-    body = _LAUNCHING_TEMPLATE.replace(
-        "<!--username-->", html.escape(username, quote=True)
-    ).replace("<!--target_url-->", html.escape(target_url, quote=True))
+def render_launching(
+    username: str, target_url: str, *, companion_download_url: str | None = None
+) -> HTMLResponse:
+    """The waiting page.
+
+    It carries the username, where to go once the workspace answers and where
+    to get the companion; its script asks the APIs for everything else.
+    """
+    boot = script_json({"targetUrl": target_url, "companionDownloadUrl": companion_download_url})
+    body = (
+        template("launching.html")
+        .replace("<!--username-->", html.escape(username, quote=True))
+        .replace("<!--boot-->", boot)
+    )
     return HTMLResponse(body, headers=_NO_STORE)
 
 
 def render_error(status_code: int, title: str, message: str) -> HTMLResponse:
-    body = (
-        _ERROR_TEMPLATE.replace("<!--status-->", html.escape(str(status_code), quote=True))
-        .replace("<!--title-->", html.escape(title, quote=True))
-        .replace("<!--message-->", html.escape(message, quote=True))
+    return HTMLResponse(
+        render("error.html", status=str(status_code), title=title, message=message),
+        status_code=status_code,
+        headers=_NO_STORE,
     )
-    return HTMLResponse(body, status_code=status_code, headers=_NO_STORE)
 
 
 def wants_html(request: Request) -> bool:
@@ -168,7 +174,11 @@ async def portal_home(request: Request) -> Response:
     target_url = user_prefix(identity.user_id)
     if endpoint is not None:
         return RedirectResponse(url=target_url, status_code=303, headers=_NO_STORE)
-    return render_launching(identity.username, target_url)
+    return render_launching(
+        identity.username,
+        target_url,
+        companion_download_url=request.app.state.settings.companion_download_url,
+    )
 
 
 @router.get("/api/me/container/status")

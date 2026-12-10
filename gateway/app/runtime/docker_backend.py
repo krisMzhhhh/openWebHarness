@@ -34,9 +34,9 @@ from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import LogConfig
 
 from app.audit import AuditStore, record_audit
+from app.auth.llm_tokens import derive_llm_token
 from app.auth.tokens import derive_container_token
 from app.config import Settings
-from app.llm_proxy.tokens import derive_llm_token
 from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
 from app.runtime.activity import ActivityTracker, IdleVerdict
 from app.runtime.base import (

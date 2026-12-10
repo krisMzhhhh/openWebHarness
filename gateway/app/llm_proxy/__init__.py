@@ -1,5 +1,11 @@
-"""Gateway built-in LLM streaming metering proxy and quota governance (Layer 11)."""
+"""Gateway built-in LLM streaming metering proxy and quota governance (Layer 11).
 
+The per-container token this proxy verifies is minted and verified in
+``app.auth.llm_tokens``; the runtime reads it there too, so neither package
+imports the other for it.
+"""
+
+from app.config import LLM_TOKEN_ENV
 from app.llm_proxy.service import LlmProxyService, LlmUpstreamConfig, UpstreamConfigError
 from app.llm_proxy.store import (
     UNMETERED_CLIENT_STATUS,
@@ -17,15 +23,6 @@ from app.llm_proxy.store import (
     UsageRecord,
     UsageSummary,
 )
-from app.llm_proxy.tokens import (
-    LLM_TOKEN_ENV,
-    LLM_TOKEN_PREFIX,
-    LLM_TOKEN_PURPOSE,
-    VALID_SOURCE_TYPES,
-    LlmTokenClaims,
-    derive_llm_token,
-    parse_and_verify_llm_token,
-)
 from app.llm_proxy.usage import (
     JsonUsageTap,
     SseUsageTap,
@@ -40,10 +37,7 @@ __all__ = [
     "GroupedUsage",
     "JsonUsageTap",
     "LLM_TOKEN_ENV",
-    "LLM_TOKEN_PREFIX",
-    "LLM_TOKEN_PURPOSE",
     "LlmProxyService",
-    "LlmTokenClaims",
     "LlmUpstreamConfig",
     "LlmUsageStore",
     "QuotaCheckResult",
@@ -60,10 +54,7 @@ __all__ = [
     "UsageSummary",
     "VALID_QUOTA_SCOPES",
     "VALID_SORT_FIELDS",
-    "VALID_SOURCE_TYPES",
-    "derive_llm_token",
     "extract_usage",
     "is_completion_path",
-    "parse_and_verify_llm_token",
     "prepare_llm_request_body",
 ]

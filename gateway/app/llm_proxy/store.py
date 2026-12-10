@@ -388,6 +388,18 @@ class LlmUsageStore:
             monthly_source=monthly_source,
         )
 
+    def quota_window_starts(self, now: datetime | None = None) -> tuple[datetime, datetime]:
+        """Aware UTC instants at which the current quota day and month began.
+
+        A quota day begins at midnight in ``utc_offset_hours``, the zone the
+        quota counts in, which need not be the gateway clock's own zone.
+        """
+        utc_now = now.astimezone(timezone.utc) if now is not None else self._now_utc()
+        local_now = utc_now + self._utc_offset
+        local_day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        local_month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return local_day_start - self._utc_offset, local_month_start - self._utc_offset
+
     async def get_usage_totals(
         self,
         user_id: str,
@@ -395,13 +407,9 @@ class LlmUsageStore:
         now: datetime | None = None,
     ) -> tuple[int, int]:
         """Return ``(daily_used_tokens, monthly_used_tokens)`` including pending unflushed tokens."""
-        utc_now = (now.astimezone(timezone.utc) if now is not None else self._now_utc())
-        local_now = utc_now + self._utc_offset
-        local_day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        local_month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        day_start_naive = (local_day_start - self._utc_offset).replace(tzinfo=None)
-        month_start_naive = (local_month_start - self._utc_offset).replace(tzinfo=None)
-
+        day_start, month_start = self.quota_window_starts(now)
+        day_start_naive = _to_naive_utc(day_start)
+        month_start_naive = _to_naive_utc(month_start)
         async with self._db.session_factory() as session:
             row = (
                 await session.execute(

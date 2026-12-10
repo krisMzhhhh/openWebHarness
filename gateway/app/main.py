@@ -19,10 +19,13 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from pathlib import Path
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.staticfiles import StaticFiles
 
 from app.auth.base import AuthProvider
 from app.auth.local_db import LocalDBAuth
@@ -52,6 +55,23 @@ from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper
 
 logger = logging.getLogger(__name__)
+
+# Stylesheets and scripts served at ``/static``: code only, nothing anyone uploads.
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """Static files the browser revalidates on every load.
+
+    A gateway update replaces these files. Left to heuristic caching a browser
+    could keep running yesterday's script against today's API.
+    """
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["cache-control"] = "no-cache"
+        return response
+
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(token|password|secret|api_key)=([^\s&;,\"']+)"), r"\1=[REDACTED]"),
@@ -338,4 +358,5 @@ def create_app(
     app.include_router(portal_routes.router)
     app.include_router(proxy_routes.router)
     app.include_router(admin_routes.router)
+    app.mount("/static", _RevalidatedStaticFiles(directory=_STATIC_DIR), name="static")
     return app

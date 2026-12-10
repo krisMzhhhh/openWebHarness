@@ -1092,11 +1092,15 @@ async def test_portal_launching_status_launch_restart_and_error_mapping(
 
                 await _login(client, "alice")
 
-                # Stopped container -> launching.html
+                # Stopped container -> the launching page; its logic lives in /static/portal.js
                 r_home = await client.get("/", follow_redirects=False)
                 assert r_home.status_code == 200
                 assert "alice" in r_home.text
-                assert "/api/me/container/launch" in r_home.text
+                assert 'src="/static/portal.js"' in r_home.text
+                portal_js = (
+                    Path(__file__).resolve().parents[1] / "app" / "static" / "portal.js"
+                ).read_text(encoding="utf-8")
+                assert "/api/me/container/launch" in portal_js
 
                 st = await client.get("/api/me/container/status")
                 assert st.status_code == 200

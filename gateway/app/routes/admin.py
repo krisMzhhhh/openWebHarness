@@ -1,7 +1,8 @@
-"""Admin-only account management and the read-only operations view.
+"""The admin console page, account management and its read-only feeds.
 
-- ``/admin/containers`` with ``/api/admin/overview`` and ``/api/admin/audit``
-  feeds the ops view: every container and its activity, the reaper's counters
+- ``/admin`` is the console; ``/admin/containers``, where the operations view
+  used to live, redirects there. The page reads ``/api/admin/overview`` and
+  ``/api/admin/audit``: every container and its activity, the reaper's counters
   and the audit stream. Read-only — nothing here starts, stops or removes a
   container at an admin's request.
 - ``/api/admin/users`` and ``/api/admin/roles`` manage local accounts. Every
@@ -15,22 +16,21 @@ This module never imports ``docker`` and never touches the ``User`` table.
 from __future__ import annotations
 
 import asyncio
-import html
-import json
 import logging
 from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from app.auth.base import UserAdminProvider, UserIdentity, UserInfo, UsernameTakenError
-from app.audit import AUDIT_PAGE_MAX, AuditStore, record_audit
+from app.auth.base import UserAdminProvider, UserInfo, UsernameTakenError
+from app.audit import AUDIT_ACTION_MAX, AUDIT_PAGE_MAX, AUDIT_TARGET_MAX, AuditStore, record_audit
 from app.presets.manager import PresetManager
 from app.presets.schemas import RolePreset
 from app.routes.auth import resolve_identity
+from app.routes.common import NO_STORE, json_error, read_json_object, require_admin
+from app.routes.pages import render
 from app.routes.portal import render_error
 from app.runtime.activity import ActivityTracker, verdict_name
 from app.runtime.base import BackendError, RuntimeBackend, is_user_id
@@ -40,10 +40,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["admin"])
 
-_TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
-_ADMIN_TEMPLATE = (_TEMPLATES_DIR / "admin_readonly.html").read_text(encoding="utf-8")
-_NO_STORE = {"cache-control": "no-store"}
-_MAX_BODY = 8192
 # The states the ops view counts as "asleep": exactly the ones the reaper may remove.
 _SHELL_STATES = frozenset({"exited", "created", "dead"})
 # Fields ``PATCH /api/admin/users/{user_id}`` accepts, each with the JSON type it must have.
@@ -55,20 +51,6 @@ _PATCH_FIELDS: dict[str, type] = {
 }
 
 
-def _json(status_code: int, detail: str) -> JSONResponse:
-    return JSONResponse({"detail": detail}, status_code=status_code, headers=_NO_STORE)
-
-
-async def _require_admin(request: Request) -> UserIdentity | Response:
-    """The calling admin, or the 401 / 403 response to return in their place."""
-    identity = await resolve_identity(request)
-    if identity is None:
-        return _json(401, "unauthenticated")
-    if not identity.is_admin:
-        return _json(403, "forbidden")
-    return identity
-
-
 def _user_admin(app: FastAPI) -> UserAdminProvider | None:
     """The auth provider when it can manage accounts. SSO-style providers cannot."""
     auth = getattr(app.state, "auth", None)
@@ -77,24 +59,6 @@ def _user_admin(app: FastAPI) -> UserAdminProvider | None:
 
 def _audit_store(app: FastAPI) -> AuditStore | None:
     return getattr(app.state, "audit", None)
-
-
-async def _read_object(request: Request) -> dict[str, Any] | Response:
-    """Parse a small JSON object by hand.
-
-    FastAPI's own 422 echoes the submitted body back, password included; this
-    path never does.
-    """
-    raw = await request.body()
-    if len(raw) > _MAX_BODY:
-        return _json(400, "invalid request")
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return _json(400, "invalid request")
-    if not isinstance(payload, dict):
-        return _json(400, "invalid request")
-    return payload
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -132,34 +96,51 @@ async def _assignable_roles(app: FastAPI) -> list[RolePreset]:
     return await asyncio.to_thread(_load_roles, injector.manager)
 
 
-# --- operations view -----------------------------------------------------------
+# --- the console page and its read-only feeds -----------------------------------
 
 
-@router.get("/admin/containers")
-async def admin_containers(request: Request) -> Response:
+@router.get("/admin", include_in_schema=False)
+async def admin_console(request: Request) -> Response:
     identity = await resolve_identity(request)
     if identity is None:
-        return RedirectResponse(url="/login", status_code=303, headers=_NO_STORE)
+        return RedirectResponse(url="/login", status_code=303, headers=NO_STORE)
     if not identity.is_admin:
-        return render_error(403, "无权访问", "仅管理员可查看运维视图。")
-    body = _ADMIN_TEMPLATE.replace("<!--username-->", html.escape(identity.username, quote=True))
-    return HTMLResponse(body, headers=_NO_STORE)
+        return render_error(403, "无权访问", "仅管理员可查看管理后台。")
+    return HTMLResponse(render("admin.html", username=identity.username), headers=NO_STORE)
+
+
+@router.get("/admin/containers", include_in_schema=False)
+async def admin_containers_moved() -> Response:
+    """The operations view used to live here; a saved bookmark still lands on the console."""
+    return RedirectResponse(url="/admin", status_code=303, headers=NO_STORE)
+
+
+@router.get("/admin/", include_in_schema=False)
+async def admin_console_trailing_slash() -> Response:
+    """``/admin/`` is the console too, without a second copy of the page at two addresses."""
+    return RedirectResponse(url="/admin", status_code=303, headers=NO_STORE)
+
+
+def companion_online(state: Any, user_id: str) -> bool | None:
+    """Whether the user's local companion is connected; ``None`` when no companion service is wired."""
+    bridge = getattr(getattr(state, "companion", None), "bridge", None)
+    return bridge.is_online(user_id) if bridge is not None else None
 
 
 @router.get("/api/admin/overview")
 async def overview(request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     state = request.app.state
     runtime: RuntimeBackend | None = getattr(state, "runtime", None)
     tracker: ActivityTracker | None = getattr(state, "activity", None)
     if runtime is None or tracker is None:
-        return _json(503, "runtime unavailable")
+        return json_error(503, "runtime unavailable")
     try:
         containers = await runtime.list_managed()
     except BackendError:
-        return _json(503, "runtime unavailable")
+        return json_error(503, "runtime unavailable")
 
     duration_store: RunDurationStore | None = getattr(state, "duration", None)
     durations: dict[str, UserDurationStats] = {}
@@ -203,6 +184,7 @@ async def overview(request: Request) -> Response:
                     stats.current_run_seconds if stats is not None else None
                 ),
                 "total_run_seconds": stats.total_run_seconds if stats is not None else 0,
+                "companion_online": companion_online(state, container.user_id),
                 "last_probe": (
                     {"at": _iso(note.at), "verdict": verdict_name(note.verdict)}
                     if note is not None
@@ -226,7 +208,7 @@ async def overview(request: Request) -> Response:
             # Policy and counters of the loop; ``None`` when no reaper is wired.
             "reaper": reaper.status() if reaper is not None else None,
         },
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )
 
 
@@ -235,14 +217,17 @@ async def audit_stream(
     request: Request,
     limit: int = Query(50, ge=1, le=AUDIT_PAGE_MAX),
     offset: int = Query(0, ge=0),
+    action: str | None = Query(default=None, min_length=1, max_length=AUDIT_ACTION_MAX),
+    target: str | None = Query(default=None, min_length=1, max_length=AUDIT_TARGET_MAX),
 ) -> Response:
-    admin = await _require_admin(request)
+    """Newest first, narrowed to one exact ``action`` and/or one exact ``target`` when given."""
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     audit = _audit_store(request.app)
     if audit is None:
-        return _json(503, "audit unavailable")
-    entries = await audit.recent(limit=limit, offset=offset)
+        return json_error(503, "audit unavailable")
+    entries = await audit.recent(limit=limit, offset=offset, action=action, target=target)
     return JSONResponse(
         {
             "items": [
@@ -258,9 +243,23 @@ async def audit_stream(
             ],
             "limit": limit,
             "offset": offset,
+            "action": action,
+            "target": target,
         },
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )
+
+
+@router.get("/api/admin/audit/actions")
+async def audit_actions(request: Request) -> Response:
+    """Every action name currently in the trail, for the console's filter."""
+    admin = await require_admin(request)
+    if isinstance(admin, Response):
+        return admin
+    audit = _audit_store(request.app)
+    if audit is None:
+        return json_error(503, "audit unavailable")
+    return JSONResponse({"actions": await audit.actions()}, headers=NO_STORE)
 
 
 # --- accounts and roles --------------------------------------------------------
@@ -270,25 +269,25 @@ _NO_LOCAL_ACCOUNTS = "account management needs the local auth provider"
 
 @router.get("/api/admin/users")
 async def list_users(request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     admin_api = _user_admin(request.app)
     if admin_api is None:
-        return _json(404, _NO_LOCAL_ACCOUNTS)
+        return json_error(404, _NO_LOCAL_ACCOUNTS)
     users = await admin_api.list_users()
-    return JSONResponse({"users": [_user_payload(user) for user in users]}, headers=_NO_STORE)
+    return JSONResponse({"users": [_user_payload(user) for user in users]}, headers=NO_STORE)
 
 
 @router.post("/api/admin/users", status_code=201)
 async def create_user(request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     admin_api = _user_admin(request.app)
     if admin_api is None:
-        return _json(404, _NO_LOCAL_ACCOUNTS)
-    payload = await _read_object(request)
+        return json_error(404, _NO_LOCAL_ACCOUNTS)
+    payload = await read_json_object(request)
     if isinstance(payload, Response):
         return payload
 
@@ -297,20 +296,20 @@ async def create_user(request: Request) -> Response:
     role = payload.get("role")
     is_admin = payload.get("is_admin", False)
     if not all(isinstance(value, str) for value in (username, password, role)):
-        return _json(400, "invalid request")
+        return json_error(400, "invalid request")
     if not isinstance(is_admin, bool):
-        return _json(400, "invalid request")
+        return json_error(400, "invalid request")
     if role not in {preset.name for preset in await _assignable_roles(request.app)}:
-        return _json(422, "unknown role")
+        return json_error(422, "unknown role")
 
     try:
         identity = await admin_api.create_user(
             username=username, password=password, role=role, is_admin=is_admin
         )
     except UsernameTakenError:
-        return _json(409, "username already exists")
+        return json_error(409, "username already exists")
     except ValueError:
-        return _json(400, "invalid request")
+        return json_error(400, "invalid request")
     await record_audit(
         _audit_store(request.app),
         actor=admin.user_id,
@@ -332,19 +331,19 @@ async def create_user(request: Request) -> Response:
             )
         },
         status_code=201,
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )
 
 
 @router.patch("/api/admin/users/{user_id}")
 async def update_user(user_id: str, request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     admin_api = _user_admin(request.app)
     if admin_api is None:
-        return _json(404, _NO_LOCAL_ACCOUNTS)
-    payload = await _read_object(request)
+        return json_error(404, _NO_LOCAL_ACCOUNTS)
+    payload = await read_json_object(request)
     if isinstance(payload, Response):
         return payload
 
@@ -352,30 +351,30 @@ async def update_user(user_id: str, request: Request) -> Response:
     for name, value in payload.items():
         expected = _PATCH_FIELDS.get(name)
         if expected is None:
-            return _json(400, f"unknown field: {name}")
+            return json_error(400, f"unknown field: {name}")
         if not isinstance(value, expected):
-            return _json(400, f"invalid field: {name}")
+            return json_error(400, f"invalid field: {name}")
         changes[name] = value
     if not changes:
-        return _json(400, "no changes")
+        return json_error(400, "no changes")
     if not is_user_id(user_id, max_len=request.app.state.settings.max_user_len):
-        return _json(404, "unknown user")
+        return json_error(404, "unknown user")
     # Nobody can lock themselves — and with them the platform — out.
     if user_id == admin.user_id and (
         changes.get("is_admin") is False or changes.get("is_disabled") is True
     ):
-        return _json(400, "an admin cannot drop their own admin rights or disable themselves")
+        return json_error(400, "an admin cannot drop their own admin rights or disable themselves")
     if "role" in changes and changes["role"] not in {
         preset.name for preset in await _assignable_roles(request.app)
     }:
-        return _json(422, "unknown role")
+        return json_error(422, "unknown role")
 
     try:
         info = await admin_api.update_user(user_id, **changes)
     except ValueError:
-        return _json(400, "invalid request")
+        return json_error(400, "invalid request")
     if info is None:
-        return _json(404, "unknown user")
+        return json_error(404, "unknown user")
     # Field names only: a value here may be a password.
     await record_audit(
         _audit_store(request.app),
@@ -395,7 +394,7 @@ async def update_user(user_id: str, request: Request) -> Response:
         if "role" in changes
         else "none"
     )
-    return JSONResponse({"user": _user_payload(info), "container": container}, headers=_NO_STORE)
+    return JSONResponse({"user": _user_payload(info), "container": container}, headers=NO_STORE)
 
 
 async def _sleep_after_role_change(app: FastAPI, user_id: str, actor: str) -> str:
@@ -442,7 +441,7 @@ async def _sleep_after_role_change(app: FastAPI, user_id: str, actor: str) -> st
 
 @router.get("/api/admin/roles")
 async def list_roles(request: Request) -> Response:
-    admin = await _require_admin(request)
+    admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
     presets = await _assignable_roles(request.app)
@@ -462,5 +461,5 @@ async def list_roles(request: Request) -> Response:
                 for preset in presets
             ]
         },
-        headers=_NO_STORE,
+        headers=NO_STORE,
     )

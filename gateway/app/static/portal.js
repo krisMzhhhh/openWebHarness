@@ -1,0 +1,221 @@
+// The launching page: start the workspace, show how far along it is, and pair the local companion.
+import { $, fmtTime, getJson, sendJson } from "./shared.js";
+
+const boot = JSON.parse($("boot").textContent);
+const targetUrl = boot.targetUrl || "/";
+
+const statusEl = $("status-text");
+const retryRow = $("retry-row");
+const retryBtn = $("retry-btn");
+const STAGES = { launch: $("stage-launch"), ready: $("stage-ready"), open: $("stage-open") };
+const ORDER = ["launch", "ready", "open"];
+const PHASE = { launch: "正在拉起容器", ready: "容器已启动，正在等待服务就绪" };
+
+// Each launch attempt gets its own number; the loops of an earlier attempt stop when it ends.
+let run = 0;
+let entered = false;
+
+function setStage(name) {
+  ORDER.forEach((key, index) => {
+    STAGES[key].classList.toggle("done", index < ORDER.indexOf(name));
+    STAGES[key].classList.toggle("now", key === name);
+  });
+}
+
+function enter() {
+  if (entered) return;
+  entered = true;
+  setStage("open");
+  statusEl.textContent = "工作空间已就绪，正在进入…";
+  window.location.replace(targetUrl);
+}
+
+function showError(message) {
+  statusEl.textContent = message;
+  retryRow.hidden = false;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Draws the stage from what the status endpoint reports; it never starts anything itself.
+async function watch(myRun) {
+  for (let poll = 0; poll < 90 && myRun === run && !entered; poll++) {
+    await sleep(2000);
+    if (myRun !== run || entered) return;
+    try {
+      const data = await getJson("/api/me/container/status");
+      if (data === null || entered) return;
+      if (data.ready) {
+        enter();
+        return;
+      }
+      if (data.status === "starting") setStage("ready");
+    } catch (_err) {
+      // The launch call below reports errors; this loop only draws.
+    }
+  }
+}
+
+async function launch() {
+  const myRun = ++run;
+  entered = false;
+  retryRow.hidden = true;
+  setStage("launch");
+  const started = Date.now();
+  statusEl.textContent = PHASE.launch + "…";
+  const ticker = setInterval(() => {
+    const stage = ORDER.find((key) => STAGES[key].classList.contains("now"));
+    statusEl.textContent = `${PHASE[stage] || PHASE.launch}…（已等待 ${Math.round((Date.now() - started) / 1000)} 秒）`;
+  }, 1000);
+  const watcher = watch(myRun);
+  try {
+    const data = await sendJson("/api/me/container/launch", "POST");
+    if (data === null) return;
+    if (data.ready) {
+      enter();
+    } else {
+      await watcher;
+      if (!entered) showError("启动等待超时，请点击重试。");
+    }
+  } catch (err) {
+    if (err instanceof TypeError) {
+      // The request itself failed, not the launch: the workspace may still be coming up.
+      await watcher;
+      if (!entered) showError("网络连接异常，请点击重试。");
+    } else {
+      showError(err.message.replace(/^\d+\s*/, "") || "工作空间启动失败，请稍后重试。");
+    }
+  } finally {
+    clearInterval(ticker);
+    run += 1;
+  }
+}
+
+retryBtn.addEventListener("click", launch);
+
+// --- the local companion -------------------------------------------------------
+
+const badge = $("companion-badge");
+const detail = $("companion-detail");
+const pairBtn = $("companion-pair");
+const downloadLink = $("companion-download");
+const revokeBtn = $("companion-revoke");
+const note = $("companion-note");
+
+// What the companion runs for each built-in slot. The config file spells them out
+// so an employee can switch one off by deleting its line.
+const BUILTINS = {
+  fs: { builtin: "filesystem" },
+  browser: { builtin: "playwright", browser: "chrome", caps: "devtools" },
+};
+const PLATFORM_NAMES = { windows: "Windows", linux: "Linux" };
+
+function detectPlatform() {
+  const hint = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+  if (/win/i.test(hint)) return "windows";
+  if (/linux/i.test(hint)) return "linux";
+  return null;
+}
+
+function renderCompanion(status) {
+  const device = status.device;
+  badge.className = "badge " + (status.online ? "badge-ok" : status.paired ? "badge-warn" : "");
+  badge.textContent = status.online ? "已配对 · 在线" : status.paired ? "已配对 · 离线" : "未配对";
+  if (device) {
+    const platform = PLATFORM_NAMES[device.platform] || device.platform;
+    // A device named after its platform ("Windows" on Windows) says it once.
+    const name = device.device_name || device.id;
+    const label = name.toLowerCase() === platform.toLowerCase() ? platform : `${name}（${platform}）`;
+    detail.textContent = `设备：${label} · 最近连接 ${fmtTime(device.last_seen_at)}`;
+  } else {
+    detail.textContent = "配对后，对话里就能使用你电脑上的文件和浏览器。";
+  }
+  revokeBtn.hidden = !status.paired;
+  if (boot.companionDownloadUrl) {
+    downloadLink.href = boot.companionDownloadUrl;
+    downloadLink.hidden = false;
+    $("companion-download-fallback").hidden = true;
+  }
+}
+
+let companionStatus = { configured_slots: [] };
+
+async function loadCompanion() {
+  try {
+    const status = await getJson("/api/me/companion/status");
+    if (status === null) return;
+    companionStatus = status;
+    renderCompanion(status);
+  } catch (err) {
+    badge.textContent = "读取失败";
+    note.textContent = `伴侣状态读取失败：${err.message}`;
+  }
+}
+
+function download(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function pair() {
+  const platform = detectPlatform();
+  if (!platform) {
+    note.textContent = "本地伴侣目前只支持 Windows 与 Linux。";
+    return;
+  }
+  if (companionStatus.paired && !confirm("重新配对会让已下载的旧配置失效，正在运行的伴侣会断开。继续？")) {
+    return;
+  }
+  pairBtn.disabled = true;
+  try {
+    const name = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    const data = await sendJson("/api/me/companion/pair", "POST", { platform, device_name: name.slice(0, 64) });
+    if (data === null) return;
+    const wsUrl = /^wss?:/i.test(data.ws_url)
+      ? data.ws_url
+      : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${data.ws_url}`;
+    const config = { url: wsUrl, token: data.pairing_token };
+    const servers = {};
+    let custom = 0;
+    for (const slot of companionStatus.configured_slots || []) {
+      if (BUILTINS[slot]) servers[slot] = BUILTINS[slot];
+      else custom += 1;
+    }
+    if (Object.keys(servers).length) config.mcpServers = servers;
+    download("companion.config.json", JSON.stringify(config, null, 2) + "\n");
+    note.textContent =
+      (data.restart_required
+        ? "配置已下载。工作空间已在运行：请先启动伴侣，再重启工作空间，对话里才会出现伴侣工具。"
+        : "配置已下载。把它放进伴侣目录并启动伴侣即可。") +
+      (custom ? `另有 ${custom} 个自定义槽位，其配置请向管理员索取。` : "");
+    await loadCompanion();
+  } catch (err) {
+    note.textContent = `配对失败：${err.message}`;
+  } finally {
+    pairBtn.disabled = false;
+  }
+}
+
+async function revoke() {
+  if (!confirm("解除配对后，已下载的配置文件会失效。确定解除？")) return;
+  try {
+    const data = await sendJson("/api/me/companion/pair", "DELETE");
+    if (data === null) return;
+    note.textContent = data.revoked ? "已解除配对。" : "当前没有配对的设备。";
+    await loadCompanion();
+  } catch (err) {
+    note.textContent = `解除配对失败：${err.message}`;
+  }
+}
+
+pairBtn.addEventListener("click", pair);
+revokeBtn.addEventListener("click", revoke);
+
+loadCompanion();
+launch();

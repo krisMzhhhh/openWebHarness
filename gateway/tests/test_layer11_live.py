@@ -23,7 +23,9 @@ import httpx
 import pytest
 from docker.errors import ImageNotFound
 
-from app.llm_proxy import LLM_TOKEN_ENV, LLM_TOKEN_PREFIX, UNMETERED_CLIENT_STATUS
+from app.auth.llm_tokens import LLM_TOKEN_PREFIX
+from app.config import LLM_TOKEN_ENV
+from app.llm_proxy import UNMETERED_CLIENT_STATUS
 from tests._live_stack import (
     House as _House,
     InspectableStubLlm,

@@ -4,112 +4,48 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>正在启动 · OpenWebHarness</title>
-  <style>
-    :root { color-scheme: light dark; }
-    body {
-      font-family: system-ui, sans-serif;
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-    }
-    main {
-      width: min(26rem, calc(100% - 2rem));
-      display: grid;
-      gap: 0.75rem;
-    }
-    h1 { font-size: 1.25rem; margin: 0; }
-    p { margin: 0; line-height: 1.5; }
-    .actions { display: flex; gap: 0.75rem; align-items: center; }
-    button { font: inherit; padding: 0.45rem 0.9rem; cursor: pointer; }
-    .hidden { display: none; }
-  </style>
+  <link rel="stylesheet" href="/static/owh.css">
 </head>
-<body>
-  <main>
-    <h1>正在启动工作空间</h1>
-    <p>欢迎，<strong><!--username--></strong>。正在为你准备独立 DSH 环境，请稍候…</p>
-    <p>提示：如需在对话中使用本地文件或本机浏览器，请先在电脑上启动本地伴侣并完成配对，再打开工作空间。</p>
-    <p id="status-text">正在拉起容器并等待服务就绪…</p>
-    <div id="retry-row" class="actions hidden">
-      <button id="retry-btn" type="button">重试</button>
-      <a href="/login">重新登录</a>
-    </div>
+<body class="center">
+  <main class="narrow">
+    <section class="panel">
+      <div class="launch-head">
+        <div class="spinner" aria-hidden="true"></div>
+        <div>
+          <h1>正在启动工作空间</h1>
+          <p class="muted">欢迎，<strong><!--username--></strong>。正在为你准备独立的 DSH 环境，请稍候。</p>
+        </div>
+      </div>
+      <div class="track" aria-hidden="true"></div>
+      <ol class="stages">
+        <li class="stage now" id="stage-launch">拉起容器</li>
+        <li class="stage" id="stage-ready">等待服务就绪</li>
+        <li class="stage" id="stage-open">进入工作空间</li>
+      </ol>
+      <p id="status-text" role="status" aria-live="polite">正在拉起容器…</p>
+      <div id="retry-row" class="actions" hidden>
+        <button id="retry-btn" class="btn btn-primary" type="button">重试</button>
+        <a href="/login">重新登录</a>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <h2>本地伴侣</h2>
+        <span class="badge" id="companion-badge">正在读取…</span>
+      </div>
+      <p class="muted">如需在对话中使用本地文件或本机浏览器，请先在电脑上启动本地伴侣并完成配对，再打开工作空间。</p>
+      <p id="companion-detail"></p>
+      <div class="actions">
+        <button id="companion-pair" class="btn" type="button">配对并下载配置</button>
+        <a id="companion-download" class="btn" href="#" hidden>下载本地伴侣</a>
+        <button id="companion-revoke" class="btn btn-small btn-danger" type="button" hidden>解除配对</button>
+      </div>
+      <p class="muted" id="companion-download-fallback">伴侣安装包请向管理员索取。</p>
+      <p class="muted" id="companion-note" role="status" aria-live="polite"></p>
+    </section>
   </main>
-  <script>
-    (function () {
-      const targetUrl = "<!--target_url-->";
-      const statusEl = document.getElementById("status-text");
-      const retryRow = document.getElementById("retry-row");
-      const retryBtn = document.getElementById("retry-btn");
-      let polling = false;
-
-      function showError(msg) {
-        statusEl.textContent = msg || "工作空间启动失败，请稍后重试。";
-        retryRow.classList.remove("hidden");
-      }
-
-      async function pollStatus() {
-        if (polling) return;
-        polling = true;
-        try {
-          for (let i = 0; i < 60; i++) {
-            await new Promise((r) => setTimeout(r, 1500));
-            const resp = await fetch("/api/me/container/status", {
-              credentials: "same-origin",
-              cache: "no-store",
-            });
-            if (resp.status === 401) {
-              window.location.replace("/login");
-              return;
-            }
-            if (resp.ok) {
-              const data = await resp.json();
-              if (data && data.ready) {
-                window.location.replace(data.url || targetUrl);
-                return;
-              }
-            }
-          }
-          showError("启动等待超时，请点击重试。");
-        } catch (_err) {
-          showError("网络连接异常，请点击重试。");
-        } finally {
-          polling = false;
-        }
-      }
-
-      async function launch() {
-        retryRow.classList.add("hidden");
-        statusEl.textContent = "正在拉起容器并等待服务就绪…";
-        try {
-          const resp = await fetch("/api/me/container/launch", {
-            method: "POST",
-            credentials: "same-origin",
-            cache: "no-store",
-          });
-          if (resp.status === 401) {
-            window.location.replace("/login");
-            return;
-          }
-          const data = await resp.json().catch(() => ({}));
-          if (resp.ok && data && data.ready) {
-            window.location.replace(data.url || targetUrl);
-            return;
-          }
-          if (resp.ok) {
-            await pollStatus();
-            return;
-          }
-          showError((data && data.detail) || "工作空间暂时无法启动，请稍后重试。");
-        } catch (_err) {
-          await pollStatus();
-        }
-      }
-
-      retryBtn.addEventListener("click", launch);
-      launch();
-    })();
-  </script>
+  <script type="application/json" id="boot"><!--boot--></script>
+  <script type="module" src="/static/portal.js"></script>
 </body>
 </html>

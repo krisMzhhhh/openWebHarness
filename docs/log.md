@@ -256,3 +256,22 @@ updated: 2026-12-08
 - **核对** `[实测值]`：在真实的 Obsidian 命令行上，`append log.md ""` 与给不存在的笔记改名都返回 `1`，日志文件大小不变；`search` 照常返回 `0`。离线全量 `pytest` `344` 通过、`25` 跳过；`kb.py lint`（Obsidian 在线）`63` 篇笔记、`0` 断链、`0` 孤儿、`0` 结构问题，冷启动三文件 `4204/5000` 字符。
 - **手册**：`.agents/skills/openharness-kb/SKILL.md` 3.2 补了两句：命令行报错时 `kb.py` 的退出码是 `1`；带反引号的条目不要经 PowerShell 的双引号传，上一条日志被弄坏就是这个原因。
 - **提交状态**：仍在 `gb/06` 工作区，未提交。
+
+## 2026-12-10 — 两项小抽取，并把分层解耦写进规矩（红线 6）
+- **抽取一**：`routes/admin.py` 与 `routes/llm_proxy.py` 各写一份的 `_json` / `_require_admin` / `_read_object` 合并成 `gateway/app/routes/common.py`（`json_error` / `require_admin` / `read_json_object`），两处共 `60` 个调用点改为引用 `[实测值]`。两份的请求体上限原先是 `8192` 和 `4096` 字节，统一为 `8192`。
+- **抽取二**：虚拟 LLM 令牌模块从 `gateway/app/llm_proxy/tokens.py` 挪到 `gateway/app/auth/llm_tokens.py`，`runtime/docker_backend.py` 与 `llm_proxy/service.py` 都改从 `auth` 取。此前 `runtime` 为了令牌引用 `llm_proxy`，`llm_proxy` 又引用 `runtime`；现在包之间 `0` 个环 `[实测值]`。`app.llm_proxy` 不再转出口令牌函数，四个测试文件的 import 同步改了（[[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] 补了这第二处）。
+- **规矩**：`AGENTS.md` 红线新增第 6 条，细则在新契约 [[分层与解耦契约]]（依赖方向、公用代码放在哪、欠账名单、基线数字）。新守卫 `gateway/tests/test_structure.py` 四条：包之间不许互相引用、模块之间不许互相引用、`routes/` 与 `proxy/` 不许直接引用 `app.db` 与 `sqlalchemy`、一个函数名只许在一个模块里定义（现有欠账 `_extract_bearer` 与 `_to_naive_utc` 登记在 `_KNOWN_DUPLICATES`，只减不增）。故意把互相引用加回去、把小工具再抄一份、让路由直接引用数据库，对应那条用例都失败 `[实测值]`。
+- **量尺寸**：新增 `scripts/code_xray.py`（只读，只用标准库）。两项抽取之后 `[实测值]`：`53` 个模块、`9,669` 行代码，超过 `100` 行的函数 `11` 个，`app.state` 引用 `102` 处，测试 `22` 个文件 `308` 个用例函数。
+- **核对** `[实测值]`：离线全量 `pytest` `352` 通过、`25` 跳过（抽取前 `344`，新增 `8` 条用例）；`kb.py lint`（Obsidian 在线）`64` 篇笔记、`0` 断链、`0` 孤儿、`0` 结构问题，冷启动三文件 `4414/5000` 字符。
+- **提交状态**：`gb/06` 工作区，未提交。
+
+## 2026-12-10 — 第 12 层前半段（12a）：门户三页焕新与统一后台 `/admin`
+- **范围**（用户 2026-12-10 拍板拆段）：12a 做门户三页与统一后台（对容器只读，不提供休眠、重启）；12b（角色预设编辑器、发版与回滚、插件源字段可选）未开始；单容器的休眠与重启挪到第 13a 层。推后事项与去向记在 [[12-门户焕新与统一管理后台层]] §4。
+- **零构建底座与门户三页**：新增 `gateway/app/static/`（`owh.css`、`shared.js`、`portal.js`、`admin.js`），网关在 `/static` 提供，带 `cache-control: no-cache`。四个模板改用这套样式，模板改为第一次访问时才读盘（新模块 `gateway/app/routes/pages.py`）。启动页加三段动画，按 `/api/me/container/status` 推进；内嵌本地伴侣卡片，可在浏览器里生成并下载 `companion.config.json`。新配置 `COMPANION_DOWNLOAD_URL`（可选）。
+- **统一后台**：`/admin` 一个页面四个页签（容器只读、Token、账号、审计），`/admin/containers` 与 `/admin/` 都 `303` 过去；不再每 `10` 秒轮询。后端配套改动：`GET /api/admin/overview` 每行加 `companion_online`；`/api/admin/audit` 支持按动作、目标精确筛选，新增 `/api/admin/audit/actions`；`PUT /api/admin/quotas/...` 必须同时带日、月两项；`/api/admin/llm/usage` 加 `quota_windows`（与 `get_usage_totals` 共用新方法 `quota_window_starts`）。
+- **走过的弯路**（都已改掉，记下来免得重犯）：① 把读模板的小工具放进了 `routes/common.py`，而登录模块要用它、`common` 又依赖登录模块，形成互相引用、网关起不来——改完结构没先跑守卫测试；现在放在不依赖任何路由的 `routes/pages.py`。② 以为 `static/` 要登记进打包清单，登记后安装包构建直接失败（[[PIT-045-打包清单里重复登记目录会让安装包构建失败]]）。
+- **测试**：新增 `gateway/tests/test_layer12_admin_ui.py` `20` 条，六处故意改坏对应用例都失败 `[实测值]`；`test_reaper.py`、`test_proxy.py`、`test_proxy_live.py` 里对着旧页面写法的断言已改；`test_layer6_nginx_live.py` 加了「样式、脚本、后台页经 Nginx 可取」。离线全量 `pytest` `372` 通过、`25` 跳过 `[实测值]`。
+- **真机** `[实测值]`（Windows / Docker Desktop，七个模块逐个跑，`24` 通过、`1` 预期失败，无残留）：`test_layer6_nginx_live` `1` 通过 `24.12s`；`test_proxy_live` `1` 通过 `12.51s`；`test_docker_backend_live` `4` 通过 `43.36s`；`test_reaper_live` `5` 通过 `40.01s`；`test_layer9_live` `4` 通过 `119.08s`；`test_layer10_live` `6` 通过 `1` 预期失败 `81.42s`；`test_layer11_live` `3` 通过 `59.05s`。
+- **浏览器实测** `[实测值]`：用假数据起预览（不连 Docker），逐页看过并按看到的样子改了五处——登录页标题与按钮居中、时间列去掉秒、角色下拉用角色名、未计量的行加标签、伴侣设备名不重复显示平台。
+- **结构**：`code_xray.py` 现在 `54` 个模块、`9,806` 行代码，包与模块的引用环都是 `0`。知识库体检 `kb.py lint` 干净：`65` 篇笔记（坑笔记 `36` 篇）、断链 `0`、冷启动三文件 `4385/5000` 字符 `[实测值]`。和上一次提交逐文件比过，「待实测」标记没有哪一处被改写成既定事实：只有第 12 层卡片多了两处（新想法、新列的未验证项），其余文件处数不变。
+- **提交状态**：`gb/06` 工作区，未提交。

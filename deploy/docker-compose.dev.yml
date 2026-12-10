@@ -37,6 +37,7 @@ services:
       INTERNAL_GATEWAY_URL: ${INTERNAL_GATEWAY_URL:-http://gateway:8080}
       GATEWAY_SECRET: ${GATEWAY_SECRET:-}
       COMPANION_SLOTS: ${COMPANION_SLOTS:-fs,browser}
+      COMPANION_DOWNLOAD_URL: ${COMPANION_DOWNLOAD_URL:-}
       # Metering & quota only. Forwarding never turns off: containers only ever hold the virtual key.
       LLM_METERING_ENABLED: ${LLM_METERING_ENABLED:-true}
       LLM_QUOTA_UTC_OFFSET_HOURS: ${LLM_QUOTA_UTC_OFFSET_HOURS:-0}

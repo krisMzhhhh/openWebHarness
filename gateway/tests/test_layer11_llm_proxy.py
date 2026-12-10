@@ -22,13 +22,16 @@ from sqlalchemy import select
 
 from app.audit import AuditStore
 from app.auth.base import AuthProvider, UserIdentity
+from app.auth.llm_tokens import (
+    LLM_TOKEN_PREFIX,
+    derive_llm_token,
+    parse_and_verify_llm_token,
+)
 from app.companion import resolve_gateway_secret
-from app.config import Settings
+from app.config import LLM_TOKEN_ENV, Settings
 from app.db.database import Database, create_database
 from app.db.models import LlmUsageEvent
 from app.llm_proxy import (
-    LLM_TOKEN_ENV,
-    LLM_TOKEN_PREFIX,
     UNMETERED_CLIENT_STATUS,
     UNMETERED_UPSTREAM_STATUS,
     JsonUsageTap,
@@ -36,9 +39,7 @@ from app.llm_proxy import (
     LlmUsageStore,
     SseUsageTap,
     UsageRecord,
-    derive_llm_token,
     extract_usage,
-    parse_and_verify_llm_token,
     prepare_llm_request_body,
 )
 from app.main import create_app, redact_secrets

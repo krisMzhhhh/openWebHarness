@@ -34,8 +34,8 @@ import httpx
 import pytest
 from docker.errors import NotFound
 
-from app.config import Settings
-from app.llm_proxy import LLM_TOKEN_ENV, LLM_TOKEN_PREFIX, parse_and_verify_llm_token
+from app.auth.llm_tokens import LLM_TOKEN_PREFIX, parse_and_verify_llm_token
+from app.config import LLM_TOKEN_ENV, Settings
 from app.presets.injector import PresetInjector
 from app.presets.manager import PresetManager
 from app.presets.schemas import PATCH_MOUNT, PERSONAL_VOLUME, SKILLS_MOUNT

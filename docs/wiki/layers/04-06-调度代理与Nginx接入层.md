@@ -99,6 +99,7 @@ updated: 2026-12-10
 - [[PIT-037-httpx流式读取不保留迭代器会悄悄断开连接]] — `httpx` 流式读取不保留迭代器引用，连接会被悄悄关掉，服务端看到的是「客户端断开」
 - [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]] — 不带 `docker-compose.source.yml` 启动时，网关跑的是镜像里的旧代码，改完重启也不生效
 - [[PIT-043-先cancel子任务再gather会抹掉AnyIO取消标记]] — ASGI 收尾里先 `task.cancel()` 再 `asyncio.gather`，会抹掉 AnyIO 的取消标记导致 `CancelledError` 逃逸
+- [[PIT-045-打包清单里重复登记目录会让安装包构建失败]] — 给安装包清单 `force-include` 再登记一次 `app/static` 这样的目录，构建直接失败——同一个文件被加了两次
 <!-- kb:pits:end -->
 
 ## 关联笔记
