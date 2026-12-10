@@ -16,7 +16,6 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from app.auth.base import UserIdentity
 from app.audit import record_audit
-from app.llm_proxy import LLM_TOKEN_ENV
 from app.presets.manager import PresetLoadError
 from app.presets.schemas import ContainerLaunchSpec
 from app.routes.auth import resolve_identity
@@ -85,20 +84,12 @@ async def _render_spec(
     companion_mcps = (
         await companion.container_mcp_specs(user_id) if companion is not None else ()
     )
-    llm_proxy = getattr(app.state, "llm_proxy", None)
-    llm_kwargs: dict[str, str] = {}
-    if llm_proxy is not None and llm_proxy.enabled and llm_proxy.internal_base_url:
-        llm_kwargs = {
-            "llm_base_url_override": llm_proxy.internal_base_url,
-            "llm_api_key_env_override": LLM_TOKEN_ENV,
-        }
     render_for_user = getattr(injector, "render_for_user", None)
     if callable(render_for_user):
-        if companion_mcps or llm_kwargs:
-            kwargs: dict[str, Any] = dict(llm_kwargs)
-            if companion_mcps:
-                kwargs["companion_mcps"] = companion_mcps
-            return await asyncio.to_thread(render_for_user, role, user_id, **kwargs)
+        if companion_mcps:
+            return await asyncio.to_thread(
+                render_for_user, role, user_id, companion_mcps=companion_mcps
+            )
         return await asyncio.to_thread(render_for_user, role, user_id)
     return await asyncio.to_thread(injector.render, role)
 

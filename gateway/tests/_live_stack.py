@@ -1,0 +1,772 @@
+"""Scaffolding shared by the live modules: the production topology on this engine.
+
+Every live module is opt-in (``OPENHARNESS_LIVE_DOCKER=1``) and skips itself
+when the engine or an image is absent. What they share is the shape of
+``deploy/docker-compose.dev.yml``:
+
+- three networks — ``<prefix>-edge`` (Nginx), ``<prefix>-ctl`` (internal, the
+  socket proxy) and ``<prefix>-open`` (the gateway and every user container);
+- docker-socket-proxy, reached only from the control network;
+- the gateway as a container, running the working tree read-only from ``/src``,
+  so the code under test is what is checked out, not what the image was built with;
+- an OpenAI-compatible model stub on this host, which the gateway reaches
+  through ``host.docker.internal``.
+
+Docker Desktop cannot route from the host into a user-defined network, and no
+container publishes a port any more. So the test's own hands reach a user's DSH
+through a raw TCP relay on the open network (``House.forward``): a loopback port
+that changes nothing in the bytes, so ``Host: dsh-user-<uid>:3080`` still
+arrives as sent and the cookie DSH issues for it still counts. Code that runs
+on the host but must stand where the gateway stands — a ``DockerBackend``, a
+probe — uses ``run_in_network`` instead: a snippet in a throwaway container
+next to the user container.
+
+Everything a module creates carries its ``openharness-<prefix>`` label or its
+``dsh-user-<prefix>-*`` name, and ``cleanup`` removes exactly that.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import docker
+import httpx
+import pytest
+import yaml
+from docker.errors import DockerException, ImageNotFound, NotFound
+
+from app.proxy.handshake import extract_dsh_auth_cookie
+from app.runtime.base import MANAGED_BY, USER_LABEL, container_name, volume_name
+from app.runtime.token_extractor import extract_launch_token
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+GATEWAY_DIR = REPO_ROOT / "gateway"
+GATEWAY_IMAGE = "openharness-gateway:dev"
+DSH_IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
+
+live_mark = pytest.mark.skipif(
+    not os.environ.get("OPENHARNESS_LIVE_DOCKER"),
+    reason="starts real containers; set OPENHARNESS_LIVE_DOCKER=1 to run",
+)
+
+PARKED_IN_PROCESS = (
+    "parked since host_port was removed (2026-12-09), not deleted: this module assembles the reaper and "
+    "the probe in the host process and moves the clock by hand, and a host process can no longer reach a "
+    "shell (no port is published; Docker Desktop does not route into a user-defined network). Step two of "
+    "the removal gives it an in-network probe; until then it is kept and not run. See docs/status.md."
+)
+
+# The switches ``deploy/docker-compose.dev.yml`` gives the socket proxy.
+PROXY_ENV = {
+    "CONTAINERS": "1",
+    "POST": "1",
+    "ALLOW_START": "1",
+    "ALLOW_STOP": "1",
+    "ALLOW_RESTARTS": "1",
+    "VOLUMES": "1",
+    "IMAGES": "1",
+    "NETWORKS": "1",
+    "INFO": "1",
+    "PING": "1",
+    "EXEC": "0",
+}
+
+# A raw TCP relay on the Docker network (see the module docstring).
+RELAY = """
+import asyncio, sys
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+async def handle(client_reader, client_writer):
+    try:
+        upstream_reader, upstream_writer = await asyncio.open_connection(sys.argv[1], int(sys.argv[2]))
+    except Exception:
+        client_writer.close()
+        return
+    await asyncio.gather(pipe(client_reader, upstream_writer), pipe(upstream_reader, client_writer))
+
+async def main():
+    server = await asyncio.start_server(handle, "0.0.0.0", int(sys.argv[3]))
+    print("relay listening", flush=True)
+    async with server:
+        await server.serve_forever()
+
+asyncio.run(main())
+"""
+
+
+# --- the engine -----------------------------------------------------------------
+
+
+# ``(5, 'CreateFile', '拒绝访问')`` is how docker-py reports a refused named pipe.
+_ACCESS_DENIED = re.compile(r"\(5, 'CreateFile'|WinError 5|Access is denied|拒绝访问", re.IGNORECASE)
+
+
+def connect_engine() -> docker.DockerClient:
+    """The engine, or a skip: a live module never fails for lack of Docker.
+
+    A pipe that refuses this process is not "no Docker" and must not look like
+    it. On Windows a ``python.exe`` that lives under a directory labelled Low
+    Mandatory Level runs at Low integrity, and such a process cannot write to
+    the engine's pipe; every live module would then skip, all green, having
+    tested nothing (PIT-039). That is a fail, with the reason attached.
+    """
+    try:
+        client = docker.from_env(timeout=30)
+        client.ping()
+    except DockerException as exc:
+        if _ACCESS_DENIED.search(str(exc)):
+            pytest.fail(
+                "the Docker engine refused this process: access denied on its named pipe.\n"
+                f"{exc}\n"
+                "A skip would hide this. Check the integrity label of the repository "
+                "directory (icacls <repo>), see PIT-039."
+            )
+        pytest.skip(f"Docker engine unreachable: {exc}")
+    return client
+
+
+def require_images(client: docker.DockerClient, *images: str) -> None:
+    for image in images:
+        try:
+            client.images.get(image)
+        except ImageNotFound:
+            pytest.skip(f"{image} is not present locally")
+
+
+def is_ours(container: Any, user_id: str) -> bool:
+    labels = getattr(container, "attrs", {}).get("Config", {}).get("Labels") or {}
+    return labels.get("managed-by") == MANAGED_BY and labels.get(USER_LABEL) == user_id
+
+
+def exec_in(client: docker.DockerClient, user_id: str, *command: str) -> bytes:
+    """Run a command in the user's container. The test may; the gateway never does."""
+    result = client.containers.get(container_name(user_id)).exec_run(list(command))
+    assert result.exit_code == 0, result.output
+    return result.output.strip()
+
+
+def env_of(container: Any) -> dict[str, str]:
+    return dict(item.split("=", 1) for item in container.attrs["Config"]["Env"])
+
+
+def drop_volume(client: docker.DockerClient, user_id: str) -> None:
+    try:
+        volume = client.volumes.get(volume_name(user_id))
+    except NotFound:
+        return
+    if (volume.attrs.get("Labels") or {}).get("managed-by") == MANAGED_BY:
+        volume.remove(force=True)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _origin_of(url: httpx.URL) -> str:
+    """``scheme://host[:port]``, the way a browser reports the page's origin."""
+    host = f"[{url.host}]" if ":" in url.host else url.host
+    return f"{url.scheme}://{host}" if url.port is None else f"{url.scheme}://{host}:{url.port}"
+
+
+def pinned(name: str) -> str:
+    """An image reference from ``docker/dsh/versions.env``, the single source of the pins."""
+    for line in (REPO_ROOT / "docker" / "dsh" / "versions.env").read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == name:
+            return value.strip()
+    raise AssertionError(f"{name} is not pinned in docker/dsh/versions.env")
+
+
+def await_http(url: str, timeout: float, detail: Any = None, *, verify: Any = True) -> None:
+    """Block until ``url`` answers 200; call it off the event loop."""
+    deadline = time.monotonic() + timeout
+    last = ""
+    with httpx.Client(trust_env=False, timeout=5.0, verify=verify) as http:
+        while time.monotonic() < deadline:
+            try:
+                if http.get(url).status_code == 200:
+                    return
+            except httpx.HTTPError as exc:
+                last = exc.__class__.__name__
+            time.sleep(0.3)
+    shown = detail() if callable(detail) else (detail or "")
+    raise AssertionError(f"{url} did not answer 200 within {timeout:.0f}s ({last})\n{shown}")
+
+
+def run_in_network(
+    client: docker.DockerClient,
+    network: str,
+    labels: dict[str, str],
+    script: str,
+    *args: str,
+    mounts: dict[str, dict[str, str]] | None = None,
+    environment: dict[str, str] | None = None,
+    timeout: int = 150,
+) -> tuple[int, str]:
+    """Run a Python snippet in a throwaway container on ``network``: its exit code and output.
+
+    The current gateway source is mounted read-only and put first on
+    ``PYTHONPATH``, so the code under test is the working tree, not whatever
+    the image was built with. The working directory is that same tree: with
+    ``python -c`` the current directory precedes ``PYTHONPATH``, and the
+    image's own ``/app/gateway`` holds the source as it was at build time.
+    """
+    container = client.containers.create(
+        GATEWAY_IMAGE,
+        ["python", "-c", script, *args],
+        network=network,
+        labels=labels,
+        working_dir="/src",
+        environment={
+            "PYTHONPATH": "/src",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            **(environment or {}),
+        },
+        volumes={str(GATEWAY_DIR): {"bind": "/src", "mode": "ro"}, **(mounts or {})},
+    )
+    try:
+        container.start()
+        result = container.wait(timeout=timeout)
+        output = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+        return int(result.get("StatusCode", -1)), output
+    finally:
+        # v=True only drops anonymous volumes; none of these is a user's.
+        container.remove(force=True, v=True)
+
+
+async def in_network(client: docker.DockerClient, network: str, labels: dict[str, str], script: str, *args: str, **kwargs: Any) -> tuple[int, str]:
+    return await asyncio.to_thread(run_in_network, client, network, labels, script, *args, **kwargs)
+
+
+def write_certs(target: Path) -> Path:
+    """A self-signed certificate good for ``127.0.0.1``, as ``scripts/gen_self_signed_cert.py`` makes it."""
+    subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "gen_self_signed_cert.py"), "--out-dir", str(target)],
+        check=True,
+    )
+    return target
+
+
+def forward(
+    client: docker.DockerClient, network: str, labels: dict[str, str], prefix: str, username: str
+) -> tuple[Any, int]:
+    """A relay container on ``network`` and the loopback port that leads through it to ``username``'s DSH.
+
+    The engine accepts the published port before anyone listens behind it, so
+    the relay is the one to say when it is up; a connection made earlier is
+    just closed.
+    """
+    port = free_port()
+    relay = client.containers.run(
+        GATEWAY_IMAGE,
+        ["python", "-c", RELAY, container_name(username), "3080", "3080"],
+        name=f"{prefix}-relay-{username.removeprefix(f'{prefix}-')}",
+        detach=True,
+        network=network,
+        labels=labels,
+        ports={"3080/tcp": ("127.0.0.1", port)},
+    )
+    deadline = time.monotonic() + 60
+    while b"relay listening" not in relay.logs():
+        assert time.monotonic() < deadline, relay.logs().decode("utf-8", errors="replace")
+        time.sleep(0.2)
+    return relay, port
+
+
+# --- the model stub and the DSH turn helpers ------------------------------------
+
+
+def _load_probes() -> Any:
+    """``scripts/`` is outside every package, so load the probe suite by path (as ``test_kb_tooling`` does)."""
+    path = REPO_ROOT / "scripts" / "verify_v2_contracts.py"
+    spec = importlib.util.spec_from_file_location("owh_verify_v2_contracts", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+probes = _load_probes()
+
+
+class StubLlm(probes.LlmStub):
+    """The probe suite's OpenAI-compatible stub, plus a ``slow`` mode.
+
+    ``slow`` makes each streaming request answer for ``hold`` seconds: a turn
+    that is genuinely in flight for as long as the test needs one to be.
+    """
+
+    hold = 0.0
+
+    def respond(self, handler: Any, record: dict, body: dict) -> None:  # type: ignore[override]
+        if self.mode != "slow" or body.get("stream") is False:
+            return super().respond(handler, record, body)
+        chunk = probes._chat_chunk
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.close_connection = True
+        pieces = [chunk({"content": "…" if index == 0 else ""}) for index in range(int(self.hold / 0.25))]
+        pieces += [
+            chunk({"content": f"OWH-SLOW-{record['seq']}"}),
+            chunk({}, "stop"),
+            chunk({}, usage=dict(probes.LLM_USAGE)),
+        ]
+        for piece in pieces:
+            handler.wfile.write(f"data: {json.dumps(piece, ensure_ascii=False)}\n\n".encode("utf-8"))
+            handler.wfile.flush()
+            time.sleep(0.25)
+        handler.wfile.write(b"data: [DONE]\n\n")
+        handler.wfile.flush()
+
+
+class InspectableStubLlm(StubLlm):
+    """``StubLlm``, also capturing the exact Authorization header sent upstream."""
+
+    def record(self, path: str, headers: Any, body: Any) -> dict:
+        rec = super().record(path, headers, body)
+        rec["authorization"] = headers.get("Authorization") or headers.get("authorization") or ""
+        return rec
+
+
+class Dsh:
+    """What the probe suite's turn helpers need from a DSH container: a handshake and an RPC door."""
+
+    def __init__(self, handshake: Any) -> None:
+        self.hs = handshake
+        self.session_id = probes.create_session(self, handshake)
+
+    def rpc(self, handshake: Any, method: str, args: dict, timeout: float = 60.0) -> Any:
+        return probes.dsh_rpc(handshake, method, args, timeout=timeout)
+
+    async def turn(self, marker: str) -> dict:
+        """One prompt → the agent's requests and this turn's events; the stub decides what the model does."""
+        return await asyncio.to_thread(probes.run_turn, self, self.hs, self.session_id, marker)
+
+
+# --- the stack ------------------------------------------------------------------
+
+
+@dataclass
+class Stack:
+    """The production topology on this engine: proxy, containerised gateway, networks, model stub."""
+
+    client: docker.DockerClient
+    workdir: Path
+    data: Path  # mounted at /data in the gateway; DSH shells bind-mount pieces of it
+    port: int  # the gateway's own port, published on loopback for the test's hands
+    gateway: Any
+    llm: StubLlm
+    prefix: str
+    admin: tuple[str, str]
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def label(self) -> str:
+        return f"openharness-{self.prefix}"
+
+    @property
+    def labels(self) -> dict[str, str]:
+        return {"managed-by": self.label}
+
+    @property
+    def network_edge(self) -> str:
+        return f"{self.prefix}-edge"
+
+    @property
+    def network_ctl(self) -> str:
+        return f"{self.prefix}-ctl"
+
+    @property
+    def network_open(self) -> str:
+        return f"{self.prefix}-open"
+
+    def logs(self) -> str:
+        """The gateway's whole output, for failure messages."""
+        return self.gateway.logs().decode("utf-8", errors="replace")
+
+    def await_healthy(self, timeout: float = 120.0) -> None:
+        """Block until the gateway answers ``/healthz``; call it off the event loop."""
+        await_http(f"{self.base}/healthz", timeout, lambda: self.logs()[-2500:])
+
+    def cleanup(self) -> None:
+        cleanup(self.client, self.prefix)
+
+
+def cleanup(client: docker.DockerClient, prefix: str) -> None:
+    """Remove only what one module names: its labelled stack, the shells the gateway made, and volumes."""
+    for container in client.containers.list(all=True, filters={"label": f"managed-by=openharness-{prefix}"}):
+        container.remove(force=True, v=True)
+    for container in client.containers.list(all=True, filters={"name": f"dsh-user-{prefix}-"}):
+        user_id = (container.labels or {}).get(USER_LABEL) or ""
+        try:
+            if is_ours(container, user_id):
+                container.remove(force=True, v=True)
+        except NotFound:
+            pass
+        drop_volume(client, user_id)
+    for suffix in ("edge", "ctl", "open"):
+        try:
+            client.networks.get(f"{prefix}-{suffix}").remove()
+        except NotFound:
+            pass
+
+
+def _await_proxy(client: docker.DockerClient, prefix: str, labels: dict[str, str]) -> None:
+    """The proxy sits on an internal network, whose containers publish no port: ask it from inside."""
+    ping = (
+        "import sys, urllib.request\n"
+        f"sys.exit(0 if urllib.request.urlopen('http://{prefix}-proxy:2375/_ping', timeout=3).status == 200 else 1)\n"
+    )
+    deadline = time.monotonic() + 60
+    while True:
+        prober = client.containers.run(
+            GATEWAY_IMAGE, ["python", "-c", ping], network=f"{prefix}-ctl", labels=labels, detach=True
+        )
+        try:
+            if prober.wait(timeout=30).get("StatusCode") == 0:
+                return
+        finally:
+            prober.remove(force=True, v=True)
+        assert time.monotonic() < deadline, "docker-socket-proxy did not answer /_ping"
+        time.sleep(0.5)
+
+
+def bring_up(
+    client: docker.DockerClient,
+    workdir: Path,
+    prefix: str,
+    llm: StubLlm,
+    *,
+    admin: tuple[str, str],
+    subkey: str = "sk-live-test-dummy",
+    gateway_env: dict[str, str] | None = None,
+    drain_seconds: int = 15,
+) -> Stack:
+    """Stand up the topology under ``prefix``; the caller has already started ``llm``."""
+    data = workdir / "data"
+    shutil_target = data / "presets" / "default"
+    shutil_target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(REPO_ROOT / "data" / "presets" / "default", shutil_target)
+    preset_path = shutil_target / "preset.yaml"
+    preset = yaml.safe_load(preset_path.read_text(encoding="utf-8"))
+    preset["llm"]["base_url"] = f"http://host.docker.internal:{llm.port}/v1"
+    preset_path.write_text(yaml.safe_dump(preset, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    labels = {"managed-by": f"openharness-{prefix}"}
+    network_edge, network_ctl, network_open = (f"{prefix}-{name}" for name in ("edge", "ctl", "open"))
+    for name, internal in ((network_edge, False), (network_ctl, True), (network_open, False)):
+        client.networks.create(name, driver="bridge", internal=internal, labels=labels)
+    client.containers.run(
+        pinned("DOCKER_SOCKET_PROXY_IMAGE"),
+        name=f"{prefix}-proxy",
+        detach=True,
+        network=network_ctl,
+        labels=labels,
+        environment=PROXY_ENV,
+        volumes={"/var/run/docker.sock": {"bind": "/var/run/docker.sock", "mode": "ro"}},
+    )
+    _await_proxy(client, prefix, labels)
+
+    port = free_port()
+    environment = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": "/src",
+        "DATA_DIR": "/data",
+        # What the engine must see when the gateway bind-mounts pieces of /data into a shell.
+        "HOST_DATA_DIR": str(data),
+        "DOCKER_NETWORK": network_open,
+        "DOCKER_HOST": f"tcp://{prefix}-proxy:2375",
+        "PUBLIC_ORIGIN": "https://portal.local:8443",
+        "CONTAINER_START_TIMEOUT_SECONDS": "120",
+        "GATEWAY_SECRET": f"{prefix}-unit-test-secret-0123456789abcdef",
+        "INTERNAL_GATEWAY_URL": "http://gateway:8080",
+        "OPENHARNESS_LLM_SUBKEY": subkey,
+        # The test's hands reach the gateway over plain loopback HTTP.
+        "COOKIE_SECURE": "false",
+        "ALLOW_INSECURE_COOKIES": "true",
+        "BOOTSTRAP_ADMIN_USERNAME": admin[0],
+        "BOOTSTRAP_ADMIN_PASSWORD": admin[1],
+    }
+    # A module adds to the environment, or drops a default by passing ``None`` for it.
+    for name, value in (gateway_env or {}).items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+    gateway = client.containers.create(
+        GATEWAY_IMAGE,
+        [
+            "uvicorn",
+            "app.main:create_app",
+            "--factory",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+            "--workers",
+            "1",
+            "--loop",
+            "uvloop",
+            "--no-access-log",
+            "--timeout-graceful-shutdown",
+            str(drain_seconds),
+        ],
+        name=f"{prefix}-gateway",
+        labels=labels,
+        working_dir="/src",
+        stop_signal="SIGTERM",
+        environment=environment,
+        ports={"8080/tcp": ("127.0.0.1", port)},
+        volumes={
+            str(GATEWAY_DIR): {"bind": "/src", "mode": "ro"},
+            str(data): {"bind": "/data", "mode": "rw"},
+        },
+    )
+    client.networks.get(network_edge).connect(gateway, aliases=["gateway"])
+    client.networks.get(network_open).connect(gateway, aliases=["gateway"])
+    client.networks.get(network_ctl).connect(gateway)
+    gateway.start()
+    stack = Stack(
+        client=client,
+        workdir=workdir,
+        data=data,
+        port=port,
+        gateway=gateway,
+        llm=llm,
+        prefix=prefix,
+        admin=admin,
+    )
+    await_http(f"{stack.base}/healthz", timeout=120, detail=lambda: stack.logs()[-2500:])
+    return stack
+
+
+@contextmanager
+def standing_stack(
+    workdir: Path, prefix: str, *, admin: tuple[str, str], stub: type[StubLlm] = StubLlm, **options: Any
+) -> Iterator[Stack]:
+    """The model stub and the topology, up for the body and down however it ends."""
+    client = connect_engine()
+    require_images(client, DSH_IMAGE, GATEWAY_IMAGE, pinned("DOCKER_SOCKET_PROXY_IMAGE"))
+    cleanup(client, prefix)  # what an aborted earlier run left behind
+    llm = stub("127.0.0.1")
+    llm.start()
+    try:
+        stack = bring_up(client, workdir, prefix, llm, admin=admin, **options)
+    except BaseException:
+        llm.stop()
+        cleanup(client, prefix)
+        client.close()
+        raise
+    try:
+        yield stack
+    finally:
+        llm.stop()
+        cleanup(client, prefix)
+        client.close()
+
+
+def start_nginx(
+    stack: Stack, certs: Path, *, https_port: int | None = None, http_port: int | None = None
+) -> tuple[Any, int, ssl.SSLContext]:
+    """Nginx from the repo's own config, on the edge network as ``deploy/`` runs it.
+
+    A self-signed certificate good for ``127.0.0.1`` is written to ``certs``
+    first; the returned context trusts it. Waits until ``/healthz`` answers.
+    """
+    write_certs(certs)
+    https_port = https_port or free_port()
+    ports = {"443/tcp": ("127.0.0.1", https_port)}
+    if http_port is not None:
+        ports["80/tcp"] = ("127.0.0.1", http_port)
+    nginx = stack.client.containers.run(
+        pinned("NGINX_IMAGE"),
+        name=f"{stack.prefix}-nginx",
+        detach=True,
+        network=stack.network_edge,
+        labels=stack.labels,
+        ports=ports,
+        volumes={
+            str((REPO_ROOT / "deploy" / "nginx" / "dsh-portal.conf").resolve()): {
+                "bind": "/etc/nginx/conf.d/default.conf",
+                "mode": "ro",
+            },
+            str(certs.resolve()): {"bind": "/etc/nginx/certs", "mode": "ro"},
+        },
+    )
+    exit_code, output = nginx.exec_run("nginx -t")
+    assert exit_code == 0, output
+    context = ssl.create_default_context(cafile=str(certs / "portal.crt"))
+    await_http(
+        f"https://127.0.0.1:{https_port}/healthz",
+        30,
+        nginx.logs().decode("utf-8", errors="replace")[-1500:],
+        verify=context,
+    )
+    return nginx, https_port, context
+
+
+# --- per-test hands -------------------------------------------------------------
+
+
+class House:
+    """Per-test helpers over a shared stack; everything a test starts is stopped with it.
+
+    A module subclasses it with its own ``ADMIN``, ``USER_PASSWORD`` and
+    ``USER_PREFIX``, and with whatever else its tests share.
+    """
+
+    ADMIN: tuple[str, str]
+    USER_PASSWORD: str
+    USER_PREFIX: str
+    # A module whose browser enters through Nginx sets both: where every
+    # session starts, and the context that trusts that Nginx's certificate.
+    origin: str | None = None
+    tls: Any = True
+
+    def __init__(self, stack: Stack) -> None:
+        self.stack = stack
+        self.users: list[str] = []
+        self.relays: list[Any] = []
+
+    def container(self, username: str) -> Any:
+        return self.stack.client.containers.get(container_name(username))
+
+    @asynccontextmanager
+    async def session(
+        self,
+        username: str,
+        *,
+        base: str | None = None,
+        verify: Any = None,
+        password: str | None = None,
+    ) -> AsyncIterator[httpx.AsyncClient]:
+        """A logged-in browser session, sending the ``Origin`` a browser would."""
+        base = base or self.origin or self.stack.base
+        async with httpx.AsyncClient(
+            base_url=base,
+            verify=self.tls if verify is None else verify,
+            trust_env=False,
+            timeout=240.0,
+        ) as client:
+            login = await client.post(
+                "/login",
+                json={"username": username, "password": password or self.USER_PASSWORD},
+                headers={"Origin": base},
+            )
+            assert login.status_code == 200, login.text
+            client.headers["Origin"] = base
+            yield client
+
+    async def add_user(self, username: str) -> None:
+        async with self.session(self.ADMIN[0], password=self.ADMIN[1]) as admin:
+            created = await admin.post(
+                "/api/admin/users",
+                json={"username": username, "password": self.USER_PASSWORD, "role": "default", "is_admin": False},
+            )
+            assert created.status_code == 201, created.text
+        self.users.append(username)
+
+    async def launch(self, client: httpx.AsyncClient, username: str) -> float:
+        """``POST /api/me/container/launch`` as the portal sends it; returns the seconds it took.
+
+        A browser's POST always carries an ``Origin``, and the gateway refuses a
+        write without one, so this sends it even when the caller built its own
+        client instead of ``session()``.
+        """
+        origin = client.headers.get("Origin") or _origin_of(client.base_url)
+        started = time.monotonic()
+        launched = await client.post("/api/me/container/launch", headers={"Origin": origin})
+        took = time.monotonic() - started
+        assert launched.status_code == 200 and launched.json().get("ready") is True, launched.text
+        return took
+
+    def forward(self, username: str) -> int:
+        """A loopback port leading to ``username``'s DSH; the relay goes when the test does."""
+        relay, port = forward(self.stack.client, self.stack.network_open, self.stack.labels, self.stack.prefix, username)
+        self.relays.append(relay)
+        return port
+
+    def dsh(self, username: str) -> Dsh:
+        """Handshake with a user's DSH the way the gateway's own probe does, then open a session."""
+        port = self.forward(username)
+        container = self.container(username)
+        authority = f"{container_name(username)}:3080"
+        deadline = time.monotonic() + 60
+        failure = "DSH printed no launch token"
+        with httpx.Client(trust_env=False, timeout=10.0) as http:
+            while time.monotonic() < deadline:
+                token = extract_launch_token(container.logs().decode("utf-8", errors="replace"))
+                if token is not None:
+                    try:
+                        response = http.get(
+                            f"http://127.0.0.1:{port}/",
+                            params={"token": token},
+                            headers={
+                                "Host": authority,
+                                "X-Forwarded-Host": authority,
+                                "X-Forwarded-Proto": "http",
+                            },
+                        )
+                    except httpx.TransportError as exc:  # DSH not listening yet, or an older token
+                        failure = f"handshake: {exc.__class__.__name__}"
+                    else:
+                        cookie = extract_dsh_auth_cookie(response.headers.get_list("set-cookie"))
+                        if cookie:
+                            handshake = probes.Handshake(port, token, cookie)
+                            handshake.authority = authority
+                            return Dsh(handshake)
+                        failure = f"handshake: HTTP {response.status_code} {response.text[:200]}"
+                time.sleep(0.5)
+        raise AssertionError(failure)
+
+    def cleanup(self) -> None:
+        for relay in self.relays:
+            relay.remove(force=True, v=True)
+        for username in self.users:
+            try:
+                container = self.container(username)
+            except NotFound:
+                pass
+            else:
+                if is_ours(container, username):
+                    container.remove(force=True, v=True)
+            drop_volume(self.stack.client, username)

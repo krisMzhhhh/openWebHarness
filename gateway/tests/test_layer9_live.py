@@ -13,15 +13,15 @@ here is a real DSH turn in flight, read through the gateway's own
 own files survive in the personal volume. The Phase-1 database upgrade needs no
 engine and is covered by ``test_layer9_base_v2.py``.
 Everything it creates is named ``l9live-*`` and removed afterwards.
+
+Parked, not deleted: see ``PARKED_IN_PROCESS`` in ``tests/_live_stack.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import logging
-import os
 import shutil
 import time
 from collections.abc import Iterator
@@ -60,12 +60,13 @@ from app.runtime.base import (
 from app.runtime.docker_backend import DockerBackend
 from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper
-from tests.test_docker_backend_live import IMAGE, _exec, _is_ours
+from tests._live_stack import DSH_IMAGE as IMAGE
+from tests._live_stack import StubLlm as _StubLlm
+from tests._live_stack import exec_in as _exec
+from tests._live_stack import is_ours as _is_ours
+from tests._live_stack import PARKED_IN_PROCESS, live_mark
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("OPENHARNESS_LIVE_DOCKER"),
-    reason="starts real containers; set OPENHARNESS_LIVE_DOCKER=1 to run",
-)
+pytestmark = [live_mark, pytest.mark.skip(reason=PARKED_IN_PROCESS)]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALICE, BOB, CAROL, DAVE = "l9live-a", "l9live-b", "l9live-c", "l9live-d"
@@ -86,52 +87,6 @@ PERSONAL_MCP_TEXT = json.dumps(
         }
     ]
 )
-
-
-def _load_probes() -> Any:
-    """``scripts/`` is outside every package, so load the probe suite by path (as ``test_kb_tooling`` does)."""
-    path = REPO_ROOT / "scripts" / "verify_v2_contracts.py"
-    spec = importlib.util.spec_from_file_location("owh_verify_v2_contracts", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-probes = _load_probes()
-
-
-class _StubLlm(probes.LlmStub):
-    """The probe suite's OpenAI-compatible stub, plus a ``slow`` mode.
-
-    ``slow`` makes each streaming request answer for ``hold`` seconds: a turn
-    that is genuinely in flight for as long as the test needs one to be.
-    """
-
-    hold = 0.0
-
-    def respond(self, handler: Any, record: dict, body: dict) -> None:  # type: ignore[override]
-        if self.mode != "slow" or body.get("stream") is False:
-            return super().respond(handler, record, body)
-        chunk = probes._chat_chunk
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        handler.send_header("Cache-Control", "no-cache")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
-        handler.close_connection = True
-        pieces = [chunk({"content": "…" if index == 0 else ""}) for index in range(int(self.hold / 0.25))]
-        pieces += [
-            chunk({"content": f"OWH-SLOW-{record['seq']}"}),
-            chunk({}, "stop"),
-            chunk({}, usage=dict(probes.LLM_USAGE)),
-        ]
-        for piece in pieces:
-            handler.wfile.write(f"data: {json.dumps(piece, ensure_ascii=False)}\n\n".encode("utf-8"))
-            handler.wfile.flush()
-            time.sleep(0.25)
-        handler.wfile.write(b"data: [DONE]\n\n")
-        handler.wfile.flush()
 
 
 class _Clock:

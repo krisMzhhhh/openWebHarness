@@ -311,13 +311,9 @@ class DockerBackend(RuntimeBackend):
         self._ready_epoch[user_id] = self._ready_epoch.get(user_id, 0) + 1
 
     async def get_container_identity(self, user_id: str) -> ContainerNetworkIdentity | None:
-        """Resolve running container IP on ``DOCKER_NETWORK`` plus role & shell_id labels."""
+        """Resolve the running container's IP on ``DOCKER_NETWORK`` plus role & shell_id labels."""
         self._check_user_id(user_id)
-        if (
-            self._settings.runtime_network_mode != "docker_network"
-            or not self._settings.docker_network
-            or user_id in self._stopping
-        ):
+        if user_id in self._stopping:
             return None
         if self._ready_cache_ttl > 0:
             cached = self._identity_cache.get(user_id)
@@ -533,24 +529,22 @@ class DockerBackend(RuntimeBackend):
         role: str = "",
         shell_id: str = "",
     ) -> dict[str, str]:
-        secret = self._secrets(spec.llm_api_key_env)
-        if not secret:
+        env = dict(spec.env)
+        # The real upstream key stays in the gateway, which forwards with it; a
+        # container only ever holds the virtual token it presents back (ADR-004).
+        if not self._secrets(spec.llm_api_key_env):
             raise MissingSecretError(
                 f"environment variable {spec.llm_api_key_env} is not set in the gateway"
             )
-        env = dict(spec.env)
-        if spec.llm_proxy_token_env:
-            if self._gateway_secret is None:
-                raise MissingSecretError("gateway secret is not configured for LLM proxy tokens")
-            env[spec.llm_proxy_token_env] = derive_llm_token(
-                self._gateway_secret,
-                user_id=user_id,
-                role=role,
-                source_type="user",
-                shell_id=shell_id,
-            )
-        else:
-            env[spec.llm_api_key_env] = secret
+        if self._gateway_secret is None:
+            raise MissingSecretError("gateway secret is not configured for LLM proxy tokens")
+        env[spec.llm_proxy_token_env] = derive_llm_token(
+            self._gateway_secret,
+            user_id=user_id,
+            role=role,
+            source_type="user",
+            shell_id=shell_id,
+        )
         if spec.companion_token_envs:
             if self._gateway_secret is None:
                 raise MissingSecretError("gateway secret is not configured for companion tokens")
@@ -571,10 +565,9 @@ class DockerBackend(RuntimeBackend):
         trusted: list[str] = []
         if settings.public_host:
             trusted.append(settings.public_host)
-        if settings.runtime_network_mode == "docker_network":
-            # DSH trusts its own IP but not its own name, and the gateway dials
-            # by name because the IP changes on every restart.
-            trusted.append(container_name(user_id))
+        # DSH trusts its own IP but not its own name, and the gateway dials
+        # by name because the IP changes on every restart.
+        trusted.append(container_name(user_id))
         if trusted:
             env["DSH_TRUSTED_HOSTS"] = ",".join(dict.fromkeys(trusted))
         return env
@@ -640,12 +633,9 @@ class DockerBackend(RuntimeBackend):
                     "max-file": str(settings.container_log_max_file),
                 },
             ),
+            # Reached by name on the shared network; no port is published.
+            "network": settings.docker_network,
         }
-        if settings.runtime_network_mode == "docker_network":
-            kwargs["network"] = settings.docker_network
-        else:
-            # Empty host port = Docker picks a free one, on loopback only.
-            kwargs["ports"] = {f"{CONTAINER_PORT}/tcp": (settings.container_host_bind, None)}
 
         def job(client: Any) -> dict[str, Any]:
             return client.containers.create(spec.image, **kwargs).attrs
@@ -863,17 +853,8 @@ class DockerBackend(RuntimeBackend):
 
     def _endpoint_of(self, attrs: dict[str, Any]) -> Endpoint:
         name = (attrs.get("Name") or "").lstrip("/")
-        if self._settings.runtime_network_mode == "docker_network":
-            return Endpoint(host=name, port=CONTAINER_PORT)
-        bindings = ((attrs.get("NetworkSettings") or {}).get("Ports") or {}).get(
-            f"{CONTAINER_PORT}/tcp"
-        ) or []
-        try:
-            port = int(bindings[0]["HostPort"])
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise BackendError(f"container {name} has no published port {CONTAINER_PORT}") from exc
-        # Re-read after every start: Docker hands out a new random port each time.
-        return Endpoint(host=self._settings.container_host_bind, port=port)
+        # The gateway and the container share DOCKER_NETWORK, so the name is the address.
+        return Endpoint(host=name, port=CONTAINER_PORT)
 
     async def _settle(self, user_id: str) -> None:
         """Let a launch already in flight finish before stop or remove looks at state."""

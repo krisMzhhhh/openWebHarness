@@ -41,7 +41,7 @@ code_paths:
   - companion/src/panic.mjs
   - companion/src/ws_client.mjs
   - companion/tests/companion.test.mjs
-updated: 2026-12-08
+updated: 2026-12-10
 ---
 
 # 第 10 层：本地伴侣反向 WSS 与标准开源 MCP 桥接（仅 Windows / Linux）
@@ -52,7 +52,8 @@ updated: 2026-12-08
 - **操作系统边界**：服务端与本地伴侣客户端**仅支持 Windows 与 Linux**，不含任何 macOS 代码或构建目标。
 - **开放范围（2026-12-07 拍板）**：伴侣不设白名单，能登录的员工都可以配对。横向隔离在三期模块 B 才落地，所以向非受信用户（比如外部合作方）开放之前，必须先完成模块 B（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
 - **零插件入侵、零重复造轮子**：不向容器安装任何额外 DSH 插件，客户端不自行编写文件读写或浏览器控制底层逻辑，100% 原装托管官方开源 `@modelcontextprotocol/server-filesystem` 与 `@playwright/mcp`（依据见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
-- **运行模式前提**：内部端点只在 `RUNTIME_NETWORK_MODE=docker_network` 下提供——容器与网关同处 `openharness` 网络，网关才能按源 IP 认容器。`host_port` 模式是一期裸机开发的默认值 `[实测值]`，该模式下伴侣不可用，网关启动时要明确报出；本层的开发与测试都在 `deploy/docker-compose.dev.yml` 的 `docker_network` 编排下做。
+- **迁到公共脚手架之后的真机结果**：`test_layer10_live.py` 已迁到 `tests/_live_stack.py`，2026-12-10 在 Windows / Docker Desktop 上实跑 `6` 通过、`1` 预期失败（`77.92s`），与迁移前一致 `[实测值]`：伴侣离线时自有容器 `266` 毫秒得到应答、`5` 次伪造调用全被 `403` 拒绝；壳起来 `4.7` 秒，伴侣上线后 `2.1` 秒 DSH 就提供了工具；网关重启后伴侣自己连回并再次写入（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。本页上面各条的数字是迁移之前测的。
+- **运行前提**：容器与网关同处 `DOCKER_NETWORK`（默认 `openharness`），网关才能按源 IP 认容器。这原本写成「内部端点只在 `RUNTIME_NETWORK_MODE=docker_network` 下提供」，因为一期裸机开发默认的 `host_port` 模式下伴侣不可用 `[实测值]`；该模式已于 2026-12-09 删除，伴侣随之常开（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。本层的开发与测试都在 `deploy/docker-compose.dev.yml` 的容器化网关下做，本机联调要带源码挂载文件（[[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]]）。
 - **内部路由豁免同源校验**：网关现在对不带 `Origin` 与 `Referer` 的写请求一律回 `403` `[实测值]`，容器发出的请求没有这两个头；`/internal/` 下的路由要显式豁免，安全由令牌加源 IP 校验承担。
 - **Nginx WebSocket 升级补齐**：原先 `deploy/nginx/dsh-portal.conf` 仅 `location /u/` 配置了 `Upgrade` 与 `3600s` 超时（`location /` 为 `Connection ""` 与 `150s` `[实测值]`）。现已新增 `location /api/companion/ws`（及第 13b 层 `location /t/`）开启 WS 升级头与 `3600s` 长超时，并在外部封禁 `/internal/`；真机上伴侣经 `wss://` 连上、从外部访问 `/internal/` 得 `403` `[实测值]`（2026-12-07，见 [[live_tests_windows_docker_desktop]]）。
 
@@ -86,7 +87,7 @@ updated: 2026-12-08
 - [[PIT-005-DSH握手激活后免Cookie放行]] — DSH 的鉴权由启动握手「激活」，之后不带 Cookie 也放行
 - [[PIT-007-patch参数顺序错位]] — `--patch` 放错位置会被当成 Web 子参数，DSH 报未知选项退出
 - [[PIT-008-补丁整段替换config]] — `cordis.patch.yml` 对同 `id` 节点是整段替换 `config`，不是深度合并
-- [[PIT-014-容器名不被信任与CIDR]] — `docker_network` 模式下 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
+- [[PIT-014-容器名不被信任与CIDR]] — 网关按容器名拨号时 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
 - [[PIT-015-握手端点不受Host约束]] — 握手端点 `GET /?token=` 不受 Host 白名单约束
 - [[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]] — 静态 `dsh-mcp-client` 行不写 `startupTimeoutMs`，DSH 启动会一直等端点应答
 - [[PIT-028-补丁独占条目时设置写入覆盖个人行]] — `--patch` 独占某条目的 `config` 后，Settings 写入要么被拒，要么把补丁值写回个人卷
@@ -97,8 +98,11 @@ updated: 2026-12-08
 - [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] — 工作空间启动时伴侣不在线，DSH 一个伴侣工具都不登记，过两分半就彻底放弃
 - [[PIT-034-MCP子进程起不来或崩掉时伴侣跟着挂或再也调不通]] — MCP 子进程起不来或崩掉时，要么整个伴侣跟着挂，要么再也调不通
 - [[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]] — `SKILL.md` 开头没有 YAML 文件头时，DSH 把整份技能忽略，模型永远看不到
+- [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] — 仓库目录带「低完整性」标签时，真机测试全部静默跳过，Python 连不上 Docker
+- [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] — 底层模块为了拿一个常量去 import 上层的包，会形成循环导入，换一个入口才报 `ImportError`
 - [[PIT-013-Telemetry枚举非法]] — 镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 - [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
+- [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]] — 不带 `docker-compose.source.yml` 启动时，网关跑的是镜像里的旧代码，改完重启也不生效
 <!-- kb:pits:end -->
 
 ## 关联笔记

@@ -199,14 +199,13 @@ class LlmProxyService:
         self._active_streams = 0
 
     @property
-    def enabled(self) -> bool:
-        return self._settings.llm_proxy_active
+    def metering_enabled(self) -> bool:
+        """Whether forwarded requests are quota-checked and booked. Forwarding itself never turns off."""
+        return self._settings.llm_metering_enabled
 
     @property
-    def internal_base_url(self) -> str | None:
-        if not self.enabled or self._settings.internal_gateway_url is None:
-            return None
-        return f"{self._settings.internal_gateway_url}/internal/llm/v1"
+    def internal_base_url(self) -> str:
+        return self._settings.llm_internal_base_url
 
     @property
     def active_streams(self) -> int:
@@ -229,7 +228,7 @@ class LlmProxyService:
         effective = await store.get_effective_quota(user_id, role)
         daily_used, monthly_used = await store.get_usage_totals(user_id)
         return {
-            "enabled": self.enabled,
+            "metering_enabled": self.metering_enabled,
             "daily_used": daily_used,
             "daily_limit_tokens": effective.daily_limit_tokens,
             "monthly_used": monthly_used,
@@ -246,13 +245,6 @@ class LlmProxyService:
         runtime: RuntimeBackend | None,
     ) -> tuple[LlmTokenClaims | None, JSONResponse | None]:
         """Dual-verify virtual LLM token + running container source IP / role / shell_id."""
-        if not self.enabled:
-            return None, _openai_error(
-                503,
-                "llm metering proxy is disabled",
-                err_type="service_unavailable",
-                code="llm_proxy_unavailable",
-            )
         if runtime is None:
             return None, _openai_error(
                 503,
@@ -383,7 +375,11 @@ class LlmProxyService:
         subpath: str,
         runtime: RuntimeBackend | None,
     ) -> Response:
-        """Authenticate, enforce quota, and stream-forward one OpenAI-compatible request."""
+        """Authenticate, enforce quota, and stream-forward one OpenAI-compatible request.
+
+        With metering off no row is booked and no quota applies; everything
+        else, the token and source checks included, is the same.
+        """
         if not subpath or "\\" in subpath or ".." in subpath.split("/"):
             return _openai_error(
                 400, "invalid upstream path", err_type="invalid_request_error", code="invalid_path"
@@ -405,7 +401,7 @@ class LlmProxyService:
             return body_or_error
         raw_body = body_or_error
 
-        store = self._store
+        store = self._store if self.metering_enabled else None
         if request.method.upper() == "POST" and claims.source_type == "user" and store is not None:
             quota = await store.check_quota(claims.user_id, claims.role)
             if not quota.allowed:
@@ -538,7 +534,8 @@ class LlmProxyService:
                     async for chunk in source_iter:
                         if not chunk:
                             continue
-                        tap.feed(chunk)
+                        if store is not None:
+                            tap.feed(chunk)
                         if claims.source_type == "user" and self._state_store is not None:
                             await self._state_store.touch(claims.user_id)
                         yield chunk

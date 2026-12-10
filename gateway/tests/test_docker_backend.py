@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import json
 import logging
 import re
 import sys
@@ -31,6 +32,7 @@ from pydantic import ValidationError
 import app.main as main_module
 from app.config import Settings
 from app.db.database import Database
+from app.llm_proxy import LLM_TOKEN_ENV, parse_and_verify_llm_token
 from app.main import create_app
 from app.presets.schemas import (
     PATCH_MOUNT,
@@ -78,6 +80,7 @@ GATEWAY_DIR = Path(__file__).resolve().parents[1]
 IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
 KEY_ENV = "OPENHARNESS_LLM_SUBKEY"
 KEY = "sk-unit-test-subkey"
+GATEWAY_SECRET = b"unit-test-gateway-secret-0123456789abcdef"
 # Docker's "never started / never finished" timestamp.
 _NEVER = "0001-01-01T00:00:00Z"
 _CREATED_EPOCH = 1764900000
@@ -124,7 +127,7 @@ class FakeContainer:
                 "StartedAt": _NEVER,
                 "FinishedAt": _NEVER,
             },
-            "NetworkSettings": {"Ports": {f"{CONTAINER_PORT}/tcp": None}},
+            "NetworkSettings": {"Ports": {}, "Networks": {}},
         }
 
     @property
@@ -140,20 +143,22 @@ class FakeContainer:
             StartedAt="2026-12-05T08:00:00.000000000Z",
             FinishedAt=_NEVER,
         )
-        binding = (self.kwargs.get("ports") or {}).get(f"{CONTAINER_PORT}/tcp")
-        if binding is not None:
-            # Like the daemon: a fresh random port on every start.
-            host_port = str(self.engine.next_port())
-            self.attrs["NetworkSettings"]["Ports"][f"{CONTAINER_PORT}/tcp"] = [
-                {"HostIp": binding[0], "HostPort": host_port}
-            ]
+        network = self.kwargs.get("network")
+        if network is not None:
+            # Like the daemon: a fresh address on that network on every start.
+            self.attrs["NetworkSettings"]["Networks"] = {
+                network: {"IPAddress": self.engine.next_ip()}
+            }
         if self.engine.on_start is not None:
             self.engine.on_start(self)
 
     def exit(self, code: int = 0, at: str = "2026-12-05T08:01:02.123456789Z") -> None:
-        # A stopped container releases its published ports.
+        # A stopped container gives its address back.
         self.attrs["State"].update(Status="exited", Running=False, ExitCode=code, FinishedAt=at)
-        self.attrs["NetworkSettings"]["Ports"][f"{CONTAINER_PORT}/tcp"] = None
+        networks = self.attrs["NetworkSettings"]["Networks"]
+        self.attrs["NetworkSettings"]["Networks"] = {
+            name: {"IPAddress": ""} for name in networks
+        }
 
     def stop(self, timeout: int | None = None) -> None:
         self.engine.stops.append((self.name, timeout))
@@ -278,9 +283,9 @@ class FakeEngine:
         self.closed = 0
         self._counter = 0
 
-    def next_port(self) -> int:
+    def next_ip(self) -> str:
         self._counter += 1
-        return 40000 + self._counter
+        return f"172.20.0.{self._counter}"
 
     def next_id(self) -> int:
         self._counter += 1
@@ -368,6 +373,7 @@ def make_spec(**overrides: Any) -> ContainerLaunchSpec:
         patch_yaml="- id: agent-default-model\n",
         patch_path="/srv/out/default/cordis.patch.yml",
         llm_api_key_env=KEY_ENV,
+        llm_proxy_token_env=LLM_TOKEN_ENV,
     )
     fields.update(overrides)
     return ContainerLaunchSpec(**fields)
@@ -406,6 +412,7 @@ def make_rig(
         secrets=secrets or (lambda name: KEY if name == KEY_ENV else None),
         probe=_noop_ping,
         poll_interval=0.01,
+        gateway_secret=GATEWAY_SECRET,
     )
     return Rig(backend=backend, engine=engine, readiness=readiness, opened=opened)
 
@@ -438,11 +445,25 @@ async def test_launch_creates_one_hardened_labelled_container(tmp_path: Path) ->
     kwargs = container.kwargs
     assert kwargs["name"] == "dsh-user-alice"
     assert container.attrs["Config"]["Image"] == IMAGE
-    assert kwargs["environment"] == {
-        "DSH_BUNDLED_SKILL_DIR": SKILLS_MOUNT,
-        KEY_ENV: KEY,
-        "DSH_TELEMETRY_MODE": "DISABLED",
+    environment = kwargs["environment"]
+    assert set(environment) == {
+        "DSH_BUNDLED_SKILL_DIR",
+        LLM_TOKEN_ENV,
+        "DSH_TELEMETRY_MODE",
+        "DSH_TRUSTED_HOSTS",
     }
+    assert environment["DSH_TRUSTED_HOSTS"] == "dsh-user-alice"
+    # The real upstream key stays in the gateway: the container presents a
+    # derived token that names this very shell.
+    assert KEY not in json.dumps(environment)
+    claims = parse_and_verify_llm_token(GATEWAY_SECRET, environment[LLM_TOKEN_ENV])
+    assert claims is not None
+    assert (claims.user_id, claims.role, claims.source_type, claims.shell_id) == (
+        "alice",
+        "default",
+        "user",
+        kwargs["labels"][SHELL_ID_LABEL],
+    )
     # Preset mounts stay read-only; the personal volume is the only writable one.
     assert kwargs["volumes"] == {
         "/srv/presets/default/skills": {"bind": SKILLS_MOUNT, "mode": "ro"},
@@ -465,14 +486,13 @@ async def test_launch_creates_one_hardened_labelled_container(tmp_path: Path) ->
     assert kwargs["security_opt"] == ["no-new-privileges:true"]
     assert kwargs["log_config"].type == "json-file"
     assert kwargs["log_config"].config == {"max-size": "10m", "max-file": "3"}
-    # Published on loopback only, on a port Docker picks.
-    assert kwargs["ports"] == {"3080/tcp": ("127.0.0.1", None)}
-    assert "network" not in kwargs
+    # On the shared network, reached by name; no port is published.
+    assert kwargs["network"] == "openharness"
+    assert "ports" not in kwargs
+    assert container.attrs["NetworkSettings"]["Ports"] == {}
 
     assert container.status == "running"
-    published = container.attrs["NetworkSettings"]["Ports"]["3080/tcp"][0]
-    assert published == {"HostIp": "127.0.0.1", "HostPort": str(endpoint.port)}
-    assert endpoint.host == "127.0.0.1"
+    assert endpoint == Endpoint(host="dsh-user-alice", port=CONTAINER_PORT)
     volume = rig.engine.volume_store["dsh-home-alice"]
     assert volume.labels == {"managed-by": MANAGED_BY, USER_LABEL: "alice"}
     # One client per docker call, and every one of them closed.
@@ -486,22 +506,14 @@ async def test_launch_creates_one_hardened_labelled_container(tmp_path: Path) ->
         (
             {"public_origin": "https://portal.local:8443/"},
             "https://portal.local:8443/u/alice/",
-            "portal.local:8443",
+            "portal.local:8443,dsh-user-alice",
         ),
         (
-            {
-                "runtime_network_mode": "docker_network",
-                "docker_network": "openharness",
-                "public_origin": "https://portal.local",
-            },
+            {"public_origin": "https://portal.local"},
             "https://portal.local/u/alice/",
             "portal.local,dsh-user-alice",
         ),
-        (
-            {"runtime_network_mode": "docker_network", "docker_network": "openharness"},
-            None,
-            "dsh-user-alice",
-        ),
+        ({}, None, "dsh-user-alice"),
     ],
 )
 async def test_container_env_carries_public_url_and_trusted_hosts(
@@ -514,16 +526,40 @@ async def test_container_env_carries_public_url_and_trusted_hosts(
     assert environment["DSH_TRUSTED_HOSTS"] == trusted
 
 
-async def test_docker_network_mode_dials_by_name_and_publishes_nothing(tmp_path: Path) -> None:
-    rig = make_rig(tmp_path, runtime_network_mode="docker_network", docker_network="openharness")
+async def test_containers_land_on_the_configured_network(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, docker_network="owh-unit")
     endpoint = await rig.launch("alice")
-    kwargs = rig.engine.store["dsh-user-alice"].kwargs
-    assert kwargs["network"] == "openharness"
+    container = rig.engine.store["dsh-user-alice"]
+    kwargs = container.kwargs
+    assert kwargs["network"] == "owh-unit"
     assert "ports" not in kwargs
     # The name is stable across restarts; the IP is not.
     assert endpoint == Endpoint(host="dsh-user-alice", port=CONTAINER_PORT)
     assert endpoint.base_url == "http://dsh-user-alice:3080"
     assert rig.readiness.endpoints == [endpoint]
+    # The internal endpoints check a caller against the address the engine gave it.
+    identity = await rig.backend.get_container_identity("alice")
+    assert identity is not None
+    assert (identity.ip_address, identity.role, identity.shell_id) == (
+        container.attrs["NetworkSettings"]["Networks"]["owh-unit"]["IPAddress"],
+        "default",
+        kwargs["labels"][SHELL_ID_LABEL],
+    )
+
+
+async def test_a_missing_gateway_secret_fails_before_docker_is_touched(tmp_path: Path) -> None:
+    """Without the secret there is no virtual token, so nothing safe can start."""
+    engine = FakeEngine()
+    backend = DockerBackend(
+        Settings(data_dir=tmp_path, allow_insecure_cookies=True),
+        client_factory=lambda _timeout: engine,
+        readiness=FakeReadiness(),
+        secrets=lambda name: KEY if name == KEY_ENV else None,
+        probe=_noop_ping,
+    )
+    with pytest.raises(MissingSecretError, match="gateway secret"):
+        await backend.ensure_running("alice", role="default", spec=make_spec())
+    assert engine.calls == []
 
 
 async def test_a_missing_llm_key_fails_before_docker_is_touched(tmp_path: Path) -> None:
@@ -570,7 +606,7 @@ async def test_a_cancelled_caller_does_not_abort_the_launch(tmp_path: Path) -> N
     await asyncio.sleep(0.02)
     release.set()
     endpoint = await asyncio.wait_for(second, 5)
-    assert endpoint.host == "127.0.0.1"
+    assert endpoint.host == "dsh-user-alice"
     assert rig.engine.count("containers.create") == 1
     assert rig.engine.store["dsh-user-alice"].status == "running"
 
@@ -601,7 +637,7 @@ async def test_a_running_container_that_is_not_ready_yet_is_waited_for(tmp_path:
 
     rig.readiness.ready = True
     endpoint = await asyncio.wait_for(pending, 5)
-    assert endpoint.host == "127.0.0.1"
+    assert endpoint.host == "dsh-user-alice"
     assert await rig.backend.get_ready_endpoint("alice") == endpoint
 
 
@@ -626,21 +662,19 @@ async def test_a_slow_boot_does_not_hold_up_other_users(tmp_path: Path) -> None:
     rig.readiness.answer = lambda endpoint: False
     slow = asyncio.create_task(rig.backend.ensure_running("alice", role="default", spec=make_spec()))
     await _wait_until(lambda: rig.readiness.calls >= 1)
-    alice_port = rig.engine.store["dsh-user-alice"].attrs["NetworkSettings"]["Ports"]["3080/tcp"][
-        0
-    ]["HostPort"]
+    alice = "dsh-user-alice"
     # Alice's DSH stays silent; everyone else answers at once.
-    rig.readiness.answer = lambda endpoint: endpoint.port != int(alice_port)
+    rig.readiness.answer = lambda endpoint: endpoint.host != alice
 
     bob = await asyncio.wait_for(rig.launch("bob"), 5)
-    assert bob.port != int(alice_port)
+    assert bob.host != alice
     assert not slow.done()
 
     rig.readiness.answer = None
-    assert (await asyncio.wait_for(asyncio.shield(slow), 5)).port == int(alice_port)
+    assert (await asyncio.wait_for(asyncio.shield(slow), 5)).host == alice
 
 
-async def test_warm_wake_starts_the_stopped_shell_on_a_new_port(tmp_path: Path) -> None:
+async def test_warm_wake_starts_the_stopped_shell_under_the_same_name(tmp_path: Path) -> None:
     rig = make_rig(tmp_path)
     cold = await rig.launch("alice")
     await rig.backend.stop("alice")
@@ -652,8 +686,8 @@ async def test_warm_wake_starts_the_stopped_shell_on_a_new_port(tmp_path: Path) 
     assert rig.engine.count("containers.create") == 0
     assert rig.engine.count("volumes.create") == 0
     assert rig.engine.starts == ["dsh-user-alice"]
-    assert warm.port != cold.port  # Docker hands out a new random port on every start
-    assert warm.host == cold.host
+    # Docker hands out a new address on every start; the name is what stays.
+    assert warm == cold == Endpoint(host="dsh-user-alice", port=CONTAINER_PORT)
 
 
 @pytest.mark.parametrize("drift", ["image-tag", "image-id", "role", "preset-hash"])
@@ -840,8 +874,8 @@ async def test_a_stop_makes_readiness_answer_no_at_once_and_a_launch_waits_for_i
     await asyncio.wait_for(stop, 5)
     assert rig.engine.store["dsh-user-alice"].status == "running"
     assert again == await rig.backend.get_ready_endpoint("alice")
-    # A fresh port, as after any start: it really went down and came back.
-    assert again.port != first.port
+    # Started a second time: it really went down and came back.
+    assert rig.engine.starts == ["dsh-user-alice", "dsh-user-alice"]
 
 
 async def test_overlapping_stops_keep_readiness_off_until_the_last_stop_ends(
@@ -1035,7 +1069,7 @@ async def test_a_crashing_container_fails_fast_with_its_exit_code(tmp_path: Path
     assert rig.engine.removals == []
 
 
-async def test_a_container_that_dies_before_it_gets_a_port_reports_the_exit(
+async def test_a_container_that_dies_before_it_is_ready_reports_the_exit(
     tmp_path: Path,
 ) -> None:
     """Dying inside ``start`` means no published port: the exit code still comes out."""
@@ -1064,7 +1098,7 @@ async def test_a_container_that_never_answers_times_out_and_is_left_running(
 
     # The failure is not sticky: once DSH answers, the same container is reused.
     rig.readiness.ready = True
-    assert (await rig.launch("alice")).host == "127.0.0.1"
+    assert (await rig.launch("alice")).host == "dsh-user-alice"
     assert rig.engine.starts == ["dsh-user-alice"]
 
 
@@ -1612,33 +1646,35 @@ def _clear_setting_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-def test_settings_refuse_to_expose_containers_off_host(tmp_path: Path) -> None:
-    for bind in ("0.0.0.0", "192.168.1.10", "::"):
-        with pytest.raises(ValidationError, match="loopback"):
-            Settings(data_dir=tmp_path, allow_insecure_cookies=True, container_host_bind=bind)
-    with pytest.raises(ValidationError, match="IP address"):
-        Settings(data_dir=tmp_path, allow_insecure_cookies=True, container_host_bind="localhost")
-    settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True, container_host_bind="::1")
-    assert settings.container_host_bind == "::1"
-
-
-def test_settings_docker_network_mode_needs_a_network(tmp_path: Path) -> None:
-    with pytest.raises(ValidationError, match="DOCKER_NETWORK is required"):
-        Settings(
-            data_dir=tmp_path, allow_insecure_cookies=True, runtime_network_mode="docker_network"
-        )
-    with pytest.raises(ValidationError, match="network name"):
-        Settings(data_dir=tmp_path, allow_insecure_cookies=True, docker_network="bad name")
-    settings = Settings(
-        data_dir=tmp_path,
-        allow_insecure_cookies=True,
-        runtime_network_mode="docker_network",
-        docker_network="openharness",
-    )
-    assert (settings.runtime_network_mode, settings.docker_network) == (
-        "docker_network",
+def test_settings_dial_containers_by_name_on_the_shared_network(tmp_path: Path) -> None:
+    # The defaults are those of deploy/docker-compose.dev.yml, so a stock stack sets neither.
+    settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
+    assert (settings.docker_network, settings.internal_gateway_url) == (
         "openharness",
+        "http://gateway:8080",
     )
+    assert settings.llm_internal_base_url == "http://gateway:8080/internal/llm/v1"
+    # Nothing can put a container on a host port any more: no mode, no bind address.
+    assert not {"runtime_network_mode", "container_host_bind"} & set(Settings.model_fields)
+
+    for network in ("bad name", "/no", "-no", "a b"):
+        with pytest.raises(ValidationError, match="network name"):
+            Settings(data_dir=tmp_path, allow_insecure_cookies=True, docker_network=network)
+    for url in ("gateway:8080", "http://gateway:8080/x", "ftp://gateway:8080"):
+        with pytest.raises(ValidationError, match="INTERNAL_GATEWAY_URL"):
+            Settings(data_dir=tmp_path, allow_insecure_cookies=True, internal_gateway_url=url)
+
+
+def test_blank_network_and_internal_url_mean_the_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``VAR=`` in an env file means "not set"; it must not fail validation."""
+    _clear_setting_env(monkeypatch)
+    monkeypatch.setenv("DOCKER_NETWORK", "")
+    monkeypatch.setenv("INTERNAL_GATEWAY_URL", "   ")
+    settings = Settings(data_dir=tmp_path, allow_insecure_cookies=True)
+    assert settings.docker_network == "openharness"
+    assert settings.internal_gateway_url == "http://gateway:8080"
 
 
 @pytest.mark.parametrize(
@@ -1678,8 +1714,9 @@ def test_env_example_layer4_defaults_load(
 ) -> None:
     _clear_setting_env(monkeypatch)
     from_example = Settings(data_dir=tmp_path, _env_file=GATEWAY_DIR / ".env.example")
-    assert from_example.runtime_network_mode == "host_port"
-    assert from_example.docker_network is None
+    assert from_example.docker_network == "openharness"
+    assert from_example.internal_gateway_url == "http://gateway:8080"
+    assert from_example.llm_metering_enabled is True
     assert from_example.container_memory == "2g"
     assert from_example.container_cpus == 2
     assert from_example.container_pids_limit == 256
@@ -1702,6 +1739,7 @@ async def test_ready_cache_hits_expires_and_invalidates(tmp_path: Path) -> None:
         secrets=lambda name: KEY if name == KEY_ENV else None,
         probe=_noop_ping,
         poll_interval=0.01,
+        gateway_secret=GATEWAY_SECRET,
         ready_cache_ttl=5.0,
         clock=lambda: now[0],
     )
@@ -1746,6 +1784,7 @@ def test_host_data_dir_translates_only_mounts_under_data_dir(tmp_path: Path) -> 
         readiness=FakeReadiness(),
         secrets=lambda _name: KEY,
         probe=_noop_ping,
+        gateway_secret=GATEWAY_SECRET,
     )
     spec = ContainerLaunchSpec(
         image=IMAGE,
@@ -1757,9 +1796,11 @@ def test_host_data_dir_translates_only_mounts_under_data_dir(tmp_path: Path) -> 
         patch_yaml="[]\n",
         patch_path=str(inside),
         llm_api_key_env=KEY_ENV,
+        llm_proxy_token_env=LLM_TOKEN_ENV,
     )
     engine = FakeEngine()
-    job = backend._create_job("alice", "default", spec, backend._container_env("alice", spec))
+    env = backend._container_env("alice", spec, role="default", shell_id="a" * 32)
+    job = backend._create_job("alice", "default", spec, env)
     job(engine)
     create_volumes = engine.store["dsh-user-alice"].kwargs["volumes"]
     assert "/opt/openharness/data/rendered/default/cordis.patch.yml" in create_volumes

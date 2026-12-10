@@ -30,10 +30,6 @@ class CompanionService:
         self._secret = gateway_secret
 
     @property
-    def enabled(self) -> bool:
-        return self._settings.companion_enabled
-
-    @property
     def slots(self) -> tuple[str, ...]:
         return self._settings.companion_slots
 
@@ -78,8 +74,6 @@ class CompanionService:
         online = self._bridge.is_online(user_id)
         slots = list(self._bridge.online_slots(user_id))
         return {
-            "enabled": self.enabled,
-            "network_mode": self._settings.runtime_network_mode,
             "paired": device is not None,
             "online": online,
             "slots": slots,
@@ -128,8 +122,6 @@ class CompanionService:
 
     async def container_mcp_specs(self, user_id: str) -> list[CompanionMcpSpec]:
         """Return per-user companion MCP rows (built-in slots union live online slots)."""
-        if not self.enabled:
-            return []
         effective_slots = tuple(
             dict.fromkeys((*self._settings.companion_slots, *self._bridge.online_slots(user_id)))
         )
@@ -138,7 +130,6 @@ class CompanionService:
         if not await self._require_store().has_active_device(user_id):
             return []
         base = self._settings.internal_gateway_url
-        assert base is not None
         return [
             CompanionMcpSpec(
                 slot=slot,
@@ -158,8 +149,6 @@ class CompanionService:
         runtime: RuntimeBackend | None,
     ) -> tuple[bool, int, str]:
         """Dual-verify container source IP + derived per-container token + active pairing."""
-        if self._settings.runtime_network_mode != "docker_network":
-            return (False, 503, "companion internal endpoint requires docker_network mode")
         if runtime is None:
             return (False, 503, "runtime unavailable")
         if not bearer_token:

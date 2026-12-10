@@ -25,6 +25,7 @@ from app.db import migrations
 from app.db.database import Database, create_database
 from app.db.migrations import LATEST_SCHEMA_VERSION, SchemaVersionError
 from app.db.models import AuditLog, CompanionDevice, ContainerRun, Role, User
+from app.llm_proxy import LLM_TOKEN_ENV
 from app.main import create_app
 from app.presets.injector import PresetInjector, compute_preset_hash, render_cordis_patch
 from app.presets.manager import PresetManager
@@ -39,7 +40,6 @@ from app.presets.schemas import (
 )
 from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import (
-    CONTAINER_PORT,
     MANAGED_BY,
     MANAGED_BY_LABEL,
     PRESET_HASH_LABEL,
@@ -57,6 +57,8 @@ from app.runtime.duration import RunDurationStore
 IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
 KEY_ENV = "OPENHARNESS_LLM_SUBKEY"
 KEY = "sk-layer9-test"
+GATEWAY_SECRET = b"layer9-unit-test-secret-0123456789abcd"
+PROXY_URL = "http://gateway:8080/internal/llm/v1"
 START = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
 _NEVER = "0001-01-01T00:00:00Z"
 
@@ -120,7 +122,7 @@ class _FakeContainer:
                 "StartedAt": _NEVER,
                 "FinishedAt": _NEVER,
             },
-            "NetworkSettings": {"Ports": {f"{CONTAINER_PORT}/tcp": None}},
+            "NetworkSettings": {"Ports": {}, "Networks": {}},
         }
 
     def start(self) -> None:
@@ -132,10 +134,11 @@ class _FakeContainer:
             StartedAt=self.engine.now().isoformat(),
             FinishedAt=_NEVER,
         )
-        host_port = str(self.engine.next_port())
-        self.attrs["NetworkSettings"]["Ports"][f"{CONTAINER_PORT}/tcp"] = [
-            {"HostIp": "127.0.0.1", "HostPort": host_port}
-        ]
+        network = self.kwargs.get("network")
+        if network is not None:
+            self.attrs["NetworkSettings"]["Networks"] = {
+                network: {"IPAddress": self.engine.next_ip()}
+            }
 
     def stop(self, timeout: int | None = None) -> None:
         self.engine.stops.append((self.name, timeout))
@@ -146,7 +149,10 @@ class _FakeContainer:
                 ExitCode=0,
                 FinishedAt=self.engine.now().isoformat(),
             )
-            self.attrs["NetworkSettings"]["Ports"][f"{CONTAINER_PORT}/tcp"] = None
+            networks = self.attrs["NetworkSettings"]["Networks"]
+            self.attrs["NetworkSettings"]["Networks"] = {
+                name: {"IPAddress": ""} for name in networks
+            }
 
     def remove(self, v: bool = False, link: bool = False, force: bool = False) -> None:
         self.engine.removals.append((self.name, v, force))
@@ -180,9 +186,9 @@ class _FakeEngine:
         self._seq += 1
         return self._seq
 
-    def next_port(self) -> int:
+    def next_ip(self) -> str:
         self._port += 1
-        return self._port
+        return f"172.21.0.{self._port - 41000}"
 
     def close(self) -> None:
         return None
@@ -340,6 +346,7 @@ def _make_spec(patch_yaml: str = "- id: agent-default-model\n", preset_hash: str
         patch_yaml=patch_yaml,
         patch_path="/srv/out/default/cordis.patch.yml",
         llm_api_key_env=KEY_ENV,
+        llm_proxy_token_env=LLM_TOKEN_ENV,
         preset_hash=preset_hash,
     )
 
@@ -717,6 +724,7 @@ def _build_lru_rig(
         readiness=lambda _ep: asyncio.sleep(0, result=True),
         secrets=lambda name: KEY if name == KEY_ENV else None,
         poll_interval=0.005,
+        gateway_secret=GATEWAY_SECRET,
         activity=tracker,
         audit=audit,
         duration=duration,
@@ -766,14 +774,14 @@ async def test_lru_fail_closed_skips_busy_or_unknown_and_raises_when_all_busy(
     tmp_path: Path, database: Database
 ) -> None:
     await database.migrate()
-    busy_ports: set[int] = set()
-    unknown_ports: set[int] = set()
+    busy_hosts: set[str] = set()
+    unknown_hosts: set[str] = set()
 
     def handler(req: httpx.Request) -> httpx.Response:
-        port = req.url.port or 0
-        if port in unknown_ports:
+        host = req.url.host
+        if host in unknown_hosts:
             return httpx.Response(500, json={"error": "boom"})
-        return _session_list_response(running=port in busy_ports)
+        return _session_list_response(running=host in busy_hosts)
 
     backend, engine, _tracker, store, _duration, _audit, clock = _build_lru_rig(
         tmp_path, database, max_running=2, probe_handler=handler
@@ -788,14 +796,14 @@ async def test_lru_fail_closed_skips_busy_or_unknown_and_raises_when_all_busy(
     clock.advance(minutes=5)
 
     # Oldest (alice) is busy -> skip alice and evict bob instead.
-    busy_ports.add(alice_ep.port)
+    busy_hosts.add(alice_ep.host)
     carol_ep = await backend.ensure_running("carol", role="default", spec=spec)
     assert engine.store["dsh-user-alice"].attrs["State"]["Status"] == "running"
     assert engine.store["dsh-user-bob"].attrs["State"]["Status"] == "exited"
     assert backend.lru_evictions_total == 1
 
     # Now both alice (busy) and carol (unknown) are unsafe -> must Fail-Closed with CapacityError.
-    unknown_ports.add(carol_ep.port)
+    unknown_hosts.add(carol_ep.host)
     with pytest.raises(CapacityError):
         await backend.ensure_running("dave", role="default", spec=spec)
     assert engine.store["dsh-user-alice"].attrs["State"]["Status"] == "running"
@@ -811,7 +819,7 @@ async def test_lru_skips_in_flight_changed_and_locked_candidates_without_deadloc
 
     def handler(req: httpx.Request) -> httpx.Response:
         # Simulate activity landing mid-probe for bob.
-        if req.url.port == bob_ep.port:
+        if req.url.host == bob_ep.host:
             store_holder["store"]._active["bob"] = START + timedelta(minutes=99)
         return _session_list_response(running=False)
 
@@ -883,6 +891,7 @@ def test_static_mcp_rows_and_per_user_patch_isolation(tmp_path: Path) -> None:
 
     patch = render_cordis_patch(
         loaded.preset,
+        llm_base_url=PROXY_URL,
         companion_mcps=[
             CompanionMcpSpec(
                 slot="fs",
@@ -1008,6 +1017,7 @@ async def test_overview_exposes_duration_preset_hash_and_lru_count(
         readiness=lambda _ep: asyncio.sleep(0, result=True),
         secrets=lambda name: KEY if name == KEY_ENV else None,
         poll_interval=0.005,
+        gateway_secret=GATEWAY_SECRET,
     )
     app = create_app(
         cfg,

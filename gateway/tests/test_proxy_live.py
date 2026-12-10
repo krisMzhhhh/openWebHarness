@@ -1,10 +1,14 @@
-"""Layer-5 live test against a real DSH container + real uvicorn gateway (opt-in).
+"""Layer-5 live test: the gateway's prefix proxy against a real DSH container (opt-in).
 
-Run manually when Docker + ``openharness-dsh:dsh-v0.2.2-rc.5`` are available::
+The gateway runs where it does in production — a container on the Docker
+network, started from the working tree by ``tests/_live_stack.py`` — and the
+test is only a browser: login, launch, the page, a plugin bundle, one RPC and
+the WebSocket channel, all through ``/u/<user>/``. Run manually when Docker and
+the images are present::
 
-    OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py -s -v
+    OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_proxy_live.py -s -v -rs
 
-Everything it creates is named ``l5live-*`` and cleaned up afterwards.
+Everything it creates is named ``l5live-*`` or ``dsh-user-l5live-*`` and cleaned up afterwards.
 """
 
 from __future__ import annotations
@@ -12,202 +16,117 @@ from __future__ import annotations
 import asyncio
 import html
 import json
-import os
 import re
-import socket
+import time
+import uuid
 from collections.abc import Iterator
-from pathlib import Path
 
-import docker
 import httpx
 import pytest
-import uvicorn
-from docker.errors import DockerException, ImageNotFound, NotFound
 from websockets.asyncio.client import connect as ws_connect
 
-from app.auth.base import AuthProvider, UserIdentity
-from app.config import Settings
-from app.db.database import create_database
-from app.main import create_app
-from app.presets.injector import PresetInjector
-from app.presets.manager import PresetManager
-from app.runtime.base import (
-    MANAGED_BY,
-    USER_LABEL,
-    InMemoryStateStore,
-    container_name,
-    volume_name,
-)
-from app.runtime.docker_backend import DockerBackend
+from tests._live_stack import House as _House, Stack, live_mark, standing_stack
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("OPENHARNESS_LIVE_DOCKER"),
-    reason="starts real containers; set OPENHARNESS_LIVE_DOCKER=1 to run",
-)
+pytestmark = live_mark
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
-USER_ID = "l5live-a"
+PREFIX = "l5live"
+USER_PREFIX = "l5live-"
+USER_ID = f"{USER_PREFIX}a"
+ADMIN = ("l5live-admin", "L5live-admin-password-0001")
+USER_PASSWORD = "L5live-user-password-0001"
+COOKIE = "openharness_session"  # the stack's hands reach the gateway over plain loopback HTTP
 
 
-class _LiveAuth(AuthProvider):
-    def __init__(self) -> None:
-        self.identity = UserIdentity(USER_ID, USER_ID, "default", False)
-
-    async def authenticate(self, username: str, password: str) -> UserIdentity | None:
-        if username == USER_ID and password == "live-pass":
-            return self.identity
-        return None
-
-    async def get_identity(self, user_id: str) -> UserIdentity | None:
-        return self.identity if user_id == USER_ID else None
-
-
-def _is_ours(container: object, user_id: str) -> bool:
-    labels = getattr(container, "attrs", {}).get("Config", {}).get("Labels") or {}
-    return labels.get("managed-by") == MANAGED_BY and labels.get(USER_LABEL) == user_id
-
-
-def _cleanup(client: docker.DockerClient) -> None:
-    try:
-        container = client.containers.get(container_name(USER_ID))
-        if _is_ours(container, USER_ID):
-            container.remove(force=True, v=True)
-    except NotFound:
-        pass
-    try:
-        volume = client.volumes.get(volume_name(USER_ID))
-        if (volume.attrs.get("Labels") or {}).get("managed-by") == MANAGED_BY:
-            volume.remove(force=True)
-    except NotFound:
-        pass
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+class House(_House):
+    ADMIN = ADMIN
+    USER_PASSWORD = USER_PASSWORD
+    USER_PREFIX = USER_PREFIX
 
 
 @pytest.fixture(scope="module")
-def live_docker() -> Iterator[docker.DockerClient]:
+def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+    with standing_stack(tmp_path_factory.mktemp("l5-live"), PREFIX, admin=ADMIN) as brought_up:
+        yield brought_up
+
+
+@pytest.fixture
+def house(stack: Stack) -> Iterator[House]:
+    brought = House(stack)
     try:
-        client = docker.from_env(timeout=30)
-        client.ping()
-    except DockerException as exc:
-        pytest.skip(f"Docker engine unreachable: {exc}")
-    try:
-        client.images.get(IMAGE)
-    except ImageNotFound:
-        pytest.skip(f"{IMAGE} is not built (see docker/dsh/Dockerfile)")
-    if not (REPO_ROOT / "data" / "presets" / "default" / "preset.yaml").is_file():
-        pytest.skip("data/presets/default/preset.yaml is missing")
-    _cleanup(client)
-    yield client
-    _cleanup(client)
-    client.close()
-
-
-async def test_end_to_end_gateway_proxy_against_real_dsh(
-    live_docker: docker.DockerClient, tmp_path: Path
-) -> None:
-    port = _free_port()
-    origin = f"http://127.0.0.1:{port}"
-    settings = Settings(
-        data_dir=tmp_path,
-        presets_dir=REPO_ROOT / "data" / "presets",
-        allow_insecure_cookies=True,
-        container_start_timeout_seconds=120,
-        public_origin=origin,
-    )
-    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 'live.db').as_posix()}")
-    store = InMemoryStateStore()
-    backend = DockerBackend(settings, secrets=lambda _name: "sk-live-dummy")
-    injector = PresetInjector(
-        PresetManager(REPO_ROOT / "data" / "presets"), tmp_path / "rendered"
-    )
-    app = create_app(
-        settings,
-        database=db,
-        auth=_LiveAuth(),
-        runtime=backend,
-        state_store=store,
-        preset_injector=injector,
-    )
-
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    )
-    serve_task = asyncio.create_task(server.serve())
-    try:
-        for _ in range(50):
-            if server.started:
-                break
-            await asyncio.sleep(0.05)
-        assert server.started
-
-        async with httpx.AsyncClient(
-            base_url=origin, trust_env=False, timeout=30.0
-        ) as client:
-            login = await client.post(
-                "/login",
-                json={"username": USER_ID, "password": "live-pass"},
-                headers={"origin": origin},
-            )
-            assert login.status_code == 200
-            cookie_val = client.cookies.get(settings.effective_cookie_name)
-            assert cookie_val is not None
-
-            launching = await client.get("/")
-            assert launching.status_code == 200
-            assert "/api/me/container/launch" in launching.text
-
-            launched = await client.post(
-                "/api/me/container/launch", headers={"origin": origin}
-            )
-            assert launched.status_code == 200
-            assert launched.json()["ready"] is True
-
-            root = await client.get(f"/u/{USER_ID}/")
-            assert root.status_code == 200
-            assert "dsh-auth-" not in root.headers.get("set-cookie", "").lower()
-
-            match = re.search(r'(?:href|src)=["\'](?P<rel>[^"\']*plugins/\?\?[^"\']+)["\']', root.text)
-            if match:
-                rel = html.unescape(match.group("rel")).replace("\\/", "/")
-                qq_url = rel if rel.startswith(f"/u/{USER_ID}/") else f"/u/{USER_ID}/" + rel.lstrip("./")
-            else:
-                qq_url = f"/u/{USER_ID}/plugins/??@deepseek-ai/dsh-client-ui-theme/client.js"
-            qq_resp = await client.get(qq_url)
-            assert qq_resp.status_code == 200
-
-            rpc = await client.post(
-                f"/u/{USER_ID}/api/session/list",
-                json={
-                    "type": "client-request",
-                    "rpcId": "l5-live-probe",
-                    "method": "session/list",
-                    "payload": {"args": {"_request": {}}},
-                },
-                headers={"origin": origin},
-            )
-            assert rpc.status_code == 200
-            assert rpc.json().get("result", {}).get("ok") is True
-
-            async with ws_connect(
-                f"ws://127.0.0.1:{port}/u/{USER_ID}/api/remote.mux",
-                additional_headers={
-                    "Cookie": f"{settings.effective_cookie_name}={cookie_val}",
-                    "Origin": origin,
-                },
-                proxy=None,
-            ) as ws:
-                assert store.in_flight(USER_ID) == 1
-                await ws.send(json.dumps({"type": "ping"}))
-
-        await asyncio.sleep(0.05)
-        assert store.in_flight(USER_ID) == 0
+        yield brought
     finally:
-        server.should_exit = True
-        await serve_task
-        await db.dispose()
+        brought.cleanup()
+
+
+async def test_end_to_end_gateway_proxy_against_real_dsh(stack: Stack, house: House) -> None:
+    await house.add_user(USER_ID)
+    origin = stack.base
+    async with httpx.AsyncClient(base_url=origin, trust_env=False, timeout=30.0) as client:
+        login = await client.post(
+            "/login",
+            json={"username": USER_ID, "password": USER_PASSWORD},
+            headers={"origin": origin},
+        )
+        assert login.status_code == 200, login.text
+        cookie_val = client.cookies.get(COOKIE)
+        assert cookie_val is not None
+
+        launching = await client.get("/")
+        assert launching.status_code == 200
+        assert "/api/me/container/launch" in launching.text
+
+        boot = await house.launch(client, USER_ID)
+
+        root = await client.get(f"/u/{USER_ID}/")
+        assert root.status_code == 200, root.text[:300]
+        assert "dsh-auth-" not in root.headers.get("set-cookie", "").lower()
+
+        match = re.search(r'(?:href|src)=["\'](?P<rel>[^"\']*plugins/\?\?[^"\']+)["\']', root.text)
+        if match:
+            rel = html.unescape(match.group("rel")).replace("\\/", "/")
+            qq_url = rel if rel.startswith(f"/u/{USER_ID}/") else f"/u/{USER_ID}/" + rel.lstrip("./")
+        else:
+            qq_url = f"/u/{USER_ID}/plugins/??@deepseek-ai/dsh-client-ui-theme/client.js"
+        qq_resp = await client.get(qq_url)
+        assert qq_resp.status_code == 200, (qq_url, qq_resp.text[:200])
+
+        rpc = await client.post(
+            f"/u/{USER_ID}/api/session/list",
+            json={
+                "type": "client-request",
+                "rpcId": "l5-live-probe",
+                "method": "session/list",
+                "payload": {"args": {"_request": {}}},
+            },
+            headers={"origin": origin},
+        )
+        assert rpc.status_code == 200, rpc.text[:300]
+        assert rpc.json().get("result", {}).get("ok") is True, rpc.text[:300]
+
+        # The WebSocket channel carries a real request both ways: one stream,
+        # opened and answered on DSH's own multiplexed protocol.
+        stream_id = f"l5live-{uuid.uuid4().hex[:6]}"
+        async with ws_connect(
+            f"ws://127.0.0.1:{stack.port}/u/{USER_ID}/api/remote.mux",
+            additional_headers={"Cookie": f"{COOKIE}={cookie_val}", "Origin": origin},
+            proxy=None,
+        ) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "open",
+                        "streamId": stream_id,
+                        "endpoint": "mcpManager/watch",
+                        "payload": {"args": {}},
+                    }
+                )
+            )
+            answer = None
+            deadline = time.monotonic() + 20
+            while answer is None and time.monotonic() < deadline:
+                frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=20))
+                if frame.get("streamId") == stream_id and frame.get("type") in ("item", "error", "end"):
+                    answer = frame
+            assert answer is not None and answer["type"] == "item", answer
+            assert isinstance(answer["value"], list), answer
+    print(f"\n[live] shell up in {boot:.1f}s; page, plugin bundle, session/list and a WebSocket stream all served through /u/{USER_ID}/")

@@ -234,7 +234,8 @@ def test_nginx_and_compose_dev_static_contracts() -> None:
     gw_env = compose["services"]["gateway"]["environment"]
     assert str(gw_env["COOKIE_SECURE"]).lower() == "true"
     assert str(gw_env["MAX_BODY_MB"]) == "300"
-    assert gw_env["RUNTIME_NETWORK_MODE"] == "docker_network"
+    assert "RUNTIME_NETWORK_MODE" not in gw_env  # docker_network is the only mode
+    assert "LLM_PROXY_ENABLED" not in gw_env  # superseded by LLM_METERING_ENABLED
     assert compose["services"]["gateway"]["stop_grace_period"] == "20s"
     assert compose["networks"]["docker_ctl"]["internal"] is True
 

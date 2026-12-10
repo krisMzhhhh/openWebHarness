@@ -112,7 +112,9 @@ def create_app(
     presets_dir = cfg.presets_dir if cfg.presets_dir is not None else (cfg.data_dir / "presets")
     preset_manager = getattr(preset_injector, "manager", None) or PresetManager(presets_dir)
     injector = preset_injector or PresetInjector(
-        preset_manager, cfg.data_dir / "rendered"
+        preset_manager,
+        cfg.data_dir / "rendered",
+        llm_base_url=cfg.llm_internal_base_url,
     )
     default_probe: DockerProbe | None = None
     if runtime is None:
@@ -237,22 +239,15 @@ def create_app(
             app.state.auth = local
         else:
             app.state.auth = injected_auth
-        if cfg.runtime_network_mode != "docker_network":
-            logger.warning(
-                "companion & llm metering internal endpoints disabled: "
-                "RUNTIME_NETWORK_MODE=%s (requires docker_network)",
-                cfg.runtime_network_mode,
-            )
-        elif cfg.internal_gateway_url is None:
-            logger.warning(
-                "companion & llm metering internal endpoints disabled: "
-                "INTERNAL_GATEWAY_URL is unset"
-            )
         logger.info(
-            "gateway ready data_dir=%s max_body_mb=%s cookie_secure=%s",
+            "gateway ready data_dir=%s max_body_mb=%s cookie_secure=%s "
+            "docker_network=%s internal_gateway_url=%s llm_metering=%s",
             cfg.data_dir,
             cfg.max_body_mb,
             cfg.cookie_secure,
+            cfg.docker_network,
+            cfg.internal_gateway_url,
+            cfg.llm_metering_enabled,
         )
         if cfg.reaper_enabled:
             resolved_reaper.start()

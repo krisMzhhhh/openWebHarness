@@ -18,9 +18,9 @@ from pathlib import Path
 
 import yaml
 
+from app.config import DEFAULT_INTERNAL_GATEWAY_URL, LLM_INTERNAL_PATH, LLM_TOKEN_ENV
 from app.presets.manager import PresetManager
 from app.presets.schemas import (
-    _ENV_NAME,
     COMPANION_MCP_PREFIX,
     DEFAULT_MCP_STARTUP_TIMEOUT_MS,
     MCP_CLIENT_PLUGIN,
@@ -129,28 +129,21 @@ def compute_preset_hash(patch_yaml: str, skills_dir: Path) -> str:
 def render_cordis_patch(
     preset: RolePreset,
     *,
+    llm_base_url: str,
     companion_mcps: Sequence[CompanionMcpSpec] = (),
     mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
-    llm_base_url_override: str | None = None,
-    llm_api_key_env_override: str | None = None,
 ) -> str:
     """Render the patch sections for ``preset`` without owning ``mcp-manager``.
 
     Platform and companion MCP servers are emitted as ``insert`` static
     ``@deepseek-ai/dsh-mcp-client`` rows with ``startupTimeoutMs`` forced so
     employees retain ``mcp-manager`` in their personal volume (ADR-004).
+
+    The provider always points at the gateway's LLM forwarding proxy and names
+    the virtual-token variable: the preset's own upstream and real-key variable
+    are the gateway's business and never reach the container (ADR-004).
     """
-    effective_base_url = (
-        _require_http_url(llm_base_url_override)
-        if llm_base_url_override is not None
-        else preset.llm.base_url
-    )
-    if llm_api_key_env_override is not None:
-        if not _ENV_NAME.fullmatch(llm_api_key_env_override):
-            raise ValueError("llm_api_key_env_override must be an environment variable name")
-        effective_api_key_env = llm_api_key_env_override
-    else:
-        effective_api_key_env = preset.llm.api_key_env
+    effective_base_url = _require_http_url(llm_base_url)
     static_mcp_rows = _build_static_mcp_rows(preset, companion_mcps, mcp_startup_timeout_ms)
     document: list[object] = [
         {
@@ -161,7 +154,7 @@ def render_cordis_patch(
                         "displayName": preset.llm.display_name,
                         "api": preset.llm.api,
                         "baseURL": effective_base_url,
-                        "apiKeyEnv": effective_api_key_env,
+                        "apiKeyEnv": LLM_TOKEN_ENV,
                         "models": [
                             {
                                 "id": model.id,
@@ -253,7 +246,14 @@ def render_cordis_patch(
 class PresetInjector:
     """Pure compiler: role name (plus optional user/companion) in, ``ContainerLaunchSpec`` out."""
 
-    def __init__(self, manager: PresetManager, output_dir: Path) -> None:
+    def __init__(
+        self,
+        manager: PresetManager,
+        output_dir: Path,
+        llm_base_url: str = DEFAULT_INTERNAL_GATEWAY_URL + LLM_INTERNAL_PATH,
+    ) -> None:
+        # Where containers reach the gateway's LLM forwarding proxy.
+        self.llm_base_url = _require_http_url(llm_base_url)
         self.manager = manager
         # Layer 4 bind-mounts this path; a relative path would be resolved
         # against the Docker daemon's cwd and fail.
@@ -266,8 +266,6 @@ class PresetInjector:
         user_id: str | None = None,
         companion_mcps: Sequence[CompanionMcpSpec] = (),
         mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
-        llm_base_url_override: str | None = None,
-        llm_api_key_env_override: str | None = None,
     ) -> ContainerLaunchSpec:
         if companion_mcps and user_id is None:
             raise ValueError("companion_mcps requires user_id")
@@ -276,8 +274,7 @@ class PresetInjector:
             loaded.preset,
             companion_mcps=companion_mcps,
             mcp_startup_timeout_ms=mcp_startup_timeout_ms,
-            llm_base_url_override=llm_base_url_override,
-            llm_api_key_env_override=llm_api_key_env_override,
+            llm_base_url=self.llm_base_url,
         )
         if user_id is not None:
             if not _USER_ID_RE.fullmatch(user_id):
@@ -308,7 +305,7 @@ class PresetInjector:
             patch_yaml=patch,
             patch_path=str(patch_path.resolve()),
             llm_api_key_env=loaded.preset.llm.api_key_env,
-            llm_proxy_token_env=llm_api_key_env_override,
+            llm_proxy_token_env=LLM_TOKEN_ENV,
             preset_hash=preset_hash,
             companion_token_envs=list(dict.fromkeys(comp.token_env for comp in companion_mcps)),
         )
@@ -320,8 +317,6 @@ class PresetInjector:
         *,
         companion_mcps: Sequence[CompanionMcpSpec] = (),
         mcp_startup_timeout_ms: int = DEFAULT_MCP_STARTUP_TIMEOUT_MS,
-        llm_base_url_override: str | None = None,
-        llm_api_key_env_override: str | None = None,
     ) -> ContainerLaunchSpec:
         """Render a per-user ``cordis.patch.yml`` under ``<output_dir>/users/<user_id>/``."""
         return self.render(
@@ -329,8 +324,6 @@ class PresetInjector:
             user_id=user_id,
             companion_mcps=companion_mcps,
             mcp_startup_timeout_ms=mcp_startup_timeout_ms,
-            llm_base_url_override=llm_base_url_override,
-            llm_api_key_env_override=llm_api_key_env_override,
         )
 
 

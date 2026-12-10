@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import threading
 import time
 from pathlib import Path
@@ -302,14 +301,11 @@ def _write_preset(presets_dir: Path, role: str = "default") -> Path:
     return presets_dir
 
 
-def _docker_net_settings(tmp_path: Path, **overrides: Any) -> Settings:
+def _settings(tmp_path: Path, **overrides: Any) -> Settings:
     fields: dict[str, Any] = {
         "data_dir": tmp_path,
         "cookie_secure": True,
         "public_origin": "https://portal.local",
-        "runtime_network_mode": "docker_network",
-        "docker_network": "openharness",
-        "internal_gateway_url": "http://gateway:8080",
         "gateway_secret": "layer10-unit-test-secret-0123456789",
     }
     fields.update(overrides)
@@ -329,39 +325,16 @@ def _client_with_ip(app: Any, client_ip: str) -> AsyncClient:
 
 
 def test_companion_config_validation_and_secret_persistence(tmp_path: Path) -> None:
-    s_host = Settings(
-        data_dir=tmp_path,
-        allow_insecure_cookies=True,
-        runtime_network_mode="host_port",
-        internal_gateway_url="http://gateway:8080/",
-    )
-    assert s_host.internal_gateway_url == "http://gateway:8080"
-    assert s_host.companion_enabled is False
-
-    s_missing_url = Settings(
-        data_dir=tmp_path,
-        allow_insecure_cookies=True,
-        runtime_network_mode="docker_network",
-        docker_network="openharness",
-        internal_gateway_url="   ",
-    )
-    assert s_missing_url.internal_gateway_url is None
-    assert s_missing_url.companion_enabled is False
-
-    s_ok = _docker_net_settings(tmp_path, companion_slots="fs, fs, custom-slot")
-    assert s_ok.companion_enabled is True
+    s_ok = _settings(tmp_path, companion_slots="fs, fs, custom-slot")
     assert s_ok.companion_slots == ("fs", "custom-slot")
+    assert s_ok.llm_internal_base_url == "http://gateway:8080/internal/llm/v1"
 
     with pytest.raises(ValidationError):
-        Settings(data_dir=tmp_path, allow_insecure_cookies=True, gateway_secret="short")
+        _settings(tmp_path, gateway_secret="short")
     with pytest.raises(ValidationError):
-        Settings(
-            data_dir=tmp_path,
-            allow_insecure_cookies=True,
-            internal_gateway_url="http://gateway:8080/subpath",
-        )
+        _settings(tmp_path, internal_gateway_url="http://gateway:8080/subpath")
     with pytest.raises(ValidationError):
-        Settings(data_dir=tmp_path, allow_insecure_cookies=True, companion_slots="BAD_SLOT")
+        _settings(tmp_path, companion_slots="BAD_SLOT")
 
     # Auto-persisted secret survives across calls when GATEWAY_SECRET is unset
     s_auto = Settings(data_dir=tmp_path / "auto", allow_insecure_cookies=True)
@@ -385,7 +358,7 @@ async def test_same_origin_middleware_exempts_internal_and_companion_ws_only(
     tmp_path: Path, database: Database
 ) -> None:
     app = create_app(
-        _docker_net_settings(tmp_path),
+        _settings(tmp_path),
         database=database,
         auth=_StubAuth(),
         runtime=_FakeNetworkRuntime(),
@@ -416,53 +389,12 @@ async def test_same_origin_middleware_exempts_internal_and_companion_ws_only(
 
 
 @pytest.mark.asyncio
-async def test_pairing_is_refused_while_the_companion_is_disabled(tmp_path: Path, database: Database) -> None:
-    """In ``host_port`` mode no container can reach the internal endpoint, so no token is issued."""
-    app = create_app(
-        Settings(data_dir=tmp_path / "host", cookie_secure=True, runtime_network_mode="host_port"),
-        database=database,
-        auth=_StubAuth(),
-        runtime=_FakeNetworkRuntime(),
-    )
-    async with app.router.lifespan_context(app):
-        assert app.state.companion.enabled is False
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="https://portal.local"
-        ) as client:
-            login = await client.post(
-                "/login", json={"username": "alice", "password": "secret"}, headers=ORIGIN
-            )
-            assert login.status_code == 200
-
-            status = (await client.get("/api/me/companion/status")).json()
-            assert status["enabled"] is False
-            refused = await client.post(
-                "/api/me/companion/pair", json={"platform": "windows"}, headers=ORIGIN
-            )
-            assert refused.status_code == 503, refused.text
-            assert "pairing_token" not in refused.text
-            assert "RUNTIME_NETWORK_MODE=docker_network" in refused.json()["detail"]
-            assert (await app.state.companion.get_status("alice"))["paired"] is False
-
-
-@pytest.mark.asyncio
 async def test_companion_pairing_lifecycle_and_platform_guard(
-    tmp_path: Path, database: Database, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, database: Database
 ) -> None:
-    # host_port logs explicit warning on startup
-    caplog.set_level(logging.WARNING)
-    host_app = create_app(
-        Settings(data_dir=tmp_path / "host", cookie_secure=True),
-        database=database,
-        auth=_StubAuth(),
-        runtime=_FakeNetworkRuntime(),
-    )
-    async with host_app.router.lifespan_context(host_app):
-        assert "RUNTIME_NETWORK_MODE=host_port" in caplog.text
-
     runtime = _FakeNetworkRuntime()
     app = create_app(
-        _docker_net_settings(tmp_path),
+        _settings(tmp_path),
         database=database,
         auth=_StubAuth(),
         runtime=runtime,
@@ -486,7 +418,6 @@ async def test_companion_pairing_lifecycle_and_platform_guard(
             st0 = await client.get("/api/me/companion/status")
             assert st0.status_code == 200
             assert st0.json()["paired"] is False
-            assert st0.json()["enabled"] is True
 
             # Unsupported OS rejected without echoing body
             bad_os = await client.post(
@@ -556,7 +487,7 @@ async def test_companion_pairing_lifecycle_and_platform_guard(
 def test_reverse_wss_auth_single_active_and_internal_rpc(tmp_path: Path) -> None:
     auth = _StubAuth()
     runtime = _FakeNetworkRuntime()
-    cfg = _docker_net_settings(tmp_path)
+    cfg = _settings(tmp_path)
     app = create_app(cfg, auth=auth, runtime=runtime)
 
     with TestClient(
@@ -751,7 +682,7 @@ def test_reverse_wss_auth_single_active_and_internal_rpc(tmp_path: Path) -> None
 
 
 def test_reverse_wss_heartbeat_timeout_clears_slot(tmp_path: Path) -> None:
-    cfg = _docker_net_settings(tmp_path)
+    cfg = _settings(tmp_path)
     bridge = CompanionBridge(heartbeat_interval_sec=0.05, heartbeat_timeout_sec=0.15)
     app = create_app(
         cfg,
@@ -806,20 +737,8 @@ def test_reverse_wss_heartbeat_timeout_clears_slot(tmp_path: Path) -> None:
 async def test_internal_mcp_dual_verification_and_protocol(
     tmp_path: Path, database: Database
 ) -> None:
-    # host_port rejects internal MCP with 503
-    host_app = create_app(
-        Settings(data_dir=tmp_path / "host", cookie_secure=True, runtime_network_mode="host_port"),
-        database=database,
-        auth=_StubAuth(),
-        runtime=_FakeNetworkRuntime(),
-    )
-    async with host_app.router.lifespan_context(host_app):
-        async with _client_with_ip(host_app, "172.18.0.5") as client:
-            r = await client.post("/internal/mcp/companion/alice/fs", json={})
-            assert r.status_code == 503
-
     runtime = _FakeNetworkRuntime()
-    cfg = _docker_net_settings(tmp_path)
+    cfg = _settings(tmp_path)
     app = create_app(cfg, database=database, auth=_StubAuth(), runtime=runtime)
     async with app.router.lifespan_context(app):
         companion: CompanionService = app.state.companion
@@ -973,7 +892,7 @@ async def test_portal_injection_and_gateway_restart_survival(
     monkeypatch.setenv(KEY_ENV, KEY)
     presets_dir = _write_preset(tmp_path / "presets")
     engine = _FakeNetworkEngine()
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
 
     async def _always_ready(_endpoint: Endpoint) -> bool:
@@ -1176,7 +1095,7 @@ async def test_web_stop_forwards_to_companion_and_aborts_pending_rpc(
 
     monkeypatch.setenv(KEY_ENV, KEY)
     presets_dir = _write_preset(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     engine = _FakeNetworkEngine()
 
     async def _always_ready(_endpoint: Endpoint) -> bool:
@@ -1370,7 +1289,7 @@ async def test_dynamic_custom_slots_render_route_and_reject_invalid_names(
     tmp_path: Path, database: Database
 ) -> None:
     runtime = _FakeNetworkRuntime()
-    cfg = _docker_net_settings(tmp_path)
+    cfg = _settings(tmp_path)
     app = create_app(cfg, database=database, auth=_StubAuth(), runtime=runtime)
     async with app.router.lifespan_context(app):
         companion: CompanionService = app.state.companion

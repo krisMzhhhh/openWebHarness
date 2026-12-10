@@ -247,15 +247,19 @@ class ContainerLaunchSpec(BaseModel):
     mounts: list[MountSpec]
     patch_yaml: str
     patch_path: str
+    # Name of the gateway-side variable holding the real upstream key. It is
+    # read in the gateway only and never lands in the container.
     llm_api_key_env: str
-    llm_proxy_token_env: str | None = Field(default=None)
+    # Variable that receives the per-container virtual token (required: a
+    # container has no other way to call a model).
+    llm_proxy_token_env: str
     preset_hash: str = ""
     companion_token_envs: list[str] = Field(default_factory=list)
 
     @field_validator("llm_proxy_token_env")
     @classmethod
-    def _valid_llm_proxy_token_env(cls, value: str | None) -> str | None:
-        if value is not None and not _ENV_NAME.fullmatch(value):
+    def _valid_llm_proxy_token_env(cls, value: str) -> str:
+        if not _ENV_NAME.fullmatch(value):
             raise ValueError("llm_proxy_token_env must be an environment variable name")
         return value
 

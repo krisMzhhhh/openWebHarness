@@ -4,21 +4,31 @@ Layer-1 invariants:
 - ``MAX_BODY_MB`` defaults to ``300`` so Nginx / gateway / DSH stay aligned.
 - Startup refuses insecure cookies unless ``ALLOW_INSECURE_COOKIES=true`` is
   set explicitly (prevents accidental plain-HTTP production deploys).
-- Layer-4 runtime guardrails: published container ports bind to loopback only,
-  and ``docker_network`` mode refuses to start without a network name.
+- Layer-4 runtime guardrails: user containers join ``DOCKER_NETWORK`` and
+  publish no port, so the gateway itself has to be attached to that network.
 """
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# Defaults of ``deploy/docker-compose.dev.yml``: its network and its gateway service name.
+DEFAULT_DOCKER_NETWORK = "openharness"  # [规划配置值]
+DEFAULT_INTERNAL_GATEWAY_URL = "http://gateway:8080"  # [规划配置值]
+# Where containers reach the built-in LLM forwarding proxy.
+LLM_INTERNAL_PATH = "/internal/llm/v1"
+# The one credential a container holds for model calls. Defined here, in a
+# module nothing else in ``app`` depends on: ``app.presets`` reads it while
+# rendering a patch, and reaching into ``app.llm_proxy`` for it would close an
+# import cycle through ``app.runtime.base``.
+LLM_TOKEN_ENV = "OPENHARNESS_LLM_TOKEN"
 
 _NETWORK_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 _SLOT_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -88,18 +98,13 @@ class Settings(BaseSettings):
     )
 
     # --- runtime (layer 4) ---
-    runtime_network_mode: Literal["host_port", "docker_network"] = Field(
-        default="host_port",
+    docker_network: str = Field(
+        default=DEFAULT_DOCKER_NETWORK,
         description=(
-            "host_port publishes 127.0.0.1:<random> (Windows dev); docker_network "
-            "dials the container by name on a user-defined network (Ubuntu)"
+            "User-defined Docker network: every user container joins it and the "
+            "gateway dials containers by name there, so the gateway is attached to it too"
         ),
     )
-    docker_network: str | None = Field(
-        default=None,
-        description="User-defined Docker network for docker_network mode",
-    )
-    container_host_bind: str = Field(default="127.0.0.1")
     container_memory: str = Field(default="2g")  # [规划配置值]
     container_cpus: float = Field(default=2, gt=0)  # [规划配置值]
     container_pids_limit: int = Field(default=256, ge=1)  # [规划配置值]
@@ -127,11 +132,11 @@ class Settings(BaseSettings):
             "DATA_DIR/.gateway_secret when unset)"
         ),
     )
-    internal_gateway_url: str | None = Field(
-        default=None,
+    internal_gateway_url: str = Field(
+        default=DEFAULT_INTERNAL_GATEWAY_URL,
         description=(
-            "Container-reachable gateway base URL on DOCKER_NETWORK, e.g. "
-            "http://gateway:8080 (never PUBLIC_ORIGIN)"
+            "Gateway origin as containers reach it on DOCKER_NETWORK "
+            "(never PUBLIC_ORIGIN)"
         ),
     )
     companion_slots: Annotated[tuple[str, ...], NoDecode] = Field(
@@ -140,11 +145,13 @@ class Settings(BaseSettings):
     )
 
     # --- llm metering proxy (layer 11) ---
-    llm_proxy_enabled: bool = Field(
+    # Forwarding and auth are always on: a container only ever holds the virtual
+    # token, so this switch decides metering alone.
+    llm_metering_enabled: bool = Field(
         default=True,
         description=(
-            "Enable built-in LLM metering proxy under /internal/llm/v1/... when "
-            "in docker_network mode with INTERNAL_GATEWAY_URL"
+            "Off skips the quota check and books no usage row on "
+            f"{LLM_INTERNAL_PATH}/...; forwarding and auth are unchanged"
         ),
     )
     llm_upstream_timeout_seconds: float = Field(
@@ -175,7 +182,6 @@ class Settings(BaseSettings):
         "bootstrap_admin_password",
         "host_data_dir",
         "gateway_secret",
-        "internal_gateway_url",
         mode="before",
     )
     @classmethod
@@ -213,29 +219,19 @@ class Settings(BaseSettings):
             )
         return self
 
-    @field_validator("docker_network")
+    @field_validator("docker_network", "internal_gateway_url", mode="before")
     @classmethod
-    def _network_name(cls, value: str | None) -> str | None:
-        if value is not None and not _NETWORK_NAME.fullmatch(value):
-            raise ValueError("DOCKER_NETWORK must be a Docker network name")
+    def _blank_is_unset(cls, value: object, info: ValidationInfo) -> object:
+        # ``VAR=`` in an env file means "not set", so the default applies.
+        if isinstance(value, str) and not value.strip():
+            return cls.model_fields[info.field_name].default
         return value
 
-    @model_validator(mode="after")
-    def _network_mode_is_complete(self) -> Settings:
-        if self.runtime_network_mode == "docker_network" and not self.docker_network:
-            raise ValueError("DOCKER_NETWORK is required when RUNTIME_NETWORK_MODE=docker_network")
-        return self
-
-    @field_validator("container_host_bind")
+    @field_validator("docker_network")
     @classmethod
-    def _bind_loopback_only(cls, value: str) -> str:
-        # DSH speaks an unauthenticated token handshake: never expose it off-host.
-        try:
-            address = ipaddress.ip_address(value)
-        except ValueError as exc:
-            raise ValueError("CONTAINER_HOST_BIND must be an IP address") from exc
-        if not address.is_loopback:
-            raise ValueError("CONTAINER_HOST_BIND must be a loopback address")
+    def _network_name(cls, value: str) -> str:
+        if not _NETWORK_NAME.fullmatch(value):
+            raise ValueError("DOCKER_NETWORK must be a Docker network name")
         return value
 
     @field_validator("container_memory")
@@ -274,9 +270,7 @@ class Settings(BaseSettings):
 
     @field_validator("internal_gateway_url")
     @classmethod
-    def _internal_gateway_origin(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+    def _internal_gateway_origin(cls, value: str) -> str:
         parts = urlsplit(value.strip())
         if (
             parts.scheme not in {"http", "https"}
@@ -310,21 +304,9 @@ class Settings(BaseSettings):
         return tuple(deduped)
 
     @property
-    def companion_enabled(self) -> bool:
-        """True only when containers share DOCKER_NETWORK and know INTERNAL_GATEWAY_URL."""
-        return (
-            self.runtime_network_mode == "docker_network"
-            and self.internal_gateway_url is not None
-        )
-
-    @property
-    def llm_proxy_active(self) -> bool:
-        """True when containers route LLM traffic through the gateway metering proxy."""
-        return (
-            self.llm_proxy_enabled
-            and self.runtime_network_mode == "docker_network"
-            and self.internal_gateway_url is not None
-        )
+    def llm_internal_base_url(self) -> str:
+        """Container-facing base URL of the LLM forwarding proxy, the ``baseURL`` of every patch."""
+        return f"{self.internal_gateway_url}{LLM_INTERNAL_PATH}"
 
     @property
     def public_host(self) -> str | None:

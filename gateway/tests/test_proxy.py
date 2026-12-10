@@ -24,6 +24,7 @@ from app.auth.base import AuthProvider, UserIdentity
 from app.config import Settings
 from app.db.database import create_database
 from app.main import create_app
+from app.llm_proxy import LLM_TOKEN_ENV
 from app.presets.schemas import (
     PATCH_MOUNT,
     SKILLS_MOUNT,
@@ -87,6 +88,7 @@ class FakeInjector:
             patch_yaml="[]\n",
             patch_path="/tmp/cordis.patch.yml",
             llm_api_key_env="OPENAI_API_KEY",
+            llm_proxy_token_env=LLM_TOKEN_ENV,
         )
 
 

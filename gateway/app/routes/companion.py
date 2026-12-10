@@ -33,7 +33,6 @@ _UNAUTHENTICATED = {"detail": "unauthenticated"}
 _MAX_PAIR_BODY_BYTES = 4096
 _TOUCH_INTERVAL_SECONDS = 30.0
 _HELLO_TIMEOUT_SECONDS = 10.0
-_DISABLED_DETAIL = "companion is disabled: it needs RUNTIME_NETWORK_MODE=docker_network and INTERNAL_GATEWAY_URL"
 
 
 def _extract_bearer(raw_header: str | None) -> str | None:
@@ -70,10 +69,6 @@ async def companion_pair(request: Request) -> JSONResponse:
     companion = _companion_service(request)
     if companion is None:
         return JSONResponse({"detail": "companion unavailable"}, status_code=503, headers=_NO_STORE)
-    if not companion.enabled:
-        # Nothing the employee could connect to exists in this mode; a token here would only mislead.
-        return JSONResponse({"detail": _DISABLED_DETAIL}, status_code=503, headers=_NO_STORE)
-
     raw = await request.body()
     if len(raw) > _MAX_PAIR_BODY_BYTES:
         return JSONResponse({"detail": "invalid request"}, status_code=400, headers=_NO_STORE)
@@ -133,7 +128,6 @@ async def companion_pair(request: Request) -> JSONResponse:
     )
     return JSONResponse(
         {
-            "enabled": companion.enabled,
             "pairing_token": raw_token,
             "ws_path": "/api/companion/ws",
             "ws_url": ws_url,

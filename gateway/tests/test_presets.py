@@ -12,6 +12,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from app.llm_proxy import LLM_TOKEN_ENV
 from app.presets.injector import PresetInjector, render_cordis_patch
 from app.presets.manager import PresetLoadError, PresetManager
 from app.presets.schemas import (
@@ -26,6 +27,7 @@ from app.presets.template_runner import TemplateRunner
 
 GATEWAY_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = GATEWAY_DIR.parent
+PROXY_URL = "http://gateway:8080/internal/llm/v1"
 
 
 class _Loader(yaml.SafeLoader):
@@ -95,15 +97,20 @@ def _parse(patch: str) -> list:
 def test_shipped_default_preset_matches_the_locked_patch() -> None:
     manager = PresetManager(REPO_ROOT / "data" / "presets")
     loaded = manager.load("default")
-    patch = render_cordis_patch(loaded.preset)
+    patch = render_cordis_patch(loaded.preset, llm_base_url=PROXY_URL)
     docs = _parse(patch)
     by_id = {item["id"]: item for item in docs if "id" in item}
 
     providers = by_id["llm-pi-ai"]["config"]["providers"]
     assert isinstance(providers, dict)
     assert providers["lan-gateway"]["api"] == "openai-completions"
-    assert providers["lan-gateway"]["apiKeyEnv"] == "OPENHARNESS_LLM_SUBKEY"
+    # The container calls the gateway's proxy with the virtual-token variable; the
+    # preset's own upstream and real-key variable are the gateway's business only.
+    assert providers["lan-gateway"]["baseURL"] == PROXY_URL
+    assert providers["lan-gateway"]["apiKeyEnv"] == LLM_TOKEN_ENV
     assert "sk-" not in patch
+    assert "llm-gateway.internal" not in patch
+    assert "OPENHARNESS_LLM_SUBKEY" not in patch
 
     assert by_id["agent-default-model"]["config"] == {
         "provider": "lan-gateway",
@@ -172,6 +179,8 @@ def test_two_roles_render_different_patches_and_only_read_only_mounts(tmp_path: 
         assert all(mount.read_only for mount in spec.mounts)
         assert PERSONAL_VOLUME not in spec.patch_yaml
         assert spec.llm_api_key_env == "OPENHARNESS_LLM_SUBKEY"
+        assert spec.llm_proxy_token_env == LLM_TOKEN_ENV
+        assert f"baseURL: {PROXY_URL}" in spec.patch_yaml
         assert Path(spec.patch_path).is_absolute()
         written = Path(spec.patch_path).read_text(encoding="utf-8")
         assert written == spec.patch_yaml

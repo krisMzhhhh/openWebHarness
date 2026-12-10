@@ -14,12 +14,12 @@ code_paths:
   - docker/dsh/entrypoint.sh
   - gateway/app/runtime/docker_backend.py
   - gateway/app/runtime/token_extractor.py
-updated: 2026-12-06
+updated: 2026-12-09
 ---
 
-# PIT-014：`docker_network` 模式下 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
+# PIT-014：网关按容器名拨号时 DSH 不信任自己的容器名，`DSH_TRUSTED_HOSTS` 也不支持 CIDR
 
-> 改容器网络模式、拨号地址或 `DSH_TRUSTED_HOSTS` 前必读。二期的内部回调端点（伴侣、计量）都走 `docker_network` 模式。
+> 改容器网络、拨号地址或 `DSH_TRUSTED_HOSTS` 前必读。网关只按容器名拨号（2026-12-09 起唯一的网络方式，见 [[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]），二期的内部回调端点（伴侣、计量）都建立在这上面。
 
 ## 现象与复现条件
 - 容器不发布端口、网关按容器名拨号时，握手能拿到 `dsh-auth-*` Cookie，但 `/api/*` 与 WebSocket `/api/remote.mux` 一律 `403 Forbidden`。
@@ -37,7 +37,7 @@ updated: 2026-12-06
 - `DSH_TRUSTED_HOSTS` **不支持 CIDR**：传 `172.18.0.0/16` 会让 DSH 启动即崩溃、日志没有 launch 行 `[实测值]`。
 
 ## 修复与防复发
-- `DockerBackend` 在 `docker_network` 模式下把容器名追加进 `DSH_TRUSTED_HOSTS`，并始终按容器名拨号——容器 IP 每次重启都会变，不能当拨号地址。
+- `DockerBackend` 把容器名追加进 `DSH_TRUSTED_HOSTS`，并按容器名拨号——容器 IP 每次重启都会变，不能当拨号地址。
 - 复验入口：在 `gateway/` 下执行 `OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_docker_backend_live.py -s`。
 
 ## 关联笔记

@@ -160,17 +160,11 @@ class _FakeContainer:
 
     def start(self) -> None:
         self.attrs["State"] = {"Status": "running", "Running": True, "ExitCode": 0}
-        if "ports" in self.kwargs:
-            self.attrs["NetworkSettings"] = {
-                "Networks": {},
-                "Ports": {"3080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "43210"}]},
-            }
-        else:
-            net = self.kwargs.get("network") or "openharness"
-            self.attrs["NetworkSettings"] = {
-                "Networks": {net: {"IPAddress": self.ip_address}},
-                "Ports": {},
-            }
+        net = self.kwargs.get("network") or "openharness"
+        self.attrs["NetworkSettings"] = {
+            "Networks": {net: {"IPAddress": self.ip_address}},
+            "Ports": {},
+        }
 
     def stop(self, *, timeout: int = 10) -> None:
         self.attrs["State"] = {"Status": "exited", "Running": False, "ExitCode": 0}
@@ -352,14 +346,11 @@ def _write_presets(presets_dir: Path) -> Path:
     return presets_dir
 
 
-def _docker_net_settings(tmp_path: Path, **overrides: Any) -> Settings:
+def _settings(tmp_path: Path, **overrides: Any) -> Settings:
     fields: dict[str, Any] = {
         "data_dir": tmp_path,
         "cookie_secure": True,
         "public_origin": "https://portal.local",
-        "runtime_network_mode": "docker_network",
-        "docker_network": "openharness",
-        "internal_gateway_url": "http://gateway:8080",
         "gateway_secret": "layer11-unit-test-secret-0123456789",
     }
     fields.update(overrides)
@@ -536,86 +527,148 @@ def test_usage_extraction_and_conditional_include_usage() -> None:
 
 
 @pytest.mark.asyncio
-async def test_preset_injection_hides_real_key_and_changes_preset_hash(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("metering", [True, False])
+async def test_containers_only_ever_get_the_virtual_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metering: bool
 ) -> None:
+    """The gateway's proxy is the only road to a model, whichever way the metering switch is set."""
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-
-    # Phase-1 host_port mode: LLM proxy disabled -> direct upstream base_url + real key
-    host_cfg = Settings(
-        data_dir=tmp_path / "host",
-        allow_insecure_cookies=True,
-        presets_dir=presets_dir,
-        runtime_network_mode="host_port",
-    )
-    host_engine = _FakeNetworkEngine()
-    host_backend = DockerBackend(
-        host_cfg,
-        client_factory=host_engine.client,
-        readiness=lambda _ep: asyncio.sleep(0, result=True),
-    )
-    host_app = create_app(
-        host_cfg,
-        auth=_StubAuth(),
-        runtime=host_backend,
-        preset_injector=PresetInjector(PresetManager(presets_dir), tmp_path / "host_rendered"),
-    )
-    async with host_app.router.lifespan_context(host_app):
-        assert host_app.state.llm_proxy.enabled is False
-        await ensure_user_endpoint(host_app, UserIdentity("alice", "alice", "default", False))
-        host_env = host_engine.containers_store["dsh-user-alice"].kwargs["environment"]
-        assert host_env[KEY_ENV] == REAL_KEY
-        assert LLM_TOKEN_ENV not in host_env
-        host_patch = (tmp_path / "host_rendered" / "users" / "alice" / "cordis.patch.yml").read_text(
-            encoding="utf-8"
-        )
-        assert "http://llm-upstream.internal:8000/v1" in host_patch
-
-    # Phase-2 docker_network mode: LLM proxy enabled -> virtual token only, real key absent
-    net_cfg = _docker_net_settings(tmp_path / "net", presets_dir=presets_dir)
-    secret = resolve_gateway_secret(net_cfg)
-    net_engine = _FakeNetworkEngine()
-    net_backend = DockerBackend(
-        net_cfg,
-        client_factory=net_engine.client,
+    cfg = _settings(tmp_path, presets_dir=presets_dir, llm_metering_enabled=metering)
+    secret = resolve_gateway_secret(cfg)
+    engine = _FakeNetworkEngine()
+    backend = DockerBackend(
+        cfg,
+        client_factory=engine.client,
         readiness=lambda _ep: asyncio.sleep(0, result=True),
         gateway_secret=secret,
     )
-    net_app = create_app(
-        net_cfg,
+    app = create_app(
+        cfg,
         auth=_StubAuth(),
-        runtime=net_backend,
-        preset_injector=PresetInjector(PresetManager(presets_dir), tmp_path / "net_rendered"),
+        runtime=backend,
+        preset_injector=PresetInjector(PresetManager(presets_dir), tmp_path / "rendered"),
     )
-    async with net_app.router.lifespan_context(net_app):
-        assert net_app.state.llm_proxy.enabled is True
-        await ensure_user_endpoint(net_app, UserIdentity("alice", "alice", "default", False))
-        c = net_engine.containers_store["dsh-user-alice"]
-        net_env = c.kwargs["environment"]
-        assert KEY_ENV not in net_env
-        assert REAL_KEY not in json.dumps(net_env)
-        assert net_env[LLM_TOKEN_ENV].startswith(LLM_TOKEN_PREFIX)
-        claims = parse_and_verify_llm_token(secret, net_env[LLM_TOKEN_ENV])
-        assert claims is not None
-        assert claims.user_id == "alice"
-        assert claims.role == "default"
-        assert claims.shell_id == c.kwargs["labels"][SHELL_ID_LABEL]
+    async with app.router.lifespan_context(app):
+        assert app.state.llm_proxy.metering_enabled is metering
+        assert app.state.llm_proxy.internal_base_url == "http://gateway:8080/internal/llm/v1"
+        await ensure_user_endpoint(app, UserIdentity("alice", "alice", "default", False))
 
-        net_patch_text = (tmp_path / "net_rendered" / "users" / "alice" / "cordis.patch.yml").read_text(
-            encoding="utf-8"
+    # The container's environment: the virtual token, never the real upstream key.
+    container = engine.containers_store["dsh-user-alice"]
+    env = container.kwargs["environment"]
+    assert KEY_ENV not in env
+    assert REAL_KEY not in json.dumps(env)
+    assert env[LLM_TOKEN_ENV].startswith(LLM_TOKEN_PREFIX)
+    claims = parse_and_verify_llm_token(secret, env[LLM_TOKEN_ENV])
+    assert claims is not None
+    assert claims.user_id == "alice"
+    assert claims.role == "default"
+    assert claims.shell_id == container.kwargs["labels"][SHELL_ID_LABEL]
+    # On the shared network by name, with no port published.
+    assert container.kwargs["network"] == "openharness"
+    assert "ports" not in container.kwargs
+
+    # The patch it runs with: the proxy and the token variable, not the preset's upstream.
+    patch_text = (tmp_path / "rendered" / "users" / "alice" / "cordis.patch.yml").read_text(
+        encoding="utf-8"
+    )
+    assert REAL_KEY not in patch_text
+    assert "llm-upstream.internal" not in patch_text
+    patch = yaml.load(patch_text, Loader=_JsLoader)
+    llm_cfg = next(
+        item["config"] for item in patch if isinstance(item, dict) and item.get("id") == "llm-pi-ai"
+    )
+    provider = llm_cfg["providers"]["lan-gateway"]
+    assert provider["baseURL"] == "http://gateway:8080/internal/llm/v1"
+    assert provider["apiKeyEnv"] == LLM_TOKEN_ENV
+
+
+@pytest.mark.asyncio
+async def test_metering_off_forwards_without_quota_or_ledger_rows(
+    tmp_path: Path, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``LLM_METERING_ENABLED=false`` turns off the ledger and the 429, and nothing else."""
+    monkeypatch.setenv(KEY_ENV, REAL_KEY)
+    presets_dir = _write_presets(tmp_path / "presets")
+    cfg = _settings(tmp_path, presets_dir=presets_dir, llm_metering_enabled=False)
+    secret = resolve_gateway_secret(cfg)
+    runtime = _FakeNetworkRuntime()
+    runtime.identities["alice"] = ContainerNetworkIdentity(
+        user_id="alice", ip_address="172.19.0.51", role="default", shell_id="aaaa1111bbbb2222", source_type="user"
+    )
+
+    upstream = _MockUpstreamTransport()
+
+    async def _handler(_req: httpx.Request, _body: bytes) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "sync-1",
+                "model": "deepseek-v3",
+                "usage": {"prompt_tokens": 60, "completion_tokens": 40, "total_tokens": 100},
+            },
         )
-        assert REAL_KEY not in net_patch_text
-        net_patch = yaml.load(net_patch_text, Loader=_JsLoader)
-        llm_cfg = next(item["config"] for item in net_patch if isinstance(item, dict) and item.get("id") == "llm-pi-ai")
-        provider = llm_cfg["providers"]["lan-gateway"]
-        assert provider["baseURL"] == "http://gateway:8080/internal/llm/v1"
-        assert provider["apiKeyEnv"] == LLM_TOKEN_ENV
 
-        # preset_hash differs between unproxied and proxied patches
-        host_hash = host_engine.containers_store["dsh-user-alice"].kwargs["labels"]["openharness.preset_hash"]
-        net_hash = c.kwargs["labels"]["openharness.preset_hash"]
-        assert host_hash != net_hash
+    upstream.handler = _handler
+    await database.migrate()
+    store = LlmUsageStore(database)
+    app = create_app(
+        cfg,
+        database=database,
+        auth=_StubAuth(),
+        runtime=runtime,
+        preset_injector=PresetInjector(PresetManager(presets_dir), tmp_path / "rendered"),
+        llm_proxy=LlmProxyService(
+            cfg, store, PresetManager(presets_dir), secret, httpx.AsyncClient(transport=upstream)
+        ),
+    )
+    alice_tok = derive_llm_token(
+        secret, user_id="alice", role="default", source_type="user", shell_id="aaaa1111bbbb2222"
+    )
+    bob_tok = derive_llm_token(
+        secret, user_id="bob", role="default", source_type="user", shell_id="aaaa1111bbbb2222"
+    )
+    auth = {"Authorization": f"Bearer {alice_tok}"}
+    call = {"model": "deepseek-v3", "stream": False, "messages": []}
+    completions = "/internal/llm/v1/chat/completions"
+
+    async with app.router.lifespan_context(app):
+        async with _login_client(app, "admin") as admin_client:
+            # A quota the very first request blows through, were it enforced.
+            put_role = await admin_client.put(
+                "/api/admin/quotas/role/default",
+                headers=ORIGIN,
+                json={"daily_limit_tokens": 50, "monthly_limit_tokens": 50},
+            )
+            assert put_role.status_code == 200
+
+        async with _login_client(app, "alice") as alice_page:
+            quota = (await alice_page.get("/api/me/llm/quota")).json()
+            assert quota["metering_enabled"] is False
+            assert quota["daily_used"] == 0
+
+        async with _client_with_ip(app, "172.19.0.51") as alice:
+            for _ in range(3):
+                response = await alice.post(completions, headers=auth, json=call)
+                assert response.status_code == 200
+                assert response.json()["usage"]["total_tokens"] == 100
+            # Forwarded byte-for-byte in the gateway's name: upstream saw the real key.
+            assert len(upstream.requests) == 3
+            assert upstream.requests[0]["headers"]["authorization"] == f"Bearer {REAL_KEY}"
+
+            # The switch turned off the ledger, not the lock on the door.
+            anonymous = await alice.post(completions, json=call)
+            assert anonymous.status_code == 401
+            assert anonymous.json()["error"]["code"] == "invalid_api_key"
+            foreign = await alice.post(completions, headers={"Authorization": f"Bearer {bob_tok}"}, json=call)
+            assert foreign.status_code == 403
+            assert len(upstream.requests) == 3
+
+        # Nothing was booked, so nothing can add up to a quota either.
+        await store.flush()
+        async with database.session_factory() as session:
+            assert (await session.scalars(select(LlmUsageEvent))).all() == []
 
 
 # ---------------------------------------------------------------------------
@@ -629,7 +682,7 @@ async def test_llm_proxy_auth_sse_passthrough_and_gateway_restart_survival(
 ) -> None:
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     engine = _FakeNetworkEngine()
     db_url = f"sqlite+aiosqlite:///{(tmp_path / 'openharness.db').as_posix()}"
@@ -819,7 +872,7 @@ async def test_quota_governance_precedence_pit021_and_pending_race(
 ) -> None:
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     clock = _Clock(datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc))
     runtime = _FakeNetworkRuntime()
@@ -971,7 +1024,7 @@ async def test_client_disconnect_cancels_upstream_and_leaves_unmetered_row(
 ) -> None:
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     runtime = _FakeNetworkRuntime()
     runtime.identities["alice"] = ContainerNetworkIdentity(
@@ -1067,7 +1120,7 @@ async def test_admin_and_self_llm_apis_filtering_sorting_and_audit(
 ) -> None:
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     await database.migrate()
     store = LlmUsageStore(database)
@@ -1222,7 +1275,7 @@ async def test_unmetered_requests_stay_visible_in_the_ledger(
 ) -> None:
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     runtime = _FakeNetworkRuntime()
     runtime.identities["alice"] = ContainerNetworkIdentity(
@@ -1384,7 +1437,7 @@ async def test_stream_cut_at_drain_deadline_is_booked_before_exit(
     while that stream unwinds must still reach SQLite before the database is closed."""
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     runtime = _FakeNetworkRuntime()
     runtime.identities["alice"] = ContainerNetworkIdentity(
@@ -1473,7 +1526,7 @@ async def test_aclose_lets_a_stream_cut_at_the_deadline_land_before_the_flush(
     its row is booked a few loop iterations into ``aclose()``: the flush must wait for it."""
     monkeypatch.setenv(KEY_ENV, REAL_KEY)
     presets_dir = _write_presets(tmp_path / "presets")
-    cfg = _docker_net_settings(tmp_path, presets_dir=presets_dir)
+    cfg = _settings(tmp_path, presets_dir=presets_dir)
     secret = resolve_gateway_secret(cfg)
     runtime = _FakeNetworkRuntime()
     runtime.identities["alice"] = ContainerNetworkIdentity(

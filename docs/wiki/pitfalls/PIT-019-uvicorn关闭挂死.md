@@ -11,9 +11,10 @@ sources:
 tags: [pitfall, troubleshooting, windows, asyncio, uvicorn, shutdown]
 code_paths:
   - gateway/tests/test_layer6_nginx_live.py
+  - gateway/tests/_live_stack.py
   - gateway/app/main.py
   - docker/gateway/Dockerfile
-updated: 2026-12-06
+updated: 2026-12-09
 ---
 
 # PIT-019：Windows 上对端 `FIN` 紧跟 `RST`，会让 uvicorn 关闭挂死
@@ -39,6 +40,7 @@ updated: 2026-12-06
 ## 修复与防复发
 - 测试里 `uvicorn.Config(..., timeout_graceful_shutdown=5)`：命中时 uvicorn 记一条 `timeout graceful shutdown exceeded`，等满 5 秒后照常走完 lifespan 关闭，测试通过。只加这一项时 12 次运行 11 次通过，其中 2 次命中该坑、耗时从 8 秒变成 13 秒 `[实测值]`；唯一失败是 [[PIT-020-假上游keep-alive竞争]]。两项都修之后 15 次运行全部通过，其中 8 次命中该坑、耗时 13~14 秒 `[实测值]`。
 - `await serve_task` 一律包 `asyncio.timeout(30)`：真机测试里的关闭等待必须有界，挂死要变成失败而不是卡住整轮。
+- 2026-12-09 起真机用例不再在宿主机上起网关：网关跑在容器里（Linux 加 `uvloop`，启动参数自带 `--timeout-graceful-shutdown`，见 `gateway/tests/_live_stack.py`），上面两条测试写法只对离线用例里直接起 uvicorn 的 `test_proxy.py`、`test_layer11_llm_proxy.py` 和 Windows 本地调试仍然适用（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。
 - Windows 本地调试加 `--timeout-graceful-shutdown 5`。
 - 生产编排：`docker/gateway/Dockerfile` 已于 2026-12-06 补 `--timeout-graceful-shutdown 10`，`deploy/docker-compose.dev.yml` 已加 `stop_grace_period: 20s`；三期的生产编排 `deploy/docker-compose.lan.yml` 须保持同样配比，并在目标 Linux 宿主机复验 `[待实测]`。
 

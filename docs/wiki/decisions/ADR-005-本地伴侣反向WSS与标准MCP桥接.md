@@ -16,7 +16,7 @@ code_paths:
   - scripts/verify_v2_contracts.py
   - gateway/tests/test_layer10_live.py
   - data/presets/default/skills/companion/SKILL.md
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # ADR-005：本地伴侣采用反向 WSS 桥接纯标准开源 MCP（只交付 Windows 与 Linux）
@@ -35,7 +35,7 @@ updated: 2026-12-08
      - **线上握手**：DSH 的 `dsh-mcp-client` 先发 `server/discover`（`_meta` 里协议版本 `2026-07-28`），网关回 `-32601` 后它退回标准 `initialize`（`protocolVersion: 2025-11-25`），再发 `notifications/initialized` 与 `tools/list`，之后的调用带 `Mcp-Session-Id`。桥接层只需实现标准 MCP 的这几步，不必实现 `server/discover` `[实测值]`；
      - **重连策略**：镜像内 `dsh-mcp-client`（MCP SDK `2.2.0`）断线后 `500 ms` 起步每次翻倍、上限 `30 s`，最多 `10` 次；舰队状态里可见 `attempt` / `maxAttempts: 10` `[实测值]`。静态行要写 `startupTimeoutMs`，否则慢端点会拖住容器启动（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）；
      - **伴侣离线**：**只在「伴侣在线时列出过工具、之后才掉线」时成立**——工具仍留在模型眼前，调用得到可读引导（`Error: 本地伴侣未连接：请先在您的电脑上启动 OpenWebHarness 伴侣并完成配对，然后重试。`，`isError: true`），本轮对话照常结束 `[实测值]`（2026-12-06 探针原型；2026-12-07 生产代码复测）。**工作空间启动时伴侣就不在线**的，DSH 一个伴侣工具都不登记，模型拿到的是 `unknown tool`；启动约 `152` 秒后 DSH 彻底放弃重连，伴侣再上线也接不上，要重启工作空间。2026-12-08 拍板先不改代码，仅以门户提示 + `xfail` 守门，见 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] `[实测值]`（2026-12-07）；
-  3. **内部端点的三个前提（第 10、11 层共用）**：① 只在 `RUNTIME_NETWORK_MODE=docker_network` 下提供——容器与网关同处一个 Docker 网络，网关才能按源 IP 认出是哪个容器；`host_port` 模式是一期裸机开发的默认值 `[实测值]`，该模式下做不到，伴侣与计量随之不可用，网关启动时要明确报出。② 容器里填的网关地址不是浏览器用的 `PUBLIC_ORIGIN`（那是 Nginx 的自签 HTTPS），要单独配置一个容器内可达的地址，如 `http://gateway:8080`。③ 网关的同源校验对不带 `Origin` 与 `Referer` 的写请求一律回 `403` `[实测值]`（`gateway/app/auth/session.py` 的 `same_origin`，中间件全局挂载），容器发出的请求恰好两个头都没有，所以内部路由必须从同源校验里豁免，安全由令牌加源 IP 校验承担；
+  3. **内部端点的三个前提（第 10、11 层共用）**：① 容器与网关同处一个 Docker 网络（`DOCKER_NETWORK`），网关才能按源 IP 认出是哪个容器。这一条原本写成「只在 `RUNTIME_NETWORK_MODE=docker_network` 下提供」，因为一期裸机开发默认的 `host_port` 模式下做不到 `[实测值]`；该模式已于 2026-12-09 删除，伴侣与计量随之常开（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。② 容器里填的网关地址不是浏览器用的 `PUBLIC_ORIGIN`（那是 Nginx 的自签 HTTPS），要单独配置一个容器内可达的地址，如 `http://gateway:8080`。③ 网关的同源校验对不带 `Origin` 与 `Referer` 的写请求一律回 `403` `[实测值]`（`gateway/app/auth/session.py` 的 `same_origin`，中间件全局挂载），容器发出的请求恰好两个头都没有，所以内部路由必须从同源校验里豁免，安全由令牌加源 IP 校验承担；
   4. **Computer-Use 后移与三期单包策略**：Windows/Linux 桌面级 Computer-Use 移至三期模块 A 单独立项；三期日常办公采用**「标准轻量单包 + 按角色能力开关」**（仅重型桌面驱动单独拆增强包），避免多包签名与升级矩阵膨胀（见 [[99-三期选装模块路由]]）。
 
 ## 3. 伴侣的权限边界与三期多租户前置闸门

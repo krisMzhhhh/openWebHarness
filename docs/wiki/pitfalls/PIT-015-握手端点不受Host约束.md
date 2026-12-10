@@ -12,7 +12,7 @@ tags: [pitfall, troubleshooting, dsh, handshake, trusted-host, security]
 code_paths:
   - gateway/app/config.py
   - gateway/app/runtime/docker_backend.py
-updated: 2026-12-06
+updated: 2026-12-09
 ---
 
 # PIT-015：握手端点 `GET /?token=` 不受 Host 白名单约束
@@ -26,7 +26,7 @@ updated: 2026-12-06
 - `--trusted-host` 保护的是**鉴权后**的路由，不保护 launch token 换 Cookie 这一步。谁能连到端口并拿到 token，谁就能换来会话。
 
 ## 修复与防复发
-- 容器端口只能绑定回环地址或只在容器网络内可达。`Settings` 已强制 `CONTAINER_HOST_BIND` 必须是回环地址，`docker_network` 模式不发布任何端口。
+- 容器端口只在容器网络内可达：网关建容器时不发布任何端口。以前 `host_port` 模式靠 `Settings` 强制 `CONTAINER_HOST_BIND` 为回环地址，该模式已于 2026-12-09 删除（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。
 - `--trusted-host` 不能当作访问控制。握手之后不带 Cookie 也放行，见 [[PIT-005-DSH握手激活后免Cookie放行]]。
 
 ## 关联笔记

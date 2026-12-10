@@ -13,7 +13,7 @@ code_paths:
   - gateway/tests/test_layer6_nginx_live.py
   - gateway/app/main.py
   - gateway/app/proxy/http_proxy.py
-updated: 2026-12-06
+updated: 2026-12-10
 ---
 
 # PIT-020：握手后立刻断开的假上游，会让下一个请求偶发 `502`
@@ -31,6 +31,7 @@ updated: 2026-12-06
 ## 修复与防复发
 - 假上游的每个响应都带 `Connection: close`（它们本来都会紧跟着关闭）。真实上游不会这样：DSH `dsh-v0.2.2-rc.5` 的握手响应头是 `connection: keep-alive`、`keep-alive: timeout=5`，80 轮「握手后立即发下一个请求」0 次失败 `[实测值]`。修后 15 次运行里再没有出现 httpx 异常 `[实测值]`。
 - 写假上游的规则：关连接就要声明 `Connection: close`，否则测到的是连接池竞争而不是网关逻辑。
+- 2026-12-09 起 `test_layer6_nginx_live.py` 的上游换成了同文件里的替身容器脚本，握手 `303` 仍带 `Connection: close`；网关跑在容器里，2026-12-10 实跑通过，`35` MiB 上传没有再出现 `502` `[实测值]`（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。
 - 产品侧（已修复）：DSH 空闲 `5` 秒后关闭连接 `[实测值]`，而 `httpx.Limits()` 默认 `keepalive_expiry` 同为 `5.0` 秒 `[实测值]`，两者刚好重合存在竞争窗口。
   - `gateway/app/main.py` 默认代理客户端的 `keepalive_expiry` 设为 `3.0` 秒（严格小于 DSH 的 5 秒）。
   - `gateway/app/proxy/http_proxy.py` 的 `_send_upstream` 在 `502` 分支补了脱敏 `WARNING` 日志（只记 `user_id`、`method` 与异常类型名，不记 URL 或异常文本）。

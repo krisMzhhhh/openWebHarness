@@ -11,6 +11,8 @@ own handshake; an idle container is put to sleep with its volume intact and
 wakes with its data; a restarted gateway adopts the containers it finds; the
 probe reaches DSH by container name on a Docker network, as production dials.
 Everything it creates is named ``l7live-*`` and removed afterwards.
+
+Parked, not deleted: see ``PARKED_IN_PROCESS`` in ``tests/_live_stack.py``.
 """
 
 from __future__ import annotations
@@ -52,12 +54,12 @@ from app.runtime.base import (
 )
 from app.runtime.docker_backend import DockerBackend
 from app.runtime.reaper import Reaper
-from tests.test_docker_backend_live import IMAGE, _exec, _is_ours
+from tests._live_stack import DSH_IMAGE as IMAGE
+from tests._live_stack import exec_in as _exec
+from tests._live_stack import is_ours as _is_ours
+from tests._live_stack import PARKED_IN_PROCESS, live_mark
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("OPENHARNESS_LIVE_DOCKER"),
-    reason="starts real containers; set OPENHARNESS_LIVE_DOCKER=1 to run",
-)
+pytestmark = [live_mark, pytest.mark.skip(reason=PARKED_IN_PROCESS)]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATEWAY_DIR = REPO_ROOT / "gateway"
@@ -309,7 +311,7 @@ def _run_prober(
         container.remove(force=True, v=True)
 
 
-# --- host_port mode: loopback + a port Docker picks -----------------------------
+# --- the reaper against real shells, assembled in this process ------------------
 
 
 async def test_the_real_probe_reads_session_list_through_the_gateway_handshake(
@@ -357,7 +359,7 @@ async def test_the_real_probe_reads_session_list_through_the_gateway_handshake(
         )
         assert unparsed.status_code == 415
         print(
-            f"\n[live] session/list probe over the published loopback port: first "
+            f"\n[live] session/list probe by container name: first "
             f"{with_handshake:.2f}s (log read + handshake + POST), cached cookie "
             f"{cached * 1000:.0f}ms; idle envelope {bare.text[:110]}"
         )
@@ -464,7 +466,7 @@ async def test_a_stopped_shell_is_removed_after_the_grace_period_and_the_volume_
         await backend.aclose()
 
 
-# --- docker_network mode (production): dial by container name -------------------
+# --- the probe from where the gateway runs: on the network, by name -------------
 
 
 async def test_the_probe_reaches_dsh_by_container_name_on_a_docker_network(
@@ -485,7 +487,7 @@ async def test_the_probe_reaches_dsh_by_container_name_on_a_docker_network(
         return True
 
     backend = DockerBackend(
-        _settings(live, runtime_network_mode="docker_network", docker_network=NETWORK),
+        _settings(live, docker_network=NETWORK),
         readiness=ready_in_network,
         secrets=lambda _name: SUBKEY,
     )
@@ -515,6 +517,6 @@ async def test_the_probe_reaches_dsh_by_container_name_on_a_docker_network(
         )
         assert code == 0, output
         assert "verdict=True" in output
-        print(f"\n[live] docker_network cold start {cold:.2f}s; in-network probe: {output.strip()}")
+        print(f"\n[live] cold start {cold:.2f}s; in-network probe: {output.strip()}")
     finally:
         await backend.aclose()

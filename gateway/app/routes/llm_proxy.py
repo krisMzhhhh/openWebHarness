@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, Response
 
 from app.audit import record_audit
 from app.auth.base import UserIdentity
+from app.config import LLM_INTERNAL_PATH
 from app.llm_proxy import (
     VALID_QUOTA_SCOPES,
     VALID_SORT_FIELDS,
@@ -75,7 +76,7 @@ def _parse_iso_datetime(raw: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-@router.api_route("/internal/llm/v1/{subpath:path}", methods=["GET", "POST"])
+@router.api_route(f"{LLM_INTERNAL_PATH}/{{subpath:path}}", methods=["GET", "POST"])
 async def internal_llm_proxy(request: Request, subpath: str) -> Response:
     proxy = _llm_proxy(request)
     if proxy is None:
@@ -256,7 +257,7 @@ async def admin_llm_usage(
     )
     return JSONResponse(
         {
-            "enabled": proxy.enabled,
+            "metering_enabled": proxy.metering_enabled,
             "active_streams": proxy.active_streams,
             "summary": {
                 "request_count": result.summary.request_count,
