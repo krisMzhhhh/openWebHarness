@@ -11,13 +11,15 @@ OpenWebHarness 在受信内网中为每位员工提供独立的原生 DSH 工作
    docker build -f docker/dsh/Dockerfile -t openharness-dsh:dsh-v0.2.2-rc.5 .
    ```
 
-2. 复制 [Compose 环境变量模板](./deploy/.env.dev.example) 为 `deploy/.env`。这是整个项目唯一的配置文件，网关的设置和编排的设置都写在这里；模板里注释掉的行是各项默认值，取消注释即可修改。首次启动前填写宿主机 `data` 的绝对路径、首启管理员凭据和受限模型子 Key。默认预设的模型地址在 [preset.yaml](./data/presets/default/preset.yaml) 中配置。`PUBLIC_ORIGIN` 的端口须匹配对外 HTTPS 端口，域名或 IP 须包含在证书 SAN 中。
+2. 复制 [Compose 环境变量模板](./deploy/.env.dev.example) 为 `deploy/.env`。网关和编排的设置都写在这里。首次启动前填写宿主机 `data` 的绝对路径、`BOOTSTRAP_ADMIN_ID_NUMBER`、`BOOTSTRAP_ADMIN_PASSWORD` 和受限模型子 Key。默认预设的模型地址在 [preset.yaml](./data/presets/default/preset.yaml) 中配置。`PUBLIC_ORIGIN` 的端口须匹配对外 HTTPS 端口，域名或 IP 须包含在证书 SAN 中。
 
 3. 启动开发栈，浏览器打开 `PUBLIC_ORIGIN`（默认 `https://localhost:8443`）。
 
    ```bash
    docker compose --env-file deploy/.env -f deploy/docker-compose.dev.yml -f deploy/docker-compose.source.yml up -d
    ```
+
+首次用身份证号和密码登录管理员账号后，可从本机 `deploy/.env` 清掉两个首启值。之后修改 `.env` 时，用上面的命令加 `--force-recreate gateway nginx` 应用新变量。账号数据与密钥文件的关系见[安全边界](./docs/wiki/contracts/安全边界与个人卷红线.md#5-会话安全日志脱敏与审计留存)。
 
 运行离线测试可在根目录用 `uv sync --package openharness-gateway --extra dev` 安装测试依赖，然后在 `gateway/` 下执行 `uv run pytest`，在 `companion/` 下执行 `npm test`。伴侣的配置和打包见[本地伴侣指南](./companion/README.md)。
 

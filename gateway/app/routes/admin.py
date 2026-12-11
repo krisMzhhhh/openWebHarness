@@ -26,7 +26,7 @@ from typing import Any
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from app.auth.base import UserAdminProvider, UserInfo, UsernameTakenError
+from app.auth.base import UserAdminProvider, UserInfo, IdentityNumberTakenError
 from app.audit import AUDIT_ACTION_MAX, AUDIT_PAGE_MAX, AUDIT_TARGET_MAX, AuditStore, record_audit
 from app.presets.manager import PresetManager
 from app.presets.schemas import RolePreset
@@ -75,7 +75,7 @@ def _iso(value: datetime | None) -> str | None:
 def _user_payload(info: UserInfo) -> dict[str, object]:
     return {
         "user_id": info.user_id,
-        "username": info.username,
+        "id_number_masked": info.id_number_masked,
         "role": info.role,
         "is_admin": info.is_admin,
         "is_disabled": info.is_disabled,
@@ -330,16 +330,17 @@ async def create_user(request: Request) -> Response:
     if isinstance(payload, Response):
         return payload
 
-    username = payload.get("username")
+    id_number = payload.get("id_number")
     password = payload.get("password")
     role = payload.get("role")
     is_admin = payload.get("is_admin", False)
-    if not all(isinstance(value, str) for value in (username, password, role)):
+    if not all(isinstance(value, str) for value in (id_number, password, role)):
         return json_error(400, "invalid request")
     if not isinstance(is_admin, bool):
         return json_error(400, "invalid request")
-    # The profile is optional here; a value has to be a string (blank means "not set").
-    profile = {name: payload[name] for name in _PROFILE_FIELDS if name in payload}
+    if "password_confirm" in payload and payload["password_confirm"] != password:
+        return json_error(400, "两次输入的密码不一致。")
+    profile = {name: payload.get(name) for name in _PROFILE_FIELDS}
     if not all(isinstance(value, str) for value in profile.values()):
         return json_error(400, "invalid request")
     if role not in {preset.name for preset in await _assignable_roles(request.app)}:
@@ -347,17 +348,17 @@ async def create_user(request: Request) -> Response:
 
     try:
         identity = await admin_api.create_user(
-            username=username, password=password, role=role, is_admin=is_admin, **profile
+            id_number=id_number, password=password, role=role, is_admin=is_admin, **profile
         )
-    except UsernameTakenError:
-        return json_error(409, "username already exists")
-    except ValueError:
-        return json_error(400, "invalid request")
+    except IdentityNumberTakenError:
+        return json_error(409, "该身份证号已注册。")
+    except ValueError as exc:
+        return json_error(400, str(exc))
     await record_audit(
         _audit_store(request.app),
         actor=admin.user_id,
         action="admin.user_create",
-        target=identity.username,
+        target=identity.user_id,
         detail=f"role={identity.role} is_admin={str(identity.is_admin).lower()}",
     )
     # Read the row back: it carries the profile as stored (trimmed) and its own timestamps.
@@ -410,7 +411,7 @@ async def update_user(user_id: str, request: Request) -> Response:
         _audit_store(request.app),
         actor=admin.user_id,
         action="admin.user_update",
-        target=info.username,
+        target=info.user_id,
         detail="fields=" + ",".join(sorted(changes)),
     )
     if "password" in changes or changes.get("is_disabled") is True:

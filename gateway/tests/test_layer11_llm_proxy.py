@@ -136,6 +136,11 @@ class _FakeImage:
         self.id = image_id
 
 
+class _FakeNetwork:
+    def __init__(self, network_id: str) -> None:
+        self.id = network_id
+
+
 class _FakeContainer:
     def __init__(
         self,
@@ -163,13 +168,18 @@ class _FakeContainer:
         self.attrs["State"] = {"Status": "running", "Running": True, "ExitCode": 0}
         net = self.kwargs.get("network") or "openharness"
         self.attrs["NetworkSettings"] = {
-            "Networks": {net: {"IPAddress": self.ip_address}},
+            "Networks": {net: {"IPAddress": self.ip_address, "NetworkID": self.engine.network_id}},
             "Ports": {},
         }
 
     def stop(self, *, timeout: int = 10) -> None:
         self.attrs["State"] = {"Status": "exited", "Running": False, "ExitCode": 0}
-        self.attrs["NetworkSettings"] = {"Networks": {}, "Ports": {}}
+        # Like the daemon: the address goes back, the network stays.
+        networks = {
+            name: {"IPAddress": "", "NetworkID": entry["NetworkID"]}
+            for name, entry in self.attrs["NetworkSettings"]["Networks"].items()
+        }
+        self.attrs["NetworkSettings"] = {"Networks": networks, "Ports": {}}
 
     def remove(self, *, v: bool = False, force: bool = False) -> None:
         self.engine.containers_store.pop(self.name, None)
@@ -223,11 +233,20 @@ class _FakeImages:
         return _FakeImage(self._engine.image_id)
 
 
+class _FakeNetworks:
+    def __init__(self, engine: _FakeNetworkEngine) -> None:
+        self._engine = engine
+
+    def get(self, name: str) -> _FakeNetwork:
+        return _FakeNetwork(self._engine.network_id)
+
+
 class _FakeClient:
     def __init__(self, engine: _FakeNetworkEngine) -> None:
         self.containers = _FakeContainers(engine)
         self.volumes = _FakeVolumes(engine)
         self.images = _FakeImages(engine)
+        self.networks = _FakeNetworks(engine)
 
     def close(self) -> None:
         return None
@@ -236,6 +255,7 @@ class _FakeClient:
 class _FakeNetworkEngine:
     def __init__(self) -> None:
         self.image_id = "sha256:layer11-dsh"
+        self.network_id = "net-1"
         self.containers_store: dict[str, _FakeContainer] = {}
         self.volumes_store: dict[str, _FakeVolume] = {}
         self._seq = 0
@@ -370,7 +390,7 @@ async def _login_client(app: Any, username: str) -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="https://portal.local") as client:
         resp = await client.post(
             "/login",
-            json={"username": username, "password": "secret"},
+            json={"id_number": username, "password": "secret"},
             headers=ORIGIN,
         )
         assert resp.status_code == 200

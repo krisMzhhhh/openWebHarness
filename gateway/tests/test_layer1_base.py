@@ -59,7 +59,7 @@ class _HungPing:
 def _clear_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_settings_cache()
     # Layer-2 settings must not leak from a developer shell into layer-1 apps.
-    for name in ("PASSWORD_HASHER", "BOOTSTRAP_ADMIN_USERNAME", "BOOTSTRAP_ADMIN_PASSWORD"):
+    for name in ("PASSWORD_HASHER", "BOOTSTRAP_ADMIN_ID_NUMBER", "BOOTSTRAP_ADMIN_PASSWORD"):
         monkeypatch.delenv(name, raising=False)
     yield
     clear_settings_cache()
@@ -319,8 +319,9 @@ async def test_database_creates_control_plane_tables_and_wal(tmp_path: Path) -> 
         await session.flush()
         session.add(
             User(
-                user_id="alice",
-                username="alice",
+                id="alice",
+                id_number_encrypted=b"fixture",
+                id_number_lookup="fixture",
                 password_hash="scrypt$test",
                 role_id=role.id,
                 is_admin=False,

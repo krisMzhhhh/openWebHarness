@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -45,12 +46,9 @@ class User(Base):
     """Local account row consumed only by AuthProvider implementations."""
 
     __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("username", name="uq_users_username"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    # DNS-1123 label used in /u/<user>/ paths and container/volume names.
-    user_id: Mapped[str] = mapped_column(String(59), unique=True, nullable=False, index=True)
-    username: Mapped[str] = mapped_column(String(64), nullable=False)
+    id: Mapped[str] = mapped_column(String(59), primary_key=True)
+    id_number_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    id_number_lookup: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role_id: Mapped[int] = mapped_column(ForeignKey("roles.id"), nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

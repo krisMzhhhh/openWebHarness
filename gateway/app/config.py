@@ -221,7 +221,7 @@ class Settings(BaseSettings):
     # --- auth (layer 2) ---
     # argon2id preferred after the offline-wheel check; scrypt stays available.
     password_hasher: Literal["argon2id", "scrypt"] = Field(default="argon2id")
-    bootstrap_admin_username: str | None = Field(default=None)
+    bootstrap_admin_id_number: str | None = Field(default=None)
     bootstrap_admin_password: str | None = Field(default=None)
 
     # --- self-service sign-up (layer 12) ---
@@ -240,7 +240,7 @@ class Settings(BaseSettings):
         ),
     )
     registration_requires_approval: bool = Field(
-        default=False,  # [规划配置值]
+        default=True,  # [规划配置值]
         description=(
             "On, an account created at /register cannot log in until an administrator "
             "enables it in the console"
@@ -248,7 +248,7 @@ class Settings(BaseSettings):
     )
 
     @field_validator(
-        "bootstrap_admin_username",
+        "bootstrap_admin_id_number",
         "bootstrap_admin_password",
         "host_data_dir",
         "gateway_secret",

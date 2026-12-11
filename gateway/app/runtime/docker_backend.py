@@ -9,7 +9,7 @@ when the awaiting request was cancelled meanwhile.
 Lifecycle of one user's container, all under that user's lock:
 - absent -> ensure the personal volume -> create -> start
 - ``created`` / ``exited`` -> start (recreated first if the image or role
-  moved on, or the shell is ``dead``)
+  moved on, the shell is ``dead``, or its network was replaced)
 - ``running`` -> reuse
 then poll ``GET /favicon.svg`` until DSH answers. No code path deletes a
 volume, and nothing is touched unless it is named ``dsh-user-<user_id>`` and
@@ -519,8 +519,9 @@ class DockerBackend(RuntimeBackend):
                         raise BackendError(
                             f"container {name} is in state {state!r}; leaving it alone"
                         )
-                    # A dead shell, or one pinning an old image, role, or preset hash,
-                    # is replaced; the volume stays.
+                    # A dead shell, or one pinning an old image, role, or preset
+                    # hash, or still on a network that was replaced, is rebuilt;
+                    # the volume stays.
                     replace = state == "dead" or await self._is_stale(attrs, role, spec)
                 await self._reserve_capacity(exclude_user_id=user_id)
                 if replace:
@@ -699,7 +700,8 @@ class DockerBackend(RuntimeBackend):
     async def _is_stale(
         self, attrs: dict[str, Any], role: str, spec: ContainerLaunchSpec
     ) -> bool:
-        """True when the stopped shell would not run the current image, role, and preset."""
+        """True when the stopped shell must be rebuilt rather than started: it pins
+        another image, role, or preset, or sits on a network that is gone."""
         labels = _labels_of(attrs)
         pinned_image = (attrs.get("Config") or {}).get("Image")
         if labels.get(ROLE_LABEL) != role or pinned_image != spec.image:
@@ -709,7 +711,15 @@ class DockerBackend(RuntimeBackend):
         # Same tag, new content: the shell still pins the image id it was
         # created from, so compare ids rather than references.
         current = await self._docker(lambda client: client.images.get(spec.image).id)
-        return current != attrs.get("Image")
+        if current != attrs.get("Image"):
+            return True
+        # Bringing the stack down and up builds the network again under a new
+        # id, and the daemon refuses to start a shell that keeps the old one,
+        # so the network is compared by id, never by name.
+        network = self._settings.docker_network
+        attached = (_networks_of(attrs).get(network) or {}).get("NetworkID")
+        network_id = await self._docker(lambda client: client.networks.get(network).id)
+        return attached != network_id
 
     async def _reserve_capacity(self, *, exclude_user_id: str) -> None:
         managed = await self.list_managed()

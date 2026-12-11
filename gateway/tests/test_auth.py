@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+
+from tests._identity_fixtures import account_fields, id_number_for
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -22,9 +24,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from app.auth.base import (
     AuthProvider,
     UserIdentity,
-    disambiguate_user_id,
     is_dns1123_label,
-    sanitize_user_id,
 )
 from app.auth.session import same_origin
 from app.auth.external_sso import ExternalSSOAuth
@@ -79,11 +79,11 @@ class SlowVerify:
 class FakeAuth(AuthProvider):
     def __init__(self) -> None:
         self.calls = 0
-        self.identity = UserIdentity("alice", "alice", "default", False)
+        self.identity = UserIdentity("alice", "**************" + id_number_for("alice")[-4:], "default", False)
 
     async def authenticate(self, username: str, password: str) -> UserIdentity | None:
         self.calls += 1
-        if username == "alice" and password == PASSWORD:
+        if username == id_number_for("alice") and password == PASSWORD:
             return self.identity
         return None
 
@@ -113,19 +113,6 @@ def _token_nbytes(token: str) -> int:
 
 
 # --- pure helpers -------------------------------------------------------------
-
-
-def test_sanitize_user_id_is_a_dns1123_label() -> None:
-    assert sanitize_user_id("Alice") == "alice"
-    assert sanitize_user_id("Alice.Smith") == "alice-smith"
-    assert sanitize_user_id("-admin-") == "admin"
-    chinese = sanitize_user_id("张三")
-    assert chinese.startswith("u-")
-    assert is_dns1123_label(chinese)
-    long = sanitize_user_id("a" * 200)
-    assert len(long) <= 59
-    assert is_dns1123_label(long)
-    assert disambiguate_user_id("alice", 2) == "alice-2"
 
 
 def test_same_origin_compares_host_and_fails_closed() -> None:
@@ -173,14 +160,17 @@ def test_scrypt_and_argon2_roundtrip() -> None:
 # --- LocalDBAuth ---------------------------------------------------------------
 
 
+pytestmark = pytest.mark.usefixtures("named_test_accounts")
+
+
 async def test_password_work_runs_outside_the_event_loop(tmp_path: Path) -> None:
     database = _database(tmp_path)
     await database.create_all()
     hasher = RecordingHasher()
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=hasher)
     try:
-        await auth.create_user(username="alice", password=PASSWORD, role="default")
-        assert await auth.authenticate("alice", "wrong-password") is None
+        await auth.create_user(**account_fields("alice"), password=PASSWORD, role="default")
+        assert await auth.authenticate(id_number_for("alice"), "wrong-password") is None
         assert hasher.threads
         assert threading.get_ident() not in hasher.threads
     finally:
@@ -195,9 +185,9 @@ async def test_login_failures_are_indistinguishable_and_keep_the_password_out_of
     hasher = RecordingHasher()
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=hasher)
     try:
-        await auth.create_user(username="alice", password=PASSWORD, role="default")
-        missing = await auth.authenticate("nobody", "wrong-password")
-        wrong = await auth.authenticate("alice", "wrong-password")
+        await auth.create_user(**account_fields("alice"), password=PASSWORD, role="default")
+        missing = await auth.authenticate(id_number_for("nobody"), "wrong-password")
+        wrong = await auth.authenticate(id_number_for("alice"), "wrong-password")
         assert missing is None and wrong is None
         # dummy hash + account hash during create; each failure verifies once.
         assert hasher.verifies == 2
@@ -217,15 +207,13 @@ async def test_successful_login_records_audit_without_the_password(tmp_path: Pat
     await database.create_all()
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=RecordingHasher())
     try:
-        created = await auth.create_user(username="Alice", password=PASSWORD, role="dev")
+        created = await auth.create_user(**account_fields("alice"), password=PASSWORD, role="dev")
         assert created.user_id == "alice"
-        identity = await auth.authenticate("Alice", PASSWORD)
-        assert identity == UserIdentity("alice", "Alice", "dev", False)
-        again = await auth.create_user(username="alice", password=PASSWORD, role="dev")
-        assert again.user_id == "alice-2"
+        identity = await auth.authenticate(id_number_for("alice"), PASSWORD)
+        assert identity == created
         async with database.session_factory() as session:
             row = await session.scalar(select(AuditLog).where(AuditLog.action == "auth.login"))
-            user = await session.scalar(select(User).where(User.user_id == "alice"))
+            user = await session.scalar(select(User).where(User.id == "alice"))
         assert row is not None and row.detail is None and PASSWORD not in (row.target or "")
         assert user is not None and user.last_login_at is not None
     finally:
@@ -238,24 +226,24 @@ async def test_disabled_user_cannot_log_in_and_loses_an_existing_session(tmp_pat
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=RecordingHasher())
     try:
         await auth.create_user(
-            username="alice",
+            **account_fields("alice"),
             password=PASSWORD,
             role="default",
             is_disabled=True,
         )
-        disabled = await auth.authenticate("alice", PASSWORD)
-        wrong = await auth.authenticate("alice", "wrong-password")
+        disabled = await auth.authenticate(id_number_for("alice"), PASSWORD)
+        wrong = await auth.authenticate(id_number_for("alice"), "wrong-password")
         assert disabled is None and wrong is None
 
-        bob = await auth.create_user(username="bob", password=PASSWORD, role="default")
-        assert await auth.authenticate("bob", PASSWORD) == bob
+        bob = await auth.create_user(**account_fields("bob"), password=PASSWORD, role="default")
+        assert await auth.authenticate(id_number_for("bob"), PASSWORD) == bob
         async with database.session_factory() as session:
-            row = await session.scalar(select(User).where(User.user_id == bob.user_id))
+            row = await session.scalar(select(User).where(User.id == bob.user_id))
             assert row is not None
             row.is_disabled = True
             await session.commit()
         assert await auth.get_identity(bob.user_id) is None
-        assert await auth.authenticate("bob", PASSWORD) is None
+        assert await auth.authenticate(id_number_for("bob"), PASSWORD) is None
 
         async with database.session_factory() as session:
             actions = (await session.scalars(select(AuditLog.action))).all()
@@ -270,7 +258,7 @@ async def test_disabled_login_returns_the_same_401_as_a_wrong_password(tmp_path:
     await database.create_all()
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=RecordingHasher())
     await auth.create_user(
-        username="alice",
+        **account_fields("alice"),
         password=PASSWORD,
         role="default",
         is_disabled=True,
@@ -282,12 +270,12 @@ async def test_disabled_login_returns_the_same_401_as_a_wrong_password(tmp_path:
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 disabled = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
                 wrong = await client.post(
                     "/login",
-                    json={"username": "alice", "password": "wrong-password"},
+                    json={"id_number": id_number_for("alice"), "password": "wrong-password"},
                     headers=ORIGIN,
                 )
                 assert disabled.status_code == wrong.status_code == 401
@@ -302,7 +290,7 @@ async def test_bootstrap_admin_runs_once(tmp_path: Path) -> None:
     await database.create_all()
     settings = _settings(
         tmp_path,
-        bootstrap_admin_username="admin",
+        bootstrap_admin_id_number=id_number_for("admin"),
         bootstrap_admin_password=PASSWORD,
     )
     auth = LocalDBAuth(database, settings, hasher=RecordingHasher())
@@ -311,7 +299,7 @@ async def test_bootstrap_admin_runs_once(tmp_path: Path) -> None:
         second = await auth.bootstrap_admin()
         assert first is not None and first.is_admin and first.role == "admin"
         assert second is None
-        assert await auth.authenticate("admin", PASSWORD) is not None
+        assert await auth.authenticate(id_number_for("admin"), PASSWORD) is not None
         async with database.session_factory() as session:
             count = await session.scalar(select(func.count()).select_from(User))
         assert count == 1
@@ -340,7 +328,7 @@ async def test_login_replaces_the_previous_session(tmp_path: Path) -> None:
     database = _database(tmp_path)
     await database.create_all()
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=RecordingHasher())
-    await auth.create_user(username="alice", password=PASSWORD, role="default")
+    await auth.create_user(**account_fields("alice"), password=PASSWORD, role="default")
     sessions = SessionStore(timedelta(days=7))
     app = _app(tmp_path, database, auth, sessions)
     transport = ASGITransport(app=app)
@@ -349,12 +337,12 @@ async def test_login_replaces_the_previous_session(tmp_path: Path) -> None:
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 first = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
                 second = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
         first_token = first.cookies["openharness_session"]
@@ -393,8 +381,8 @@ async def test_password_checks_share_a_concurrency_limit(tmp_path: Path) -> None
     try:
         await auth.warmup()
         await asyncio.gather(
-            auth.authenticate("nobody", PASSWORD),
-            auth.authenticate("nobody", "other-password"),
+            auth.authenticate(id_number_for("nobody"), PASSWORD),
+            auth.authenticate(id_number_for("nobody"), "other-password"),
         )
         assert gate.max_seen == 1
     finally:
@@ -405,7 +393,7 @@ async def test_login_logout_and_uniform_401(tmp_path: Path) -> None:
     database = _database(tmp_path)
     await database.create_all()
     auth = LocalDBAuth(database, _settings(tmp_path), hasher=RecordingHasher())
-    await auth.create_user(username="alice", password=PASSWORD, role="default")
+    await auth.create_user(**account_fields("alice"), password=PASSWORD, role="default")
     app = _app(tmp_path, database, auth)
     transport = ASGITransport(app=app)
     try:
@@ -413,12 +401,12 @@ async def test_login_logout_and_uniform_401(tmp_path: Path) -> None:
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 missing = await client.post(
                     "/login",
-                    json={"username": "nobody", "password": "wrong-password"},
+                    json={"id_number": id_number_for("nobody"), "password": "wrong-password"},
                     headers=ORIGIN,
                 )
                 wrong = await client.post(
                     "/login",
-                    json={"username": "alice", "password": "wrong-password"},
+                    json={"id_number": id_number_for("alice"), "password": "wrong-password"},
                     headers=ORIGIN,
                 )
                 assert missing.status_code == wrong.status_code == 401
@@ -432,7 +420,7 @@ async def test_login_logout_and_uniform_401(tmp_path: Path) -> None:
 
                 ok = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
                 assert ok.status_code == 200
@@ -468,7 +456,7 @@ async def test_cross_site_writes_are_403_before_authentication(tmp_path: Path) -
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 cross = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers={"origin": "http://evil.example"},
                 )
                 assert cross.status_code == 403
@@ -477,7 +465,7 @@ async def test_cross_site_writes_are_403_before_authentication(tmp_path: Path) -
 
                 missing_headers = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                 )
                 assert missing_headers.status_code == 403
                 assert fake.calls == 0
@@ -485,7 +473,7 @@ async def test_cross_site_writes_are_403_before_authentication(tmp_path: Path) -
                 for origin in ("http://testserver:99999", "http://testserver:abc"):
                     malformed = await client.post(
                         "/login",
-                        json={"username": "alice", "password": PASSWORD},
+                        json={"id_number": id_number_for("alice"), "password": PASSWORD},
                         headers={"origin": origin},
                     )
                     assert malformed.status_code == 403
@@ -493,7 +481,7 @@ async def test_cross_site_writes_are_403_before_authentication(tmp_path: Path) -
 
                 via_referer = await client.post(
                     "/login",
-                    json={"username": "alice", "password": "nope"},
+                    json={"id_number": id_number_for("alice"), "password": "nope"},
                     headers={"referer": "http://testserver/login"},
                 )
                 assert via_referer.status_code == 401
@@ -514,7 +502,7 @@ async def test_login_hash_does_not_block_the_event_loop(tmp_path: Path) -> None:
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 login_task = client.post(
                     "/login",
-                    json={"username": "nobody", "password": PASSWORD},
+                    json={"id_number": id_number_for("nobody"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
 
@@ -542,7 +530,7 @@ async def test_secure_cookie_uses_the_host_prefix(tmp_path: Path) -> None:
         _settings(tmp_path, cookie_secure=True, allow_insecure_cookies=False),
         hasher=RecordingHasher(),
     )
-    await auth.create_user(username="alice", password=PASSWORD, role="default")
+    await auth.create_user(**account_fields("alice"), password=PASSWORD, role="default")
     app = create_app(
         _settings(tmp_path, cookie_secure=True, allow_insecure_cookies=False),
         database=database,
@@ -555,7 +543,7 @@ async def test_secure_cookie_uses_the_host_prefix(tmp_path: Path) -> None:
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 ok = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
         header = ok.headers["set-cookie"]
@@ -580,13 +568,13 @@ async def test_fake_provider_serves_login_without_touching_the_user_table(tmp_pa
             async with AsyncClient(transport=transport, base_url="http://testserver") as client:
                 ok = await client.post(
                     "/login",
-                    json={"username": "alice", "password": PASSWORD},
+                    json={"id_number": id_number_for("alice"), "password": PASSWORD},
                     headers=ORIGIN,
                 )
                 assert ok.status_code == 200
                 assert ok.json() == {
                     "user_id": "alice",
-                    "username": "alice",
+                    "id_number_masked": "**************" + id_number_for("alice")[-4:],
                     "role": "default",
                     "is_admin": False,
                 }
@@ -604,7 +592,7 @@ def test_cross_site_websocket_is_403_and_same_origin_echoes(tmp_path: Path) -> N
     with TestClient(app) as client:
         login = client.post(
             "/login",
-            json={"username": "alice", "password": PASSWORD},
+            json={"id_number": id_number_for("alice"), "password": PASSWORD},
             headers={"origin": "http://testserver"},
         )
         assert login.status_code == 200

@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 import pytest
+
+from tests._identity_fixtures import account_fields, id_number_for
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -262,8 +264,8 @@ class AdminWithoutAccounts(AuthProvider):
     def __init__(self) -> None:
         self.user = UserIdentity("admin", "admin", "default", True)
 
-    async def authenticate(self, username: str, password: str) -> UserIdentity | None:
-        return self.user if username == "admin" else None
+    async def authenticate(self, id_number: str, password: str) -> UserIdentity | None:
+        return self.user if id_number == id_number_for("admin") else None
 
     async def get_identity(self, user_id: str) -> UserIdentity | None:
         return self.user if user_id == "admin" else None
@@ -399,6 +401,7 @@ class AdminApp:
 
 
 Apps = Callable[..., AdminApp]
+pytestmark = pytest.mark.usefixtures("named_test_accounts")
 
 
 @pytest.fixture
@@ -422,7 +425,7 @@ async def apps(tmp_path: Path, database: Database) -> AsyncIterator[Apps]:
         probe = SessionProbe(FakeCookies(), timeout=probe_timeout, client=client)
         values: dict[str, Any] = {
             "presets_dir": two_role_presets(tmp_path),
-            "bootstrap_admin_username": "admin",
+            "bootstrap_admin_id_number": id_number_for("admin"),
             "bootstrap_admin_password": ADMIN_PASSWORD,
         }
         values.update(overrides)
@@ -455,7 +458,7 @@ async def running(app: FastAPI) -> AsyncIterator[AsyncClient]:
 
 async def try_login(client: AsyncClient, username: str, password: str) -> int:
     response = await client.post(
-        "/login", json={"username": username, "password": password}, headers=ORIGIN
+        "/login", json={"id_number": id_number_for(username), "password": password}, headers=ORIGIN
     )
     return response.status_code
 
@@ -469,7 +472,7 @@ async def create(
 ) -> httpx.Response:
     return await client.post(
         "/api/admin/users",
-        json={"username": username, "password": password, "role": role},
+        json={**account_fields(username), "password": password, "role": role},
         headers=ORIGIN,
     )
 
@@ -1394,7 +1397,7 @@ async def test_the_console_and_its_apis_are_for_admins_only(apps: Apps) -> None:
         assert page.status_code == 200
         assert page.headers["cache-control"] == "no-store"
         assert "管理后台" in page.text
-        assert "<strong>admin</strong>" in page.text
+        assert "<strong>管理员</strong>" in page.text
         assert "<!--username-->" not in page.text
         # Nothing from the API is ever parsed as HTML, by the page or by its script.
         script = (GATEWAY_DIR / "app" / "static" / "admin.js").read_text(encoding="utf-8")
@@ -1523,7 +1526,7 @@ async def test_an_admin_creates_a_user_and_the_change_is_audited(apps: Apps) -> 
         assert response.status_code == 201
         user = response.json()["user"]
         assert user["user_id"] == "bob"
-        assert user["username"] == "bob"
+        assert user["id_number_masked"] == "**************" + id_number_for("bob")[-4:]
         assert user["role"] == "default"
         assert user["is_admin"] is False
         assert user["is_disabled"] is False
@@ -1543,7 +1546,7 @@ async def test_an_admin_creates_a_user_and_the_change_is_audited(apps: Apps) -> 
 
         # The listing shows accounts, never hashes. Newest first: bob was created after admin.
         listed = (await client.get("/api/admin/users")).json()["users"]
-        assert [item["username"] for item in listed] == ["bob", "admin"]
+        assert [item["user_id"] for item in listed] == ["bob", "admin"]
         assert "password" not in json.dumps(listed)
 
         # And the account really works.
@@ -1567,11 +1570,11 @@ async def test_create_user_rejects_bad_input_without_echoing_a_password(apps: Ap
         bodies = [
             [],
             "string",
-            {"username": "dave"},
-            {"username": "dave", "password": 1234, "role": "default"},
-            {"username": "dave", "password": secret, "role": "default", "is_admin": "yes"},
-            {"username": "", "password": secret, "role": "default"},
-            {"username": "dave", "password": "", "role": "default"},
+            {"id_number": "dave"},
+            {**account_fields("dave"), "password": 1234, "role": "default"},
+            {**account_fields("dave"), "password": secret, "role": "default", "is_admin": "yes"},
+            {**account_fields("dave"), "id_number": "", "password": secret, "role": "default"},
+            {**account_fields("dave"), "password": "", "role": "default"},
         ]
         for body in bodies:
             response = await client.post("/api/admin/users", json=body, headers=ORIGIN)
@@ -1583,7 +1586,7 @@ async def test_create_user_rejects_bad_input_without_echoing_a_password(apps: Ap
         assert oversized.status_code == 400
         # Nothing half-made survives the rejections.
         listed = (await client.get("/api/admin/users")).json()["users"]
-        assert [item["username"] for item in listed] == ["bob", "admin"]
+        assert [item["user_id"] for item in listed] == ["bob", "admin"]
 
 
 async def test_an_admin_updates_a_user_and_only_field_names_reach_the_audit(
@@ -1651,7 +1654,7 @@ async def test_update_user_rejects_bad_input(apps: Apps) -> None:
         )
         assert raw.status_code == 400
         # bob is untouched by all of it.
-        bob = [item for item in (await client.get("/api/admin/users")).json()["users"] if item["username"] == "bob"]
+        bob = [item for item in (await client.get("/api/admin/users")).json()["users"] if item["user_id"] == "bob"]
         assert (bob[0]["role"], bob[0]["is_admin"], bob[0]["is_disabled"]) == ("default", False, False)
 
 
@@ -1765,7 +1768,7 @@ async def test_account_endpoints_need_a_provider_that_manages_accounts(apps: App
         assert (await client.get("/api/admin/users")).status_code == 404
         posted = await client.post(
             "/api/admin/users",
-            json={"username": "x", "password": "y", "role": "default"},
+            json={"id_number": "x", "password": "y", "role": "default"},
             headers=ORIGIN,
         )
         assert posted.status_code == 404

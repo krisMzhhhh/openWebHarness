@@ -15,7 +15,6 @@ import asyncio
 import html
 import json
 import logging
-import re
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, FastAPI, Request
@@ -25,9 +24,7 @@ from starlette.requests import HTTPConnection
 from app.auth.base import (
     SelfRegistrationProvider,
     UserIdentity,
-    UsernameTakenError,
-    id_number_check_digit_ok,
-    normalize_id_number,
+    IdentityNumberTakenError,
 )
 from app.auth.session import attach_session_cookie, clear_session_cookie
 from app.config import Settings
@@ -37,14 +34,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["auth"])
 
-_ERROR_HTML = '<p class="error">用户名或密码不正确</p>'
+_ERROR_HTML = '<p class="error">身份证号或密码不正确</p>'
 _INVALID = {"detail": "invalid credentials"}
 _UNAUTHENTICATED = {"detail": "unauthenticated"}
 _NO_STORE = {"cache-control": "no-store"}
 _MAX_BODY_BYTES = 8192
-_PASSWORD_MIN = 8  # [规划配置值] for a password an employee chooses for themselves
-_PHONE = re.compile(r"^1[0-9]{10}$")
-
 _REGISTER_LINK = '<a class="btn" href="/register">注册</a>'
 # What the login page says after a redirect from /register, by the ``registered`` query value.
 _REGISTERED = {
@@ -53,12 +47,6 @@ _REGISTERED = {
 }
 # Sign-up refusals, one constant each.
 _REGISTER_CLOSED = "管理员暂未开放自助注册，请联系管理员开通账号。"
-_REGISTER_BAD_ID = "身份证号应为 18 位，最后一位是数字或 X。"
-_REGISTER_WRONG_ID = "身份证号不正确，请核对后重新输入。"
-_REGISTER_NO_NAME = "请填写姓名。"
-_REGISTER_NO_DEPARTMENT = "请填写部门。"
-_REGISTER_BAD_PHONE = "手机号应为 1 开头的 11 位数字。"
-_REGISTER_BAD_PASSWORD = "密码至少 8 位。"
 _REGISTER_PASSWORD_MISMATCH = "两次输入的密码不一致。"
 _REGISTER_TAKEN = "该身份证号已注册，请直接登录；忘记密码请联系管理员。"
 _REGISTER_UNAVAILABLE = "注册暂不可用，请稍后再试或联系管理员。"
@@ -66,11 +54,11 @@ _REGISTER_INVALID = "invalid request"
 _SIGNUP_FIELDS = ("id_number", "full_name", "department", "phone", "password")
 # What the sign-up page puts back after a refusal, so one wrong field does not cost
 # the whole form. The passwords are never among them.
-_ECHOED_FIELDS = ("id_number", "full_name", "department", "phone")
+_ECHOED_FIELDS = ("full_name", "department", "phone")
 
 
 def _page(*, failed: bool, register: str = "", notice: str = "") -> str:
-    # The snippets are constants. The submitted username is never interpolated.
+    # The snippets are constants. The submitted ID number is never interpolated.
     return (
         template("login.html")
         .replace("<!--error-->", _ERROR_HTML if failed else "")
@@ -85,7 +73,7 @@ def _register_page(
     """The sign-up page.
 
     ``error`` is one of this module's constants. ``typed`` is the form as the visitor
-    filled it: its four ordinary fields go back into their boxes, escaped, so a
+    filled it: its non-credential fields go back into their boxes, escaped, so a
     refusal does not empty the form. A closed sign-up shows no form.
     """
     snippet = f'<p class="error">{html.escape(error)}</p>' if error else ""
@@ -110,13 +98,13 @@ def _unauthorized(*, as_json: bool) -> Response:
     return HTMLResponse(_page(failed=True), status_code=401, headers=_NO_STORE)
 
 
-def _signup(request: Request) -> SelfRegistrationProvider | None:
+async def _signup(request: Request) -> SelfRegistrationProvider | None:
     """Sign-up while it is open: the switch is on and the auth provider can create accounts."""
     settings: Settings = request.app.state.settings
     auth = getattr(request.app.state, "auth", None)
     if not settings.registration_enabled or not isinstance(auth, SelfRegistrationProvider):
         return None
-    return auth
+    return auth if await auth.registration_ready() else None
 
 
 async def _role_loads(app: FastAPI, role: str) -> bool:
@@ -134,7 +122,7 @@ async def _role_loads(app: FastAPI, role: str) -> bool:
 def _identity_payload(identity: UserIdentity) -> dict[str, object]:
     return {
         "user_id": identity.user_id,
-        "username": identity.username,
+        "id_number_masked": identity.id_number_masked,
         "role": identity.role,
         "is_admin": identity.is_admin,
     }
@@ -163,11 +151,11 @@ async def _read_credentials(request: Request) -> tuple[str, str] | Response:
     payload, as_json = await _read_payload(request)
     if payload is None:
         return JSONResponse({"detail": "invalid request"}, status_code=400)
-    username = payload.get("username", "")
+    id_number = payload.get("id_number", "")
     password = payload.get("password", "")
-    if not isinstance(username, str) or not isinstance(password, str):
+    if not isinstance(id_number, str) or not isinstance(password, str):
         return _unauthorized(as_json=as_json)
-    return username, password
+    return id_number, password
 
 
 @router.get("/login", response_class=HTMLResponse)
@@ -175,7 +163,7 @@ async def login_page(request: Request) -> HTMLResponse:
     registered = _REGISTERED.get(request.query_params.get("registered", ""))
     body = _page(
         failed=False,
-        register=_REGISTER_LINK if _signup(request) is not None else "",
+        register=_REGISTER_LINK if (await _signup(request)) is not None else "",
         notice=f'<p class="notice">{registered}</p>' if registered else "",
     )
     return HTMLResponse(body, headers=_NO_STORE)
@@ -186,11 +174,11 @@ async def login(request: Request) -> Response:
     parsed = await _read_credentials(request)
     if isinstance(parsed, Response):
         return parsed
-    username, password = parsed
+    id_number, password = parsed
     as_json = _wants_json(request)
-    if len(username) > 64 or len(password) > 1024:
+    if len(id_number) > 64 or len(password) > 1024:
         return _unauthorized(as_json=as_json)
-    identity = await request.app.state.auth.authenticate(username, password)
+    identity = await request.app.state.auth.authenticate(id_number, password)
     if identity is None:
         return _unauthorized(as_json=as_json)
     settings: Settings = request.app.state.settings
@@ -218,26 +206,6 @@ async def logout(request: Request) -> Response:
 # --- self-service sign-up ----------------------------------------------------------
 
 
-def _signup_problem(fields: dict[str, str], *, with_confirm: bool) -> str | None:
-    """Why the sign-up form is refused, or ``None`` when it can be accepted."""
-    id_number = normalize_id_number(fields["id_number"])
-    if id_number is None:
-        return _REGISTER_BAD_ID
-    if not id_number_check_digit_ok(id_number):
-        return _REGISTER_WRONG_ID
-    if not fields["full_name"].strip():
-        return _REGISTER_NO_NAME
-    if not fields["department"].strip():
-        return _REGISTER_NO_DEPARTMENT
-    if _PHONE.fullmatch(fields["phone"].strip()) is None:
-        return _REGISTER_BAD_PHONE
-    if not _PASSWORD_MIN <= len(fields["password"]) <= 1024:
-        return _REGISTER_BAD_PASSWORD
-    if with_confirm and fields["password_confirm"] != fields["password"]:
-        return _REGISTER_PASSWORD_MISMATCH
-    return None
-
-
 def _signup_refused(
     message: str,
     *,
@@ -255,14 +223,14 @@ def _signup_refused(
 
 @router.get("/register")
 async def register_page(request: Request) -> Response:
-    if _signup(request) is None:
+    if await _signup(request) is None:
         return _signup_refused(_REGISTER_CLOSED, as_json=False, status=403, closed=True)
     return HTMLResponse(_register_page(), headers=_NO_STORE)
 
 
 @router.post("/register")
 async def register(request: Request) -> Response:
-    signup = _signup(request)
+    signup = await _signup(request)
     if signup is None:
         return _signup_refused(
             _REGISTER_CLOSED, as_json=_wants_json(request), status=403, closed=True
@@ -275,14 +243,8 @@ async def register(request: Request) -> Response:
     fields = dict(zip(_SIGNUP_FIELDS, values, strict=True))
     # The form asks for the password twice; a JSON caller sends it once.
     with_confirm = not as_json or "password_confirm" in payload
-    if with_confirm:
-        confirm = payload.get("password_confirm")
-        if not isinstance(confirm, str):
-            return _signup_refused(_REGISTER_PASSWORD_MISMATCH, as_json=as_json, typed=fields)
-        fields["password_confirm"] = confirm
-    problem = _signup_problem(fields, with_confirm=with_confirm)
-    if problem is not None:
-        return _signup_refused(problem, as_json=as_json, typed=fields)
+    if with_confirm and payload.get("password_confirm") != fields["password"]:
+        return _signup_refused(_REGISTER_PASSWORD_MISMATCH, as_json=as_json, typed=fields)
 
     settings: Settings = request.app.state.settings
     role = settings.registration_default_role
@@ -291,7 +253,7 @@ async def register(request: Request) -> Response:
         return _signup_refused(_REGISTER_UNAVAILABLE, as_json=as_json, status=503, typed=fields)
     try:
         identity = await signup.register(
-            username=fields["id_number"],
+            id_number=fields["id_number"],
             password=fields["password"],
             full_name=fields["full_name"],
             department=fields["department"],
@@ -299,10 +261,10 @@ async def register(request: Request) -> Response:
             role=role,
             is_disabled=settings.registration_requires_approval,
         )
-    except UsernameTakenError:
+    except IdentityNumberTakenError:
         return _signup_refused(_REGISTER_TAKEN, as_json=as_json, status=409, typed=fields)
-    except ValueError:
-        return _signup_refused(_REGISTER_INVALID, as_json=as_json)
+    except ValueError as exc:
+        return _signup_refused(str(exc), as_json=as_json, typed=fields)
 
     pending = settings.registration_requires_approval
     if as_json:

@@ -69,6 +69,8 @@ pytestmark = live_mark
 
 PREFIX = "l4live"
 NETWORK = f"{PREFIX}-open"
+# A second network for the test about a stack that was brought down and up.
+REBORN = f"{PREFIX}-reborn"
 LABELS = {"managed-by": f"openharness-{PREFIX}"}
 USERS = ("l4live-a", "l4live-b", "l4live-n")
 SUBKEY = "sk-live-test-dummy"
@@ -143,8 +145,9 @@ class InNetworkCurl:
     container directly).
     """
 
-    def __init__(self, client: docker.DockerClient) -> None:
+    def __init__(self, client: docker.DockerClient, network: str = NETWORK) -> None:
         self._client = client
+        self._network = network
         self.probes = 0
 
     async def __call__(self, url: str) -> int:
@@ -165,8 +168,8 @@ class InNetworkCurl:
         container = self._client.containers.create(
             IMAGE,
             list(args),
-            network=NETWORK,
-            entrypoint=["curl"],
+                network=self._network,
+                entrypoint=["curl"],
             labels=LABELS,
         )
         try:
@@ -320,6 +323,48 @@ async def test_stop_and_remove_keep_the_personal_volume_across_shells(live: Live
         assert _exec(live.client, "l4live-a", "cat", "/home/node/.dsh/marker.txt") == b"kept"
         assert await prober(f"{fresh.base_url}/favicon.svg") == 200
         print(f"\n[live] warm wake {warm_seconds:.2f}s, rebuild after remove {rebuilt_seconds:.2f}s")
+    finally:
+        await backend.aclose()
+
+
+async def test_a_stopped_shell_that_outlived_its_network_is_rebuilt(live: LiveRig) -> None:
+    """``docker compose down`` removes the network under stopped shells and ``up``
+    builds it again under a new id; the daemon then refuses to start them."""
+    client = live.client
+    try:
+        client.networks.get(REBORN).remove()
+    except NotFound:
+        pass
+    network = client.networks.create(REBORN, labels=LABELS)
+    prober = InNetworkCurl(client, network=REBORN)
+    backend = _backend(live, readiness=prober.favicon, docker_network=REBORN)
+    try:
+        user = "l4live-r"
+        name = container_name(user)
+        first = await backend.ensure_running(user, role="default", spec=live.spec)
+        old_id = client.containers.get(name).id
+        old_network = client.containers.get(name).attrs["NetworkSettings"]["Networks"][REBORN]["NetworkID"]
+        _exec(client, user, "sh", "-c", "echo kept > /home/node/.dsh/marker.txt")
+        await backend.stop(user)
+
+        # The stack goes down and comes back up: same name, another network.
+        network.remove()
+        network = client.networks.create(REBORN, labels=LABELS)
+        assert network.id != old_network
+        # The premise, on a real engine: the daemon will not start the old shell.
+        with pytest.raises(docker.errors.APIError, match="network"):
+            client.containers.get(name).start()
+
+        started = time.monotonic()
+        endpoint = await backend.ensure_running(user, role="default", spec=live.spec)
+        seconds = time.monotonic() - started
+        attrs = client.containers.get(name).attrs
+        assert attrs["Id"] != old_id
+        assert attrs["NetworkSettings"]["Networks"][REBORN]["NetworkID"] == network.id
+        assert endpoint == first
+        assert _exec(client, user, "cat", "/home/node/.dsh/marker.txt") == b"kept"
+        assert await prober(f"{endpoint.base_url}/favicon.svg") == 200
+        print(f"\n[live] a shell that outlived its network was rebuilt in {seconds:.2f}s, volume kept")
     finally:
         await backend.aclose()
 

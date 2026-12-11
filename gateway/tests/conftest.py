@@ -6,6 +6,7 @@ One rule lives here: a test that builds a ``Database`` disposes it before it end
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
@@ -13,6 +14,8 @@ import pytest
 from sqlalchemy import event
 
 from app.config import Settings
+from app.auth import local_db
+from tests._identity_fixtures import aliases
 from app.db import database as database_module
 from app.db.database import Database
 
@@ -21,6 +24,24 @@ from app.db.database import Database
 # well, so no stray gateway/.env can ever leak in; a test that wants one passes
 # ``_env_file=...`` explicitly.
 Settings.model_config["env_file"] = None
+
+
+@pytest.fixture
+def named_test_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give unrelated routing tests readable workspace IDs without weakening production creation."""
+    active_alias: ContextVar[str | None] = ContextVar("active_test_account_alias", default=None)
+    insert = local_db.LocalDBAuth._insert_account
+    new_id = local_db._new_account_id
+
+    async def insert_with_alias(self, **account):
+        token = active_alias.set(aliases.get(account["id_number"]))
+        try:
+            return await insert(self, **account)
+        finally:
+            active_alias.reset(token)
+
+    monkeypatch.setattr(local_db.LocalDBAuth, "_insert_account", insert_with_alias)
+    monkeypatch.setattr(local_db, "_new_account_id", lambda: active_alias.get() or new_id())
 
 # The background Reaper lists containers the moment an app starts. Tests drive
 # it explicitly (tests/test_reaper.py); every other test gets an app whose

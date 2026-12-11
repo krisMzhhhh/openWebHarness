@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.db.models import Base
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 
 
 class SchemaVersionError(RuntimeError):
@@ -210,10 +210,19 @@ def _migrate_v3(conn: Connection) -> None:
             conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} {decl}"))
 
 
+def _migrate_v4(conn: Connection) -> None:
+    """Create the encrypted identity schema on an empty development database."""
+    if conn.execute(text("SELECT 1 FROM users LIMIT 1")).first() is not None:
+        raise SchemaVersionError("local identity schema changed; reset the development database before starting")
+    conn.execute(text("DROP TABLE users"))
+    Base.metadata.tables["users"].create(conn)
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[Connection], None]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
+    (4, _migrate_v4),
 )
 
 

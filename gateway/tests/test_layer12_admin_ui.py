@@ -20,6 +20,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+
+from tests._identity_fixtures import id_number_for
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
@@ -45,6 +47,8 @@ from tests.test_reaper import (
     settings,
     two_role_presets,
 )
+
+pytestmark = pytest.mark.usefixtures("named_test_accounts")
 
 GATEWAY_DIR = Path(__file__).resolve().parents[1]
 APP_DIR = GATEWAY_DIR / "app"
@@ -237,7 +241,7 @@ async def test_the_console_page_is_one_entry_and_the_old_address_leads_to_it(app
         assert page.headers["cache-control"] == "no-store"
         assert 'src="/static/admin.js"' in page.text
         assert "/static/owh.css" in page.text
-        assert "<strong>admin</strong>" in page.text
+        assert "<strong>管理员</strong>" in page.text
         # Four views, and no timer: the page does not poll.
         for view in ("containers", "tokens", "accounts", "audit"):
             assert f'id="view-{view}"' in page.text
@@ -343,7 +347,7 @@ async def metered(
     cfg = settings(
         tmp_path,
         presets_dir=presets,
-        bootstrap_admin_username="admin",
+        bootstrap_admin_id_number=id_number_for("admin"),
         bootstrap_admin_password=ADMIN_PASSWORD,
         llm_quota_utc_offset_hours=8,
         **overrides,

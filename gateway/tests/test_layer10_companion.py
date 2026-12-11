@@ -137,6 +137,11 @@ class _FakeImage:
         self.id = image_id
 
 
+class _FakeNetwork:
+    def __init__(self, network_id: str) -> None:
+        self.id = network_id
+
+
 class _FakeContainer:
     def __init__(
         self,
@@ -165,13 +170,18 @@ class _FakeContainer:
         net = self.kwargs.get("network") or "openharness"
         self.attrs["State"] = {"Status": "running", "Running": True, "ExitCode": 0}
         self.attrs["NetworkSettings"] = {
-            "Networks": {net: {"IPAddress": self.ip_address}},
+            "Networks": {net: {"IPAddress": self.ip_address, "NetworkID": self.engine.network_id}},
             "Ports": {},
         }
 
     def stop(self, *, timeout: int = 10) -> None:
         self.attrs["State"] = {"Status": "exited", "Running": False, "ExitCode": 0}
-        self.attrs["NetworkSettings"] = {"Networks": {}, "Ports": {}}
+        # Like the daemon: the address goes back, the network stays.
+        networks = {
+            name: {"IPAddress": "", "NetworkID": entry["NetworkID"]}
+            for name, entry in self.attrs["NetworkSettings"]["Networks"].items()
+        }
+        self.attrs["NetworkSettings"] = {"Networks": networks, "Ports": {}}
 
     def remove(self, *, v: bool = False, force: bool = False) -> None:
         self.engine.containers_store.pop(self.name, None)
@@ -225,11 +235,20 @@ class _FakeImages:
         return _FakeImage(self._engine.image_id)
 
 
+class _FakeNetworks:
+    def __init__(self, engine: _FakeNetworkEngine) -> None:
+        self._engine = engine
+
+    def get(self, name: str) -> _FakeNetwork:
+        return _FakeNetwork(self._engine.network_id)
+
+
 class _FakeClient:
     def __init__(self, engine: _FakeNetworkEngine) -> None:
         self.containers = _FakeContainers(engine)
         self.volumes = _FakeVolumes(engine)
         self.images = _FakeImages(engine)
+        self.networks = _FakeNetworks(engine)
 
     def close(self) -> None:
         return None
@@ -238,6 +257,7 @@ class _FakeClient:
 class _FakeNetworkEngine:
     def __init__(self) -> None:
         self.image_id = "sha256:layer10-dsh"
+        self.network_id = "net-1"
         self.containers_store: dict[str, _FakeContainer] = {}
         self.volumes_store: dict[str, _FakeVolume] = {}
         self._seq = 0
@@ -411,7 +431,7 @@ async def test_companion_pairing_lifecycle_and_platform_guard(
 
             login = await client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers=ORIGIN,
             )
             assert login.status_code == 200
@@ -498,7 +518,7 @@ def test_reverse_wss_auth_single_active_and_internal_rpc(tmp_path: Path) -> None
         assert (
             client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers={"origin": "https://testserver"},
             ).status_code
             == 200
@@ -698,7 +718,7 @@ def test_reverse_wss_heartbeat_timeout_clears_slot(tmp_path: Path) -> None:
         app.state.companion.attach_store(CompanionStore(app.state.database))
         client.post(
             "/login",
-            json={"username": "alice", "password": "secret"},
+            json={"id_number": "alice", "password": "secret"},
             headers={"origin": "https://testserver"},
         )
         tok = client.post(

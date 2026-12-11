@@ -12,8 +12,8 @@
     <h1>OpenWebHarness</h1>
     <p class="muted center-text">登录后进入你的工作空间</p>
     <!--error--><!--notice-->
-    <label class="field">用户名 / 身份证号
-      <input name="username" autocomplete="username" required autofocus>
+    <label class="field">身份证号
+      <input name="id_number" maxlength="18" pattern="[0-9]{17}[0-9Xx]" autocomplete="username" required autofocus>
     </label>
     <label class="field">密码
       <input name="password" type="password" autocomplete="current-password" required>

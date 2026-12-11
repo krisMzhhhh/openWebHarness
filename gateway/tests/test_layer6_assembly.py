@@ -131,14 +131,14 @@ async def test_secure_cookie_and_non_default_port_same_origin(
             # Cross-port write must be rejected by SameOriginMiddleware.
             bad = await client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers={"origin": "https://portal.local"},
             )
             assert bad.status_code == 403
 
             ok = await client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers={"origin": "https://portal.local:8443"},
             )
             assert ok.status_code == 200

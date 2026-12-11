@@ -39,6 +39,8 @@ from typing import Any
 
 import httpx
 import pytest
+
+from tests._identity_fixtures import id_number_for
 from websockets.asyncio.client import connect as ws_connect
 
 from app.runtime.base import (
@@ -72,7 +74,6 @@ USER_PASSWORD = "L6live-user-password-0001"
 # A self-registered account: the sample ID number of GB 11643-1999 and what it becomes.
 SIGNUP_ID = "11010519491231002X"
 SIGNUP_PASSWORD = "L6live-signup-password-1"
-SIGNUP_CODE = "u-426695a0efdb"
 COOKIE = "__Host-openharness_session"  # COOKIE_SECURE=true, so the browser gets the __Host- cookie
 
 # The stand-in for one user's DSH: launch handshake, upload counter, SSE flood.
@@ -297,7 +298,7 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
     async with httpx.AsyncClient(base_url=origin, verify=context, trust_env=False, timeout=30.0) as client:
         login = await client.post(
             "/login",
-            json={"username": USER_DSH, "password": USER_PASSWORD},
+            json={"id_number": id_number_for(USER_DSH), "password": USER_PASSWORD},
             headers={"origin": origin},
         )
         assert login.status_code == 200, login.text[:200]
@@ -357,7 +358,7 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
 
         admin_login = await pages.post(
             "/login",
-            json={"username": ADMIN[0], "password": ADMIN[1]},
+            json={"id_number": id_number_for(ADMIN[0]), "password": ADMIN[1]},
             headers={"origin": origin},
         )
         assert admin_login.status_code == 200, admin_login.text[:200]
@@ -370,9 +371,7 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
         overview = await pages.get("/api/admin/overview")
         assert overview.status_code == 200 and "companion_online" in overview.text
 
-        # Self-service sign-up comes through the same way: its page, a real sign-up, and
-        # a session for the account it made. The number stays a login name: the account's
-        # code, which is what URLs carry, does not contain it.
+        # Sign up through Nginx, approve the account in the admin API, then sign in.
         sign_up_page = await pages.get("/register")
         assert sign_up_page.status_code == 200 and 'action="/register"' in sign_up_page.text
         sign_up = await pages.post(
@@ -387,20 +386,31 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
             },
             headers={"origin": origin},
         )
-        assert (sign_up.status_code, sign_up.headers.get("location")) == (303, "/login?registered=1")
+        assert (sign_up.status_code, sign_up.headers.get("location")) == (303, "/login?registered=pending")
+        accounts = await pages.get("/api/admin/users")
+        assert accounts.status_code == 200
+        account = next(user for user in accounts.json()["users"] if user["full_name"] == "注册测试")
+        assert account["id_number_masked"] == "**************" + SIGNUP_ID[-4:]
+        assert account["is_disabled"]
+        account_id = account["user_id"]
+        assert len(account_id) == 32 and account_id != SIGNUP_ID
+        approved = await pages.patch(
+            f"/api/admin/users/{account_id}", json={"is_disabled": False}, headers={"origin": origin},
+        )
+        assert approved.status_code == 200, approved.text[:200]
         signed_up = await pages.post(
             "/login",
-            json={"username": SIGNUP_ID, "password": SIGNUP_PASSWORD},
+            json={"id_number": SIGNUP_ID, "password": SIGNUP_PASSWORD},
             headers={"origin": origin},
         )
         assert signed_up.status_code == 200, signed_up.text[:200]
-        assert signed_up.json()["user_id"] == SIGNUP_CODE
+        assert signed_up.json()["user_id"] == account_id
 
     # 2. >32 MiB upload + high-rate SSE abrupt disconnect over Nginx HTTPS
     async with httpx.AsyncClient(base_url=origin, verify=context, trust_env=False, timeout=60.0) as stream_client:
         login = await stream_client.post(
             "/login",
-            json={"username": USER_STREAM, "password": USER_PASSWORD},
+            json={"id_number": id_number_for(USER_STREAM), "password": USER_PASSWORD},
             headers={"origin": origin},
         )
         assert login.status_code == 200, login.text[:200]
@@ -463,7 +473,7 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
             (
                 await rl_client.post(
                     "/login",
-                    json={"username": "bad", "password": "bad"},
+                    json={"id_number": "bad", "password": "bad"},
                     headers={"origin": origin},
                 )
             ).status_code

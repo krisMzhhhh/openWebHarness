@@ -55,12 +55,12 @@ services:
       # User containers join this network; this service is attached to it below.
       DOCKER_NETWORK: ${DOCKER_NETWORK:-openharness}
       DOCKER_HOST: tcp://docker-socket-proxy:2375
-      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
+      BOOTSTRAP_ADMIN_ID_NUMBER: ${BOOTSTRAP_ADMIN_ID_NUMBER:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       # Self-service sign-up. A blank role would close it: fall back to the built-in default.
       REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-true}
       REGISTRATION_DEFAULT_ROLE: ${REGISTRATION_DEFAULT_ROLE:-default}
-      REGISTRATION_REQUIRES_APPROVAL: ${REGISTRATION_REQUIRES_APPROVAL:-false}
+      REGISTRATION_REQUIRES_APPROVAL: ${REGISTRATION_REQUIRES_APPROVAL:-true}
       OPENHARNESS_LLM_SUBKEY: ${OPENHARNESS_LLM_SUBKEY:-}
     healthcheck:
       test:

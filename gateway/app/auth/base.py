@@ -8,7 +8,6 @@ container names. The length cap is ``59`` [上游锁定值], matching
 
 from __future__ import annotations
 
-import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -19,27 +18,25 @@ _LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 
 @dataclass(frozen=True, slots=True)
 class UserIdentity:
-    """Normalized principal. No password hash, no row ids."""
+    """The account principal and display fields safe for the caller."""
 
     user_id: str
-    username: str
+    id_number_masked: str
     role: str
     is_admin: bool
-    # What a page calls this person. ``None`` for an account with no profile (or an
-    # SSO provider): the login name is then all there is to show.
     full_name: str | None = None
 
     @property
     def display_name(self) -> str:
-        """The name when the account has one, else the login name."""
-        return self.full_name or self.username
+        """The name when available, otherwise the account ID."""
+        return self.full_name or self.user_id
 
 
 class AuthProvider(ABC):
     """Authentication slot. Phase 1 uses ``LocalDBAuth``; SSO swaps this."""
 
     @abstractmethod
-    async def authenticate(self, username: str, password: str) -> UserIdentity | None:
+    async def authenticate(self, id_number: str, password: str) -> UserIdentity | None:
         """Return the principal, or ``None`` when credentials are rejected.
 
         Implementations must not raise different errors for a missing account
@@ -53,10 +50,10 @@ class AuthProvider(ABC):
 
 @dataclass(frozen=True, slots=True)
 class UserInfo:
-    """An account as the admin API lists it. No password hash, no row ids."""
+    """The account and profile fields exposed by the admin API."""
 
     user_id: str
-    username: str
+    id_number_masked: str
     role: str
     is_admin: bool
     is_disabled: bool
@@ -69,8 +66,8 @@ class UserInfo:
     phone: str | None = None
 
 
-class UsernameTakenError(ValueError):
-    """``create_user`` was asked for a username that already exists."""
+class IdentityNumberTakenError(ValueError):
+    """A local account already uses that identity number."""
 
 
 class UserAdminProvider(ABC):
@@ -89,15 +86,15 @@ class UserAdminProvider(ABC):
     async def create_user(
         self,
         *,
-        username: str,
+        id_number: str,
         password: str,
         role: str,
         is_admin: bool = False,
-        full_name: str | None = None,
-        department: str | None = None,
-        phone: str | None = None,
+        full_name: str,
+        department: str,
+        phone: str,
     ) -> UserIdentity:
-        """Insert an account. Raises ``UsernameTakenError`` when the name is taken."""
+        """Insert an account with the same credential and profile rules as sign-up."""
 
     @abstractmethod
     async def update_user(
@@ -128,10 +125,14 @@ class SelfRegistrationProvider(ABC):
     """
 
     @abstractmethod
+    async def registration_ready(self) -> bool:
+        """Whether an active administrator exists to manage registrations."""
+
+    @abstractmethod
     async def register(
         self,
         *,
-        username: str,
+        id_number: str,
         password: str,
         full_name: str,
         department: str,
@@ -141,7 +142,7 @@ class SelfRegistrationProvider(ABC):
     ) -> UserIdentity:
         """Insert an account the visitor created for themselves.
 
-        Raises ``UsernameTakenError`` when the login name is taken and ``ValueError``
+        Raises ``IdentityNumberTakenError`` when the number is taken and ``ValueError``
         for a field that is missing or too long. ``is_disabled`` is how "wait for an
         administrator" is expressed: a disabled account cannot log in.
         """
@@ -178,50 +179,3 @@ def id_number_check_digit_ok(number: str) -> bool:
     weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
     total = sum(int(digit) * weight for digit, weight in zip(number[:17], weights, strict=True))
     return "10X98765432"[total % 11] == number[17]
-
-
-def sanitize_user_id(raw: str, *, max_len: int = 59, opaque: bool = False) -> str:
-    """Map an arbitrary username onto a DNS-1123 label of at most ``max_len``.
-
-    ASCII names slug in place (``Alice.Smith`` → ``alice-smith``). Names with
-    no usable characters, or slugs that would exceed ``max_len``, fall back to
-    a stable ``u-`` + sha256 prefix so the result still identifies that input.
-
-    ``opaque`` asks for that fallback whatever the name looks like: for a login
-    name that must not travel into a URL, a container name or an access log.
-    """
-    if max_len < 1:
-        raise ValueError("max_len must be >= 1")
-    slug = "" if opaque else re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
-    if not slug:
-        slug = "u-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
-    if len(slug) > max_len:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-        keep = max_len - len(digest) - 1
-        if keep < 1:
-            slug = digest[:max_len]
-        else:
-            slug = f"{slug[:keep].rstrip('-')}-{digest}"
-    slug = slug.strip("-")
-    if not is_dns1123_label(slug, max_len=max_len):
-        slug = ("u" + hashlib.sha256(raw.encode("utf-8")).hexdigest())[:max_len]
-    if not is_dns1123_label(slug, max_len=max_len):
-        raise ValueError("cannot derive a DNS-1123 user_id")
-    return slug
-
-
-def disambiguate_user_id(base: str, n: int, *, max_len: int = 59) -> str:
-    """Append ``-n`` to a taken label without exceeding ``max_len``."""
-    if n < 2:
-        raise ValueError("disambiguator must be >= 2")
-    suffix = f"-{n}"
-    keep = max_len - len(suffix)
-    if keep < 1:
-        raise ValueError("max_len is too small to disambiguate a user_id")
-    head = base[:keep].rstrip("-")
-    if not head or not head[:1].isalnum():
-        head = "u"
-    candidate = f"{head}{suffix}"
-    if not is_dns1123_label(candidate, max_len=max_len):
-        raise ValueError("disambiguated user_id is not a DNS-1123 label")
-    return candidate

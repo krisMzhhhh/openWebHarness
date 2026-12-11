@@ -66,7 +66,7 @@ $("refresh").addEventListener("click", refresh);
 let accounts = null; // null until the first fetch; [] when the provider lists no accounts
 let roles = [];
 
-const displayTitle = (user) => user.full_name || user.username;
+const displayTitle = (user) => user.full_name || user.id_number_masked || user.user_id;
 
 async function ensureAccounts() {
   if (accounts === null) {
@@ -102,7 +102,7 @@ function nameOf(userId) {
 // An audit row names its subject by whichever the event recorded: the id, or the
 // login name (which for a self-registered account is an ID number).
 function subjectOf(value) {
-  const user = accounts && accounts.find((item) => item.user_id === value || item.username === value);
+  const user = accounts && accounts.find((item) => item.user_id === value);
   return user ? { text: displayTitle(user), title: value } : { text: value || "—", title: undefined };
 }
 
@@ -231,7 +231,7 @@ function fillAccountSelect() {
         value: user.user_id,
         // The department tells apart two people with the same name.
         text: user.full_name && user.department ? `${user.full_name} · ${user.department}` : displayTitle(user),
-        title: user.username,
+        title: user.id_number_masked,
       })
     )
   );
@@ -495,7 +495,7 @@ function renderAccount(user) {
       "data-search": [
         user.full_name,
         user.department,
-        user.username,
+        user.id_number_masked,
         user.phone,
         user.role,
         user.is_disabled ? "已停用" : "正常",
@@ -533,7 +533,7 @@ function openUserDetail(user) {
       ["姓名", user.full_name || "—"],
       ["部门", user.department || "—"],
       ["手机号", user.phone || "—"],
-      ["登录账号", user.username],
+      ["身份证号", user.id_number_masked],
       // What containers, usage rows and audit entries are keyed by.
       ["账号代号", user.user_id],
       ["角色", user.role],
@@ -560,8 +560,13 @@ function openAccount(user) {
   editing = user || null;
   accountForm.reset();
   const form = accountForm.elements;
-  form.username.disabled = Boolean(editing);
-  form.username.required = !editing;
+  $("account-id-number-field").hidden = Boolean(editing);
+  $("account-password-confirm-field").hidden = Boolean(editing);
+  form.id_number.disabled = Boolean(editing);
+  form.password_confirm.disabled = Boolean(editing);
+  for (const name of ["id_number", "password_confirm", "full_name", "department", "phone"]) {
+    form[name].required = !editing;
+  }
   form.password.required = !editing;
   $("account-password-label").textContent = editing ? "新密码（留空则不改）" : "密码";
   $("account-disabled-field").hidden = !editing;
@@ -578,7 +583,6 @@ function openAccount(user) {
     )
   );
   if (editing) {
-    form.username.value = editing.username;
     form.role.value = editing.role;
     form.is_admin.checked = editing.is_admin;
     form.is_disabled.checked = editing.is_disabled;
@@ -606,7 +610,8 @@ accountForm.addEventListener("submit", async (event) => {
   try {
     if (!editing) {
       await sendJson("/api/admin/users", "POST", {
-        username: form.username.value.trim(),
+        id_number: form.id_number.value.trim(),
+        password_confirm: form.password_confirm.value,
         password: form.password.value,
         role,
         is_admin: form.is_admin.checked,

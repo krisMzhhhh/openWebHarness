@@ -381,7 +381,7 @@ async def _login(
     hdrs = {"origin": origin} if origin is not None else ORIGIN
     resp = await client.post(
         "/login",
-        json={"username": username, "password": "secret"},
+        json={"id_number": username, "password": "secret"},
         headers=hdrs,
     )
     assert resp.status_code == 200
@@ -950,7 +950,7 @@ def test_ws_dual_authority_no_origin_401_retry_and_disconnect_cleanup(
         assert (
             client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers=ORIGIN,
             ).status_code
             == 200
@@ -1035,7 +1035,7 @@ def test_ws_frame_limit_and_slot_exhaustion_1011(
         assert (
             client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers=ORIGIN,
             ).status_code
             == 200
@@ -1391,7 +1391,7 @@ def test_ws_upstream_oversize_reports_1009_and_rehandshake_backend_error_503(
         assert (
             client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers=ORIGIN,
             ).status_code
             == 200
@@ -1612,7 +1612,7 @@ def test_passive_ws_and_sse_reconnects_do_not_wake_sleeping_container_and_stream
         assert (
             client.post(
                 "/login",
-                json={"username": "alice", "password": "secret"},
+                json={"id_number": "alice", "password": "secret"},
                 headers=ORIGIN,
             ).status_code
             == 200

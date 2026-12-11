@@ -49,6 +49,8 @@ from typing import Any
 import docker
 import httpx
 import pytest
+
+from tests._identity_fixtures import account_fields, id_number_for
 import yaml
 from docker.errors import DockerException, ImageNotFound, NotFound
 
@@ -589,7 +591,7 @@ def cleanup(client: docker.DockerClient, prefix: str) -> None:
         except NotFound:
             pass
         drop_volume(client, user_id)
-    for suffix in ("edge", "ctl", "open"):
+    for suffix in ("edge", "ctl", "open", "reborn"):
         try:
             client.networks.get(f"{prefix}-{suffix}").remove()
         except NotFound:
@@ -669,7 +671,8 @@ def bring_up(
         # The test's hands reach the gateway over plain loopback HTTP.
         "COOKIE_SECURE": "false",
         "ALLOW_INSECURE_COOKIES": "true",
-        "BOOTSTRAP_ADMIN_USERNAME": admin[0],
+        "BOOTSTRAP_ADMIN_ID_NUMBER": id_number_for(admin[0]),
+        "OWH_TEST_BOOTSTRAP_ALIAS": admin[0],
         "BOOTSTRAP_ADMIN_PASSWORD": admin[1],
     }
     # A module adds to the environment, or drops a default by passing ``None`` for it.
@@ -682,7 +685,7 @@ def bring_up(
         GATEWAY_IMAGE,
         [
             "uvicorn",
-            "app.main:create_app",
+            "tests._live_gateway:create_test_app",
             "--factory",
             "--host",
             "0.0.0.0",
@@ -839,7 +842,7 @@ class House:
         ) as client:
             login = await client.post(
                 "/login",
-                json={"username": username, "password": password or self.USER_PASSWORD},
+                json={"id_number": id_number_for(username), "password": password or self.USER_PASSWORD},
                 headers={"Origin": base},
             )
             assert login.status_code == 200, login.text
@@ -850,7 +853,7 @@ class House:
         async with self.session(self.ADMIN[0], password=self.ADMIN[1]) as admin:
             created = await admin.post(
                 "/api/admin/users",
-                json={"username": username, "password": self.USER_PASSWORD, "role": "default", "is_admin": False},
+                json={**account_fields(username), "password": self.USER_PASSWORD, "role": "default", "is_admin": False},
             )
             assert created.status_code == 201, created.text
         self.users.append(username)

@@ -24,9 +24,16 @@ def resolve_gateway_secret(settings: Settings) -> bytes:
     """Return the gateway HMAC secret from ``GATEWAY_SECRET`` or ``<data_dir>/.gateway_secret``."""
     if settings.gateway_secret is not None:
         return settings.gateway_secret.encode("utf-8")
+    return _load_or_create_secret(settings.data_dir / _SECRET_FILENAME)
 
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    secret_path = settings.data_dir / _SECRET_FILENAME
+
+def resolve_identity_secret(settings: Settings) -> bytes:
+    """Keep account encryption independent of gateway token rotation."""
+    return _load_or_create_secret(settings.data_dir / ".identity_secret")
+
+
+def _load_or_create_secret(secret_path: Path) -> bytes:
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
     existing = _read_secret_file(secret_path)
     if existing is not None:
         return existing

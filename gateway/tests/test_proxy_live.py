@@ -23,6 +23,8 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
+
+from tests._identity_fixtures import id_number_for
 from websockets.asyncio.client import connect as ws_connect
 
 from tests._live_stack import House as _House, Stack, live_mark, standing_stack
@@ -64,7 +66,7 @@ async def test_end_to_end_gateway_proxy_against_real_dsh(stack: Stack, house: Ho
     async with httpx.AsyncClient(base_url=origin, trust_env=False, timeout=30.0) as client:
         login = await client.post(
             "/login",
-            json={"username": USER_ID, "password": USER_PASSWORD},
+            json={"id_number": id_number_for(USER_ID), "password": USER_PASSWORD},
             headers={"origin": origin},
         )
         assert login.status_code == 200, login.text
@@ -133,4 +135,20 @@ async def test_end_to_end_gateway_proxy_against_real_dsh(stack: Stack, house: Ho
                     answer = frame
             assert answer is not None and answer["type"] == "item", answer
             assert isinstance(answer["value"], list), answer
-    print(f"\n[live] shell up in {boot:.1f}s; page, plugin bundle, session/list and a WebSocket stream all served through /u/{USER_ID}/")
+
+        # The stopped shell is started again through the gateway itself, and on
+        # the way the gateway looks its network up: in production the engine is
+        # reached only through the socket proxy, so this is where that lookup
+        # is proven to pass it.
+        shell_id = house.container(USER_ID).id
+        started = time.monotonic()
+        restarted = await client.post("/api/me/container/restart", headers={"Origin": origin})
+        warm = time.monotonic() - started
+        assert restarted.status_code == 200, restarted.text[:300]
+        assert house.container(USER_ID).id == shell_id  # started again, not rebuilt
+        woke = await client.get(f"/u/{USER_ID}/")
+        assert woke.status_code == 200, woke.text[:300]
+    print(
+        f"\n[live] shell up in {boot:.1f}s, warm wake through the socket proxy in {warm:.1f}s; "
+        f"page, plugin bundle, session/list and a WebSocket stream all served through /u/{USER_ID}/"
+    )

@@ -12,6 +12,8 @@ from typing import Any
 import docker
 import httpx
 import pytest
+
+from tests._identity_fixtures import account_fields, id_number_for
 import yaml
 from docker.errors import NotFound
 from httpx import ASGITransport, AsyncClient
@@ -97,6 +99,11 @@ class _FakeImage:
         self.id = image_id
 
 
+class _FakeNetwork:
+    def __init__(self, network_id: str) -> None:
+        self.id = network_id
+
+
 class _FakeContainer:
     def __init__(
         self,
@@ -137,7 +144,7 @@ class _FakeContainer:
         network = self.kwargs.get("network")
         if network is not None:
             self.attrs["NetworkSettings"]["Networks"] = {
-                network: {"IPAddress": self.engine.next_ip()}
+                network: {"IPAddress": self.engine.next_ip(), "NetworkID": self.engine.network_id}
             }
 
     def stop(self, timeout: int | None = None) -> None:
@@ -151,7 +158,8 @@ class _FakeContainer:
             )
             networks = self.attrs["NetworkSettings"]["Networks"]
             self.attrs["NetworkSettings"]["Networks"] = {
-                name: {"IPAddress": ""} for name in networks
+                name: {"IPAddress": "", "NetworkID": entry.get("NetworkID")}
+                for name, entry in networks.items()
             }
 
     def remove(self, v: bool = False, link: bool = False, force: bool = False) -> None:
@@ -171,6 +179,7 @@ class _FakeEngine:
         self.now = clock
         self.image_ref = IMAGE
         self.image_id = "sha256:img-v1"
+        self.network_id = "net-1"
         self.store: dict[str, _FakeContainer] = {}
         self.volume_store: dict[str, _FakeVolume] = {}
         self.starts: list[str] = []
@@ -181,6 +190,7 @@ class _FakeEngine:
         self.containers = self._Containers(self)
         self.volumes = self._Volumes(self)
         self.images = self._Images(self)
+        self.networks = self._Networks(self)
 
     def next_id(self) -> int:
         self._seq += 1
@@ -247,6 +257,13 @@ class _FakeEngine:
             if name != self._e.image_ref:
                 raise docker.errors.ImageNotFound(name)
             return _FakeImage(self._e.image_id)
+
+    class _Networks:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self._e = engine
+
+        def get(self, name: str) -> _FakeNetwork:
+            return _FakeNetwork(self._e.network_id)
 
 
 class _FakeCookies:
@@ -351,6 +368,9 @@ def _make_spec(patch_yaml: str = "- id: agent-default-model\n", preset_hash: str
     )
 
 
+pytestmark = pytest.mark.usefixtures("named_test_accounts")
+
+
 # --- 1. SQLite idempotent migrator -------------------------------------------
 
 
@@ -439,132 +459,29 @@ async def test_fresh_database_migrates_to_the_latest_version_with_all_tables_and
 
 
 @pytest.mark.parametrize("with_is_disabled", [False, True])
-async def test_legacy_phase1_sqlite_migrates_without_data_loss(
-    tmp_path: Path, with_is_disabled: bool
-) -> None:
+async def test_legacy_identity_database_requires_an_explicit_reset(tmp_path: Path, with_is_disabled: bool) -> None:
     db_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute(
-            """
-            CREATE TABLE roles (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name VARCHAR(64) NOT NULL UNIQUE,
-                display_name VARCHAR(128) NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        extra_col = ", is_disabled BOOLEAN NOT NULL DEFAULT 0" if with_is_disabled else ""
-        conn.execute(
-            f"""
-            CREATE TABLE users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id VARCHAR(59) NOT NULL UNIQUE,
-                username VARCHAR(64) NOT NULL UNIQUE,
-                password_hash VARCHAR(255) NOT NULL,
-                role_id INTEGER NOT NULL REFERENCES roles (id),
-                is_admin BOOLEAN NOT NULL DEFAULT 0{extra_col},
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                last_login_at DATETIME NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor_user_id VARCHAR(59) NULL,
-                action VARCHAR(64) NOT NULL,
-                target VARCHAR(255) NULL,
-                detail TEXT NULL,
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        conn.execute("INSERT INTO roles (name, display_name) VALUES ('default', 'Default')")
-        conn.execute(
-            "INSERT INTO users (user_id, username, password_hash, role_id, is_admin) "
-            "VALUES ('alice', 'alice', 'scrypt$abc', 1, 0)"
-        )
-        conn.execute(
-            "INSERT INTO audit_logs (actor_user_id, action, target) VALUES ('alice', 'auth.login', 'alice')"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    with engine.begin() as conn:
+        migrations._migrate_v1(conn)
+        migrations._migrate_v2(conn)
+        if with_is_disabled:
+            migrations._migrate_v3(conn)
+        conn.execute(text("INSERT INTO roles (name, display_name) VALUES ('default', 'Default')"))
+        conn.execute(text(
+            "INSERT INTO users (user_id, username, password_hash, role_id) VALUES ('alice', 'alice', 'hash', 1)"
+        ))
+        conn.exec_driver_sql(f"PRAGMA user_version = {3 if with_is_disabled else 2}")
+    engine.dispose()
 
     db = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     try:
-        assert await db.migrate() == LATEST_SCHEMA_VERSION
-        assert await db.migrate() == LATEST_SCHEMA_VERSION
+        with pytest.raises(SchemaVersionError, match="reset"):
+            await db.migrate()
         async with db.session_factory() as session:
-            user = (await session.execute(select(User).where(User.user_id == "alice"))).scalar_one()
-            assert user.username == "alice"
-            assert user.is_disabled is False
-            # The profile columns arrived with v3; an account that predates them has none.
-            assert (user.full_name, user.department, user.phone) == (None, None, None)
-            role = (await session.execute(select(Role).where(Role.name == "default"))).scalar_one()
-            assert role.display_name == "Default"
-            audit = (await session.execute(select(AuditLog))).scalars().all()
-            assert len(audit) == 1
-            assert audit[0].action == "auth.login"
+            assert (await session.execute(text("SELECT username FROM users"))).scalar_one() == "alice"
     finally:
         await db.dispose()
-
-
-async def test_a_database_from_before_sign_up_gains_the_profile_columns(tmp_path: Path) -> None:
-    """Schema version 2 is what every deployment had before self-service sign-up.
-
-    Step 3 adds three columns to ``users`` and touches nothing else; running it on a
-    database that already has one of them adds nothing twice.
-    """
-    db_path = tmp_path / "v2.db"
-    url = f"sqlite:///{db_path.as_posix()}"
-    engine = create_engine(url)
-    try:
-        with engine.begin() as conn:
-            migrations._migrate_v1(conn)
-            migrations._migrate_v2(conn)
-            conn.execute(text("INSERT INTO roles (name, display_name) VALUES ('default', 'Default')"))
-            conn.execute(
-                text(
-                    "INSERT INTO users (user_id, username, password_hash, role_id, is_admin) "
-                    "VALUES ('admin', 'admin', 'argon2$abc', 1, 1)"
-                )
-            )
-            conn.exec_driver_sql("PRAGMA user_version = 2")
-    finally:
-        engine.dispose()
-
-    db = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
-    try:
-        assert await db.migrate() == LATEST_SCHEMA_VERSION == 3
-        async with db.session_factory() as session:
-            user = (await session.execute(select(User).where(User.user_id == "admin"))).scalar_one()
-            assert (user.username, user.password_hash, user.is_admin) == ("admin", "argon2$abc", True)
-            assert (user.full_name, user.department, user.phone) == (None, None, None)
-            # The upgraded table accepts a profile.
-            user.full_name, user.phone = "管理员", "13800138000"
-            await session.commit()
-    finally:
-        await db.dispose()
-
-    engine = create_engine(url)
-    try:
-        with engine.begin() as conn:
-            migrations._migrate_v3(conn)
-            conn.exec_driver_sql("ALTER TABLE users DROP COLUMN department")
-            migrations._migrate_v3(conn)
-            columns = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()]
-            kept = conn.execute(text("SELECT full_name, department, phone FROM users")).fetchall()
-    finally:
-        engine.dispose()
-    assert columns.count("full_name") == 1 and columns.count("phone") == 1
-    assert "department" in columns
-    assert kept == [("管理员", None, "13800138000")]
 
 
 async def test_migrator_rejects_newer_schema_version(tmp_path: Path) -> None:
@@ -616,7 +533,7 @@ async def test_a_failed_migration_step_is_rolled_back_whole(
         assert "container_runs" not in tables
 
         # The next start picks up at the failed step, not from the top.
-        monkeypatch.setattr(migrations, "_MIGRATIONS", (v1, (2, whole_of_v2), v3))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", (v1, (2, whole_of_v2), v3, (4, migrations._migrate_v4)))
         assert await db.migrate() == LATEST_SCHEMA_VERSION
         assert steps_run == [2, 2]
     finally:
@@ -1095,16 +1012,16 @@ async def test_overview_exposes_duration_preset_hash_and_lru_count(
     try:
         async with app.router.lifespan_context(app):
             auth: LocalDBAuth = app.state.auth
-            await auth.create_user(username="admin", password="admin-password-1", role="default", is_admin=True)
-            await auth.create_user(username="alice", password="alice-password-1", role="default")
-            await auth.create_user(username="bob", password="bob-password-1", role="default")
+            await auth.create_user(**account_fields("admin"), password="admin-password-1", role="default", is_admin=True)
+            await auth.create_user(**account_fields("alice"), password="alice-password-1", role="default")
+            await auth.create_user(**account_fields("bob"), password="bob-password-1", role="default")
 
             transport_asgi = ASGITransport(app=app)
             async with AsyncClient(transport=transport_asgi, base_url="http://testserver") as client:
                 # Alice launches and runs for 5 minutes.
                 r = await client.post(
                     "/login",
-                    json={"username": "alice", "password": "alice-password-1"},
+                    json={"id_number": id_number_for("alice"), "password": "alice-password-1"},
                     headers={"origin": "http://testserver"},
                 )
                 assert r.status_code == 200
@@ -1117,7 +1034,7 @@ async def test_overview_exposes_duration_preset_hash_and_lru_count(
                 assert (
                     await client.post(
                         "/login",
-                        json={"username": "bob", "password": "bob-password-1"},
+                        json={"id_number": id_number_for("bob"), "password": "bob-password-1"},
                         headers={"origin": "http://testserver"},
                     )
                 ).status_code == 200
@@ -1130,7 +1047,7 @@ async def test_overview_exposes_duration_preset_hash_and_lru_count(
                 assert (
                     await client.post(
                         "/login",
-                        json={"username": "admin", "password": "admin-password-1"},
+                        json={"id_number": id_number_for("admin"), "password": "admin-password-1"},
                         headers={"origin": "http://testserver"},
                     )
                 ).status_code == 200

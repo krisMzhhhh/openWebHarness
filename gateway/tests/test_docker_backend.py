@@ -149,17 +149,18 @@ class FakeContainer:
         if network is not None:
             # Like the daemon: a fresh address on that network on every start.
             self.attrs["NetworkSettings"]["Networks"] = {
-                network: {"IPAddress": self.engine.next_ip()}
+                network: {"IPAddress": self.engine.next_ip(), "NetworkID": self.engine.network_id}
             }
         if self.engine.on_start is not None:
             self.engine.on_start(self)
 
     def exit(self, code: int = 0, at: str = "2026-12-05T08:01:02.123456789Z") -> None:
-        # A stopped container gives its address back.
+        # A stopped container gives its address back but keeps its network.
         self.attrs["State"].update(Status="exited", Running=False, ExitCode=code, FinishedAt=at)
         networks = self.attrs["NetworkSettings"]["Networks"]
         self.attrs["NetworkSettings"]["Networks"] = {
-            name: {"IPAddress": ""} for name in networks
+            name: {"IPAddress": "", "NetworkID": entry.get("NetworkID")}
+            for name, entry in networks.items()
         }
 
     def stop(self, timeout: int | None = None) -> None:
@@ -261,6 +262,22 @@ class FakeImages:
             return FakeImage(self._engine.image_id)
 
 
+class FakeNetwork:
+    def __init__(self, network_id: str) -> None:
+        self.id = network_id
+
+
+class FakeNetworks:
+    def __init__(self, engine: FakeEngine) -> None:
+        self._engine = engine
+
+    def get(self, name: str) -> FakeNetwork:
+        with self._engine.call("networks.get"):
+            if name != self._engine.network_name:
+                raise docker.errors.NotFound(f"network {name} not found")
+            return FakeNetwork(self._engine.network_id)
+
+
 class FakeEngine:
     """Stands in for ``docker.DockerClient``. Records every call and its thread."""
 
@@ -269,7 +286,12 @@ class FakeEngine:
         self.volume_store: dict[str, FakeVolume] = {}
         self.image_ref = IMAGE
         self.image_id = image_id
+        # The one network the containers are created on; bringing a stack down
+        # and up keeps the name and changes the id.
+        self.network_name = "openharness"
+        self.network_id = "net-1"
         self.images = FakeImages(self)
+        self.networks = FakeNetworks(self)
         self.containers = FakeContainers(self)
         self.volumes = FakeVolumes(self)
         self.calls: list[tuple[str, str]] = []
@@ -758,6 +780,39 @@ async def test_a_dead_shell_is_replaced(tmp_path: Path) -> None:
 
     assert rig.engine.removals == [("dsh-user-alice", False, False)]
     assert rig.engine.store["dsh-user-alice"].status == "running"
+
+
+async def test_a_stopped_shell_on_a_network_that_was_rebuilt_is_replaced(tmp_path: Path) -> None:
+    # Bringing the stack down and up keeps the network's name and changes its
+    # id; the daemon then refuses to start a shell that still keeps the old one.
+    rig = make_rig(tmp_path)
+    await rig.launch("alice")
+    await rig.backend.stop("alice")
+    old = rig.engine.store["dsh-user-alice"]
+    rig.engine.network_id = "net-2"
+
+    await rig.launch("alice")
+
+    assert rig.engine.removals == [("dsh-user-alice", False, False)]
+    new = rig.engine.store["dsh-user-alice"]
+    assert new is not old
+    assert new.status == "running"
+    # The volume from the first launch is re-attached, never recreated.
+    assert rig.engine.count("volumes.create") == 1
+
+
+async def test_a_launch_on_a_network_that_is_gone_fails_and_leaves_the_shell_alone(
+    tmp_path: Path,
+) -> None:
+    rig = make_rig(tmp_path)
+    await rig.launch("alice")
+    await rig.backend.stop("alice")
+    rig.engine.network_name = "somewhere-else"  # nobody rebuilt the network
+
+    with pytest.raises(NotFoundError, match="not found"):
+        await rig.launch("alice")
+    assert rig.engine.starts == ["dsh-user-alice"]  # only the very first start
+    assert rig.engine.removals == []
 
 
 @pytest.mark.parametrize("state", ["paused", "restarting", "removing"])

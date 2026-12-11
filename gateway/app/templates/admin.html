@@ -246,7 +246,7 @@
           </select>
         </label>
         <label class="field">目标（精确匹配）
-          <input class="input" name="target" placeholder="用户名或 user_id" autocomplete="off">
+          <input class="input" name="target" placeholder="账号 ID" autocomplete="off">
         </label>
         <button class="btn btn-primary" type="submit">查询</button>
         <button class="btn" type="button" id="au-reset">清空条件</button>
@@ -304,21 +304,24 @@
   <dialog id="account-dialog">
     <form class="dialog-body" id="account-form">
       <h2 id="account-title">新建账号</h2>
-      <label class="field">用户名
-        <input class="input" name="username" autocomplete="off" maxlength="64">
+      <label class="field" id="account-id-number-field">身份证号
+        <input class="input" name="id_number" autocomplete="off" maxlength="18" pattern="[0-9]{17}[0-9Xx]">
       </label>
       <label class="field" id="account-password-field">
         <span id="account-password-label">密码</span>
-        <input class="input" name="password" type="password" autocomplete="new-password">
+        <input class="input" name="password" type="password" autocomplete="new-password" minlength="8">
+      </label>
+      <label class="field" id="account-password-confirm-field">确认密码
+        <input class="input" name="password_confirm" type="password" autocomplete="new-password" minlength="8">
       </label>
       <label class="field">姓名
-        <input class="input" name="full_name" autocomplete="off" maxlength="64" placeholder="选填">
+        <input class="input" name="full_name" autocomplete="off" maxlength="64">
       </label>
       <label class="field">部门
-        <input class="input" name="department" autocomplete="off" maxlength="64" placeholder="选填">
+        <input class="input" name="department" autocomplete="off" maxlength="64">
       </label>
       <label class="field">手机号
-        <input class="input" name="phone" type="tel" autocomplete="off" maxlength="32" placeholder="选填">
+        <input class="input" name="phone" type="tel" autocomplete="off" maxlength="11" pattern="1[0-9]{10}">
       </label>
       <label class="field">角色
         <select class="select" name="role"></select>
