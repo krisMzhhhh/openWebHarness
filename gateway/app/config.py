@@ -184,6 +184,29 @@ class Settings(BaseSettings):
     bootstrap_admin_username: str | None = Field(default=None)
     bootstrap_admin_password: str | None = Field(default=None)
 
+    # --- self-service sign-up (layer 12) ---
+    registration_enabled: bool = Field(
+        default=True,  # [规划配置值]
+        description=(
+            "Off closes /register: no page, no link on the login page, and a POST to it answered 403"
+        ),
+    )
+    registration_default_role: str = Field(
+        default="default",  # [规划配置值]
+        min_length=1,
+        description=(
+            "Role given to an account created at /register. Sign-up stays closed "
+            "while it names no loadable preset"
+        ),
+    )
+    registration_requires_approval: bool = Field(
+        default=False,  # [规划配置值]
+        description=(
+            "On, an account created at /register cannot log in until an administrator "
+            "enables it in the console"
+        ),
+    )
+
     @field_validator(
         "bootstrap_admin_username",
         "bootstrap_admin_password",

@@ -3,33 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>正在启动 · OpenWebHarness</title>
+  <title>工作空间 · OpenWebHarness</title>
   <link rel="stylesheet" href="/static/owh.css">
 </head>
 <body class="center">
-  <main class="narrow">
+  <main class="narrow entry">
     <section class="panel">
       <div class="launch-head">
-        <div class="spinner" aria-hidden="true"></div>
+        <div class="spinner" id="spinner" hidden aria-hidden="true"></div>
         <div>
-          <h1>正在启动工作空间</h1>
-          <p class="muted">欢迎，<strong><!--username--></strong>。正在为你准备独立的 DSH 环境，请稍候。</p>
+          <h1 id="entry-title">欢迎，<!--username--></h1>
+          <p class="muted" id="entry-lead">进入后会为你准备独立的 DSH 环境。</p>
         </div>
       </div>
-      <div class="track" aria-hidden="true"></div>
-      <ol class="stages">
+      <div class="track" id="track" hidden aria-hidden="true"></div>
+      <ol class="stages" id="stages" hidden>
         <li class="stage now" id="stage-launch">拉起容器</li>
         <li class="stage" id="stage-ready">等待服务就绪</li>
         <li class="stage" id="stage-open">进入工作空间</li>
       </ol>
-      <p id="status-text" role="status" aria-live="polite">正在拉起容器…</p>
-      <div id="retry-row" class="actions" hidden>
-        <button id="retry-btn" class="btn btn-primary" type="button">重试</button>
-        <a href="/login">重新登录</a>
+      <p id="status-text" role="status" aria-live="polite"></p>
+      <div class="actions">
+        <button id="enter-btn" class="btn btn-primary" type="button">进入工作空间</button>
+        <button id="retry-btn" class="btn btn-primary" type="button" hidden>重试</button>
+        <a href="/login">切换账号</a>
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" id="companion-panel">
       <div class="section-head">
         <h2>本地伴侣</h2>
         <span class="badge" id="companion-badge">正在读取…</span>

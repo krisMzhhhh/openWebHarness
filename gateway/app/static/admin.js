@@ -58,6 +58,54 @@ window.addEventListener("hashchange", () => {
 });
 $("refresh").addEventListener("click", refresh);
 
+// --- accounts, as every other view names them ---------------------------------------
+//
+// The API keys on ``user_id``; people read names. The account list is fetched once per
+// page load (again whenever the accounts tab reloads it) and answered from memory after.
+
+let accounts = null; // null until the first fetch; [] when the provider lists no accounts
+let roles = [];
+
+const displayTitle = (user) => user.full_name || user.username;
+
+async function ensureAccounts() {
+  if (accounts === null) {
+    try {
+      const data = await getJson("/api/admin/users");
+      accounts = data === null ? [] : data.users;
+    } catch (_err) {
+      // No account list on this deployment (an SSO-style provider): ids are shown as they are.
+      accounts = [];
+    }
+  }
+  return accounts;
+}
+
+async function ensureRoles() {
+  if (!roles.length) {
+    try {
+      const data = await getJson("/api/admin/roles");
+      roles = data === null ? [] : data.roles;
+    } catch (_err) {
+      roles = [];
+    }
+  }
+  return roles;
+}
+
+// An id with no account to name it (a deleted account, a template) is shown as it is.
+function nameOf(userId) {
+  const user = accounts && accounts.find((item) => item.user_id === userId);
+  return (user && displayTitle(user)) || userId || "—";
+}
+
+// An audit row names its subject by whichever the event recorded: the id, or the
+// login name (which for a self-registered account is an ID number).
+function subjectOf(value) {
+  const user = accounts && accounts.find((item) => item.user_id === value || item.username === value);
+  return user ? { text: displayTitle(user), title: value } : { text: value || "—", title: undefined };
+}
+
 // --- containers (read-only) ----------------------------------------------------
 
 const STATE = {
@@ -72,7 +120,7 @@ const STATE = {
 const PROBE = { idle: "无运行任务", busy: "任务运行中", unknown: "无法确认" };
 
 async function loadContainers() {
-  const data = await getJson("/api/admin/overview");
+  const [data] = await Promise.all([getJson("/api/admin/overview"), ensureAccounts()]);
   if (data === null) return;
   $("c-running").textContent = `${data.totals.running} / ${data.capacity}`;
   $("c-stopped").textContent = String(data.totals.stopped);
@@ -115,7 +163,7 @@ async function loadContainers() {
       return el(
         "tr",
         null,
-        el("td", { text: item.user_id }),
+        el("td", { text: nameOf(item.user_id), title: item.user_id }),
         el("td", { text: item.role || "—" }),
         el("td", null, el("span", { class: "badge " + tone, text: label })),
         el("td", { text: fmtDuration(item.current_run_seconds) }),
@@ -172,7 +220,25 @@ function usageQuery(params) {
   return "/api/admin/llm/usage" + qs(params);
 }
 
-function barList(container, rows, key) {
+// The account filter offers names; the API still receives the id behind the chosen one.
+function fillAccountSelect() {
+  const select = $("t-filters").elements.user_id;
+  const current = select.value;
+  select.replaceChildren(
+    el("option", { value: "", text: "全部" }),
+    ...accounts.map((user) =>
+      el("option", {
+        value: user.user_id,
+        // The department tells apart two people with the same name.
+        text: user.full_name && user.department ? `${user.full_name} · ${user.department}` : displayTitle(user),
+        title: user.username,
+      })
+    )
+  );
+  select.value = [...select.options].some((option) => option.value === current) ? current : "";
+}
+
+function barList(container, rows, key, labelOf = (value) => value) {
   const top = rows.slice(0, 8);
   const max = top.length ? top[0].total_tokens : 0;
   container.replaceChildren(
@@ -181,7 +247,7 @@ function barList(container, rows, key) {
       return el(
         "div",
         { class: "bar-row" },
-        el("span", { class: "bar-label", text: row[key] || "—", title: row[key] || "" }),
+        el("span", { class: "bar-label", text: labelOf(row[key]) || "—", title: row[key] || "" }),
         el("span", { class: "bar-track" }, el("span", { class: "bar-fill", style: `width:${percent}%` })),
         el("span", { class: "bar-value", text: `${fmtCompact(row.total_tokens)} · ${row.request_count} 次` })
       );
@@ -190,8 +256,8 @@ function barList(container, rows, key) {
   if (!top.length) container.append(el("p", { class: "muted", text: "当前筛选下没有数据" }));
 }
 
-function cell(text, className) {
-  return className ? el("td", { class: className, text }) : el("td", { text });
+function cell(text, className, title) {
+  return el("td", { class: className, text, title });
 }
 
 function usageRows(items) {
@@ -203,7 +269,7 @@ function usageRows(items) {
       "tr",
       null,
       cell(fmtTime(item.created_at)),
-      cell(item.user_id),
+      cell(nameOf(item.user_id), undefined, item.user_id),
       cell(item.role),
       cell(item.source_type === "template" ? "模板" : "员工"),
       cell(item.model),
@@ -220,8 +286,12 @@ function usageRows(items) {
 }
 
 async function loadTokens() {
-  const page = await getJson(usageQuery({ ...tokenParams(true), offset: tokenOffset }));
+  const [page] = await Promise.all([
+    getJson(usageQuery({ ...tokenParams(true), offset: tokenOffset })),
+    ensureAccounts(),
+  ]);
   if (page === null) return;
+  fillAccountSelect();
   const summary = page.summary;
   $("t-total").textContent = fmtCompact(summary.total_tokens);
   $("t-total-note").textContent = `${fmtInt(summary.request_count)} 次请求 · 未计量 ${fmtInt(summary.unmetered_count)} 次`;
@@ -249,7 +319,7 @@ async function loadTokens() {
 
   barList($("t-by-role"), page.by_role, "role");
   barList($("t-by-model"), page.by_model, "model");
-  barList($("t-by-user"), page.by_user, "user_id");
+  barList($("t-by-user"), page.by_user, "user_id", nameOf);
   $("t-rows").replaceChildren(...usageRows(page.items));
   $("t-offset").textContent = page.items.length
     ? `第 ${page.offset + 1} ~ ${page.offset + page.items.length} 条`
@@ -295,10 +365,14 @@ async function loadQuotas() {
         "tr",
         null,
         el("td", { text: quota.scope_type === "role" ? "角色" : "个人" }),
-        el("td", { text: quota.scope_key }),
+        // A personal quota is keyed by id; the name is what tells quotas apart.
+        el("td", {
+          text: quota.scope_type === "role" ? quota.scope_key : nameOf(quota.scope_key),
+          title: quota.scope_type === "role" ? undefined : quota.scope_key,
+        }),
         el("td", { class: "num", text: limitText(quota.daily_limit_tokens) }),
         el("td", { class: "num", text: limitText(quota.monthly_limit_tokens) }),
-        el("td", { text: quota.updated_by || "—" }),
+        el("td", { text: nameOf(quota.updated_by) }),
         el("td", { text: fmtTime(quota.updated_at) }),
         el(
           "td",
@@ -321,16 +395,30 @@ async function loadQuotas() {
 const quotaDialog = $("quota-dialog");
 const quotaForm = $("quota-form");
 
+// The "object" box offers the roles, or the accounts by name; picking one fills in
+// the key the API expects.
+async function fillQuotaOptions(scope) {
+  const options =
+    scope === "role"
+      ? (await ensureRoles()).map((role) => el("option", { value: role.name, text: role.display_name || role.name }))
+      : (await ensureAccounts()).map((user) => el("option", { value: user.user_id, text: displayTitle(user) }));
+  $("quota-options").replaceChildren(...options);
+}
+
+quotaForm.elements.scope_type.addEventListener("change", (event) => fillQuotaOptions(event.target.value));
+
 function openQuota(quota) {
   quotaForm.reset();
   quotaForm.elements.scope_type.disabled = Boolean(quota);
   quotaForm.elements.scope_key.disabled = Boolean(quota);
+  const scope = quota ? quota.scope_type : quotaForm.elements.scope_type.value;
   if (quota) {
-    quotaForm.elements.scope_type.value = quota.scope_type;
+    quotaForm.elements.scope_type.value = scope;
     quotaForm.elements.scope_key.value = quota.scope_key;
     quotaForm.elements.daily.value = quota.daily_limit_tokens ?? "";
     quotaForm.elements.monthly.value = quota.monthly_limit_tokens ?? "";
   }
+  void fillQuotaOptions(scope);
   $("quota-title").textContent = quota ? `配额：${quota.scope_key}` : "新增配额";
   $("quota-error").hidden = true;
   quotaDialog.showModal();
@@ -373,8 +461,9 @@ async function removeQuota(quota) {
 
 const accountDialog = $("account-dialog");
 const accountForm = $("account-form");
-let roles = [];
+const userDetail = $("user-detail");
 let editing = null; // the account the dialog is changing, or null when creating
+let detailUser = null; // the account the detail card shows
 
 async function loadAccounts() {
   const [users, roleData] = await Promise.all([
@@ -382,30 +471,87 @@ async function loadAccounts() {
     getJson("/api/admin/roles"),
   ]);
   if (users === null || roleData === null) return;
+  accounts = users.users;
   roles = roleData.roles;
   const body = $("a-rows");
-  body.replaceChildren(
-    ...users.users.map((user) =>
-      el(
-        "tr",
-        null,
-        el("td", { text: user.username }),
-        el("td", { text: user.role }),
-        el("td", { text: user.is_admin ? "是" : "—" }),
-        el("td", null, el("span", { class: "badge " + (user.is_disabled ? "badge-bad" : "badge-ok"), text: user.is_disabled ? "已停用" : "正常" })),
-        el("td", { text: fmtTime(user.created_at) }),
-        el("td", { text: fmtTime(user.last_login_at) }),
-        el("td", null, el("button", { class: "btn btn-small", type: "button", text: "编辑", onclick: () => openAccount(user) }))
-      )
-    )
-  );
-  if (!users.users.length) body.append(emptyRow("还没有账号"));
+  body.replaceChildren(...accounts.map(renderAccount));
+  if (!accounts.length) body.append(emptyRow("还没有账号"));
+  filterAccounts();
 
   fill(
     $("a-roles"),
     roles.map((role) => [role.name, role.display_name, role.description || "—", role.users])
   );
 }
+
+function renderAccount(user) {
+  return el(
+    "tr",
+    {
+      // What the search box matches against: everything the row knows about the account.
+      "data-search": [
+        user.full_name,
+        user.department,
+        user.username,
+        user.phone,
+        user.role,
+        user.is_disabled ? "已停用" : "正常",
+      ]
+        .join(" ")
+        .toLowerCase(),
+    },
+    el("td", null, el("button", { class: "name-link", type: "button", text: displayTitle(user), title: "点击查看详情", onclick: () => openUserDetail(user) })),
+    el("td", { text: user.department || "—" }),
+    el("td", { text: user.role }),
+    el("td", { text: user.is_admin ? "是" : "—" }),
+    el("td", null, el("span", { class: "badge " + (user.is_disabled ? "badge-bad" : "badge-ok"), text: user.is_disabled ? "已停用" : "正常" })),
+    el("td", { text: fmtTime(user.created_at) }),
+    el("td", { text: fmtTime(user.last_login_at) }),
+    el("td", null, el("button", { class: "btn btn-small", type: "button", text: "编辑", onclick: () => openAccount(user) }))
+  );
+}
+
+// The box above the table narrows the rows to those matching what was typed.
+function filterAccounts() {
+  const needle = $("a-search").value.trim().toLowerCase();
+  for (const row of $("a-rows").querySelectorAll("tr[data-search]")) {
+    row.hidden = Boolean(needle) && !row.dataset.search.includes(needle);
+  }
+}
+
+$("a-search").addEventListener("input", filterAccounts);
+
+// The detail card opens in the corner of the page. Its button, Escape, or a click on
+// the dimmed page outside it closes it.
+function openUserDetail(user) {
+  detailUser = user;
+  $("user-detail-facts").replaceChildren(
+    ...[
+      ["姓名", user.full_name || "—"],
+      ["部门", user.department || "—"],
+      ["手机号", user.phone || "—"],
+      ["登录账号", user.username],
+      // What containers, usage rows and audit entries are keyed by.
+      ["账号代号", user.user_id],
+      ["角色", user.role],
+      ["管理员", user.is_admin ? "是" : "否"],
+      ["状态", user.is_disabled ? "已停用" : "正常"],
+      ["创建时间", fmtTime(user.created_at)],
+      ["最近登录", fmtTime(user.last_login_at)],
+    ].flatMap(([term, value]) => [el("dt", { text: term }), el("dd", { text: value })])
+  );
+  userDetail.showModal();
+}
+
+$("user-detail-close").addEventListener("click", () => userDetail.close());
+userDetail.addEventListener("click", (event) => {
+  // A click outside the card reaches the dialog element itself.
+  if (event.target === userDetail) userDetail.close();
+});
+$("user-detail-edit").addEventListener("click", () => {
+  userDetail.close();
+  openAccount(detailUser);
+});
 
 function openAccount(user) {
   editing = user || null;
@@ -433,8 +579,11 @@ function openAccount(user) {
     form.role.value = editing.role;
     form.is_admin.checked = editing.is_admin;
     form.is_disabled.checked = editing.is_disabled;
+    form.full_name.value = editing.full_name || "";
+    form.department.value = editing.department || "";
+    form.phone.value = editing.phone || "";
   }
-  $("account-title").textContent = editing ? `编辑账号：${editing.username}` : "新建账号";
+  $("account-title").textContent = editing ? `编辑账号：${displayTitle(editing)}` : "新建账号";
   $("account-error").hidden = true;
   accountDialog.showModal();
 }
@@ -446,6 +595,11 @@ accountForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = accountForm.elements;
   const role = form.role.value;
+  const profile = {
+    full_name: form.full_name.value.trim(),
+    department: form.department.value.trim(),
+    phone: form.phone.value.trim(),
+  };
   try {
     if (!editing) {
       await sendJson("/api/admin/users", "POST", {
@@ -453,6 +607,7 @@ accountForm.addEventListener("submit", async (event) => {
         password: form.password.value,
         role,
         is_admin: form.is_admin.checked,
+        ...profile,
       });
     } else {
       // Only the fields that changed; a password only when one was typed.
@@ -461,6 +616,9 @@ accountForm.addEventListener("submit", async (event) => {
       if (form.is_admin.checked !== editing.is_admin) changes.is_admin = form.is_admin.checked;
       if (form.is_disabled.checked !== editing.is_disabled) changes.is_disabled = form.is_disabled.checked;
       if (form.password.value) changes.password = form.password.value;
+      for (const name of Object.keys(profile)) {
+        if (profile[name] !== (editing[name] || "")) changes[name] = profile[name];
+      }
       if (!Object.keys(changes).length) {
         accountDialog.close();
         return;
@@ -482,16 +640,14 @@ let auditOffset = 0;
 async function loadAudit() {
   const form = new FormData($("au-filters"));
   const [data, known] = await Promise.all([
-    getJson(
-      "/api/admin/audit" +
-        qs({
-          limit: AUDIT_LIMIT,
-          offset: auditOffset,
-          action: String(form.get("action")),
-          target: String(form.get("target")).trim(),
-        })
-    ),
+    sendJson("/api/admin/audit", "POST", {
+      limit: AUDIT_LIMIT,
+      offset: auditOffset,
+      action: String(form.get("action")) || null,
+      target: String(form.get("target")).trim() || null,
+    }),
     getJson("/api/admin/audit/actions"),
+    ensureAccounts(),
   ]);
   if (data === null || known === null) return;
   const select = $("au-filters").elements.action;
@@ -501,15 +657,21 @@ async function loadAudit() {
   );
   select.value = data.action || "";
 
-  fill(
-    $("au-rows"),
-    data.items.map((entry) => [
-      fmtTime(entry.created_at),
-      entry.actor_user_id || "系统",
-      entry.action,
-      entry.target || "—",
-      entry.detail || "",
-    ])
+  $("au-rows").replaceChildren(
+    ...(data.items.length
+      ? data.items.map((entry) => {
+          const target = subjectOf(entry.target);
+          return el(
+            "tr",
+            null,
+            cell(fmtTime(entry.created_at)),
+            cell(entry.actor_user_id ? nameOf(entry.actor_user_id) : "系统", undefined, entry.actor_user_id || undefined),
+            cell(entry.action),
+            cell(target.text, undefined, target.title),
+            cell(entry.detail || "")
+          );
+        })
+      : [emptyRow("没有记录")])
   );
   $("au-offset").textContent = data.items.length
     ? `第 ${data.offset + 1} ~ ${data.offset + data.items.length} 条`

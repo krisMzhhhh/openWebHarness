@@ -1541,9 +1541,9 @@ async def test_an_admin_creates_a_user_and_the_change_is_audited(apps: Apps) -> 
             "role=default is_admin=false",
         )
 
-        # The listing shows accounts, never hashes.
+        # The listing shows accounts, never hashes. Newest first: bob was created after admin.
         listed = (await client.get("/api/admin/users")).json()["users"]
-        assert [item["username"] for item in listed] == ["admin", "bob"]
+        assert [item["username"] for item in listed] == ["bob", "admin"]
         assert "password" not in json.dumps(listed)
 
         # And the account really works.
@@ -1583,7 +1583,7 @@ async def test_create_user_rejects_bad_input_without_echoing_a_password(apps: Ap
         assert oversized.status_code == 400
         # Nothing half-made survives the rejections.
         listed = (await client.get("/api/admin/users")).json()["users"]
-        assert [item["username"] for item in listed] == ["admin", "bob"]
+        assert [item["username"] for item in listed] == ["bob", "admin"]
 
 
 async def test_an_admin_updates_a_user_and_only_field_names_reach_the_audit(

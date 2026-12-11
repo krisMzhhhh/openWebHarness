@@ -70,7 +70,8 @@
               <tr>
                 <th>用户</th><th>角色</th><th>状态</th><th title="本次连续运行的时长">本次运行</th>
                 <th title="历史累计运行时长">累计运行</th>
-                <th>最近活跃</th><th>空闲</th><th title="在途请求与常驻长连接数">在途</th>
+                <th>最近活跃</th><th>空闲</th>
+                <th title="正在处理的请求数；括号里是保持中的网页长连接数，例如对话通道">并发/长连接</th>
                 <th title="回收器最近一次向 DSH 探测的结果">探测</th><th title="该用户的本地伴侣是否在线">伴侣</th>
                 <th title="当前生效的预设版本">预设版本</th><th>创建时间</th><th>停机时间</th>
               </tr>
@@ -102,7 +103,9 @@
       </div>
       <form class="filters" id="t-filters">
         <label class="field">账号
-          <input class="input" name="user_id" placeholder="user_id" autocomplete="off">
+          <select class="select" name="user_id">
+            <option value="">全部</option>
+          </select>
         </label>
         <label class="field">角色
           <input class="input" name="role" placeholder="如 default" autocomplete="off">
@@ -204,13 +207,17 @@
       <section class="panel">
         <div class="section-head">
           <h2>账号</h2>
-          <button class="btn" id="a-new" type="button">新建账号</button>
+          <div class="actions">
+            <input class="input" id="a-search" type="search" placeholder="查找姓名、部门或账号" autocomplete="off">
+            <button class="btn" id="a-new" type="button">新建账号</button>
+          </div>
         </div>
+        <p class="muted">点击姓名查看详情。列表按注册先后倒序，新注册的在最前；等待审核的账号状态为“已停用”，编辑时取消勾选即可启用。</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>用户名</th><th>角色</th><th>管理员</th><th>状态</th>
+                <th>姓名</th><th>部门</th><th>角色</th><th>管理员</th><th>状态</th>
                 <th>创建时间</th><th>最近登录</th><th></th>
               </tr>
             </thead>
@@ -232,7 +239,7 @@
     </section>
 
     <section class="view" id="view-audit" hidden>
-      <form class="filters" id="au-filters">
+      <form class="filters" id="au-filters" method="post" action="/api/admin/audit">
         <label class="field">动作
           <select class="select" name="action">
             <option value="">全部</option>
@@ -276,8 +283,8 @@
           <option value="user">个人</option>
         </select>
       </label>
-      <label class="field">对象（角色名或 user_id）
-        <input class="input" name="scope_key" maxlength="64" required autocomplete="off">
+      <label class="field">对象（角色名，或账号的姓名）
+        <input class="input" name="scope_key" list="quota-options" maxlength="64" required autocomplete="off">
       </label>
       <label class="field">每日上限（Token）
         <input class="input" name="daily" type="number" min="0" step="1" placeholder="不限">
@@ -292,6 +299,7 @@
       </div>
     </form>
   </dialog>
+  <datalist id="quota-options"></datalist>
 
   <dialog id="account-dialog">
     <form class="dialog-body" id="account-form">
@@ -302,6 +310,15 @@
       <label class="field" id="account-password-field">
         <span id="account-password-label">密码</span>
         <input class="input" name="password" type="password" autocomplete="new-password">
+      </label>
+      <label class="field">姓名
+        <input class="input" name="full_name" autocomplete="off" maxlength="64" placeholder="选填">
+      </label>
+      <label class="field">部门
+        <input class="input" name="department" autocomplete="off" maxlength="64" placeholder="选填">
+      </label>
+      <label class="field">手机号
+        <input class="input" name="phone" type="tel" autocomplete="off" maxlength="32" placeholder="选填">
       </label>
       <label class="field">角色
         <select class="select" name="role"></select>
@@ -316,6 +333,19 @@
         <button class="btn btn-primary" type="submit">保存</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="user-detail" class="corner" aria-labelledby="user-detail-title">
+    <div class="dialog-body">
+      <div class="section-head">
+        <h2 id="user-detail-title">账号详情</h2>
+        <button class="btn btn-small" type="button" id="user-detail-close">关闭</button>
+      </div>
+      <dl class="facts" id="user-detail-facts"></dl>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="user-detail-edit">编辑</button>
+      </div>
+    </div>
   </dialog>
 
   <script type="module" src="/static/admin.js"></script>

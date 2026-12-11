@@ -1,15 +1,19 @@
-// The launching page: start the workspace, show how far along it is, and pair the local companion.
+// The page between sign-in and the workspace. Nothing starts until the employee
+// clicks "进入工作空间": the local companion has to be online as the workspace
+// starts, or DSH registers none of its tools for that run.
 import { $, fmtTime, getJson, sendJson } from "./shared.js";
 
 const boot = JSON.parse($("boot").textContent);
 const targetUrl = boot.targetUrl || "/";
 
+const enterBtn = $("enter-btn");
 const statusEl = $("status-text");
-const retryRow = $("retry-row");
 const retryBtn = $("retry-btn");
 const STAGES = { launch: $("stage-launch"), ready: $("stage-ready"), open: $("stage-open") };
 const ORDER = ["launch", "ready", "open"];
 const PHASE = { launch: "正在拉起容器", ready: "容器已启动，正在等待服务就绪" };
+const WAITING = "本地伴侣还没在线：可以先配对，也可以直接进入。";
+const READY = "准备好后进入你的工作空间。";
 
 // Each launch attempt gets its own number; the loops of an earlier attempt stop when it ends.
 let run = 0;
@@ -32,7 +36,7 @@ function enter() {
 
 function showError(message) {
   statusEl.textContent = message;
-  retryRow.hidden = false;
+  retryBtn.hidden = false;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,7 +63,14 @@ async function watch(myRun) {
 async function launch() {
   const myRun = ++run;
   entered = false;
-  retryRow.hidden = true;
+  retryBtn.hidden = true;
+  enterBtn.hidden = true;
+  document.title = "正在启动 · OpenWebHarness";
+  $("spinner").hidden = false;
+  $("track").hidden = false;
+  $("stages").hidden = false;
+  $("entry-title").textContent = "正在启动工作空间";
+  $("entry-lead").textContent = "正在为你准备独立的 DSH 环境，请稍候。";
   setStage("launch");
   const started = Date.now();
   statusEl.textContent = PHASE.launch + "…";
@@ -91,16 +102,19 @@ async function launch() {
   }
 }
 
-retryBtn.addEventListener("click", launch);
-
 // --- the local companion -------------------------------------------------------
 
+const companionPanel = $("companion-panel");
 const badge = $("companion-badge");
 const detail = $("companion-detail");
 const pairBtn = $("companion-pair");
 const downloadLink = $("companion-download");
 const revokeBtn = $("companion-revoke");
 const note = $("companion-note");
+
+// Whether this deployment uses a companion at all. The card is hidden when it does not,
+// and then nothing holds up the "enter" button.
+const companionExpected = () => !companionPanel.hidden;
 
 // What the companion runs for each built-in slot. The config file spells them out
 // so an employee can switch one off by deleting its line.
@@ -140,15 +154,38 @@ function renderCompanion(status) {
 
 let companionStatus = { configured_slots: [] };
 
-async function loadCompanion() {
+// The one line under the stages. Once a launch is under way, ``launch`` owns it.
+function hint() {
+  if (enterBtn.hidden) return;
+  statusEl.textContent = companionExpected() && !companionStatus.online ? WAITING : READY;
+}
+
+// ``quiet`` is for the follow-up reads: a failed one keeps what the card already shows.
+async function loadCompanion(quiet = false) {
   try {
     const status = await getJson("/api/me/companion/status");
     if (status === null) return;
     companionStatus = status;
+    companionPanel.hidden = !(status.configured_slots || []).length;
     renderCompanion(status);
+    hint();
   } catch (err) {
+    if (quiet) return;
     badge.textContent = "读取失败";
     note.textContent = `伴侣状态读取失败：${err.message}`;
+  }
+}
+
+// The card follows the companion while the page waits: it comes online a moment after
+// the employee starts it, and the badge should say so without a reload.
+const COMPANION_POLL_MS = 3000;
+const COMPANION_POLLS = 200;
+
+async function watchCompanion() {
+  for (let poll = 0; poll < COMPANION_POLLS && !entered; poll++) {
+    await sleep(COMPANION_POLL_MS);
+    if (entered || !companionExpected() || companionStatus.online) return;
+    await loadCompanion(true);
   }
 }
 
@@ -192,7 +229,7 @@ async function pair() {
     note.textContent =
       (data.restart_required
         ? "配置已下载。工作空间已在运行：请先启动伴侣，再重启工作空间，对话里才会出现伴侣工具。"
-        : "配置已下载。把它放进伴侣目录并启动伴侣即可。") +
+        : "配置已下载。把它放进伴侣目录并启动伴侣；这里显示“在线”后再进入工作空间。") +
       (custom ? `另有 ${custom} 个自定义槽位，其配置请向管理员索取。` : "");
     await loadCompanion();
   } catch (err) {
@@ -214,8 +251,23 @@ async function revoke() {
   }
 }
 
+// --- start -----------------------------------------------------------------------
+
+// Entering without the companion is allowed, but not by accident: for that run of the
+// workspace there would be no local-file or browser tool, and only a restart adds them.
+enterBtn.addEventListener("click", () => {
+  if (companionExpected() && !companionStatus.online) {
+    const go = confirm(
+      "本地伴侣还没在线。现在进入，这次工作空间里用不了本地文件和浏览器工具，要重启工作空间才会生效。\n\n仍然进入？"
+    );
+    if (!go) return;
+  }
+  launch();
+});
+retryBtn.addEventListener("click", launch);
 pairBtn.addEventListener("click", pair);
 revokeBtn.addEventListener("click", revoke);
 
+hint();
 loadCompanion();
-launch();
+watchCompanion();

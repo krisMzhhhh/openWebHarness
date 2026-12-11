@@ -564,6 +564,58 @@ dialog::backdrop {
   font-size: 0.92rem;
 }
 
+/* Good news under a form's title, in the same shape as an error. */
+.notice {
+  padding: 0.5rem 0.7rem;
+  border-radius: 8px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 0.92rem;
+}
+
+/* An account's name in a table: it opens the detail card, so it reads as a link. */
+.name-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.name-link:hover {
+  text-decoration: underline;
+}
+
+/* A card that opens in the corner of the page instead of over its middle. */
+dialog.corner {
+  margin: 0.75rem 1rem auto auto;
+  max-height: calc(100vh - 1.5rem);
+  overflow: auto;
+}
+
+dialog.corner::backdrop {
+  background: rgb(10 14 20 / 18%);
+}
+
+/* Label and value pairs, as in the account card. */
+.facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.35rem 0.9rem;
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* --- sign-in and launching pages --- */
 
 .auth {
@@ -573,6 +625,18 @@ dialog::backdrop {
 
 .auth h1 {
   text-align: center;
+}
+
+/* The buttons of a sign-in form share their row. */
+.auth .actions .btn {
+  flex: 1 1 0;
+}
+
+/* The boxes of a sign-up form. The form is one item of the card, so that closing
+   sign-up can hide the form and still show the card's message. */
+.auth .fields {
+  display: grid;
+  gap: 0.95rem;
 }
 
 .mark {
@@ -659,6 +723,21 @@ dialog::backdrop {
   font-weight: 700;
   line-height: 1;
   color: var(--accent);
+}
+
+/* --- the page between sign-in and the workspace --- */
+
+/* "Enter" on the left, the local companion on the right; one column on a phone. */
+.entry {
+  width: min(46rem, 100%);
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  align-items: start;
+}
+
+@media (max-width: 44rem) {
+  .entry {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @keyframes owh-spin {

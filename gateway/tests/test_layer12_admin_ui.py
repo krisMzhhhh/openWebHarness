@@ -75,7 +75,13 @@ print(json.dumps([name for name in opened if name.endswith(".html")]))
 
 def test_every_page_loads_only_static_files_that_exist() -> None:
     pages = sorted(TEMPLATES_DIR.glob("*.html"))
-    assert [page.name for page in pages] == ["admin.html", "error.html", "launching.html", "login.html"]
+    assert [page.name for page in pages] == [
+        "admin.html",
+        "error.html",
+        "launching.html",
+        "login.html",
+        "register.html",
+    ]
     for page in pages:
         text = page.read_text(encoding="utf-8")
         assets = ASSET.findall(text)
@@ -198,6 +204,22 @@ async def test_the_launching_page_tells_its_script_where_to_get_the_companion(
         assert boot == {"targetUrl": "/u/admin/", "companionDownloadUrl": expected}
 
 
+def test_the_launching_page_waits_for_a_click_before_it_starts_anything() -> None:
+    """DSH registers the companion's tools only when the companion is online as the workspace
+    starts (PIT-031), so arriving at this page must not start the workspace: the employee
+    starts it, with the companion beside the button."""
+    page = (TEMPLATES_DIR / "launching.html").read_text(encoding="utf-8")
+    script = (STATIC_DIR / "portal.js").read_text(encoding="utf-8")
+    assert 'id="enter-btn"' in page and 'id="companion-panel"' in page
+    # Nothing runs a launch while the page loads: only the two buttons do.
+    assert re.search(r"^launch\(\);$", script, re.M) is None
+    assert 'retryBtn.addEventListener("click", launch);' in script
+    enter = script.split('enterBtn.addEventListener("click"')[1]
+    assert "launch();" in enter and "confirm(" in enter
+    # The card follows the companion while the page waits.
+    assert "watchCompanion();" in script
+
+
 # --- the console page and the old address -------------------------------------------
 
 
@@ -224,6 +246,11 @@ async def test_the_console_page_is_one_entry_and_the_old_address_leads_to_it(app
         # No container control is offered to an admin on this page.
         for absent in ("/api/me/container/restart", "/api/me/container/launch"):
             assert absent not in script
+        # The column counts requests and long-lived connections; "在途" read as "tasks in progress".
+        assert "并发/长连接" in page.text and ">在途<" not in page.text
+        # An account is listed by its name, and the name opens the detail card.
+        assert "<th>姓名</th>" in page.text and 'id="user-detail"' in page.text
+        assert "user-detail-facts" in script and "openUserDetail" in script
 
 
 # --- the feeds ------------------------------------------------------------------------
@@ -280,6 +307,30 @@ async def test_the_audit_stream_can_be_narrowed_to_one_action_and_one_target(
         assert {"admin.user_update", "container.launch", "container.stop"} <= set(actions)
         # A filter longer than its column can never match anything.
         assert (await client.get("/api/admin/audit?action=" + "x" * 65)).status_code == 422
+
+
+async def test_the_console_sends_audit_filters_in_the_request_body(apps: Apps) -> None:
+    h = apps()
+    url = "/api/admin/audit"
+    subject = "11010519491231002X"
+    criteria = {"action": "auth.register", "target": subject, "limit": 1, "offset": 0}
+    async with running(h.app) as client:
+        assert (await client.post(url, json=criteria, headers=ORIGIN)).status_code == 401
+        await h.app.state.audit.record(action="auth.register", actor="alice", target=subject)
+        await h.app.state.audit.record(action="auth.register", actor="bob", target="bob")
+        await login(client, "admin", ADMIN_PASSWORD)
+
+        page = await client.get("/admin")
+        assert 'id="au-filters" method="post"' in page.text
+        script = (STATIC_DIR / "admin.js").read_text(encoding="utf-8")
+        assert 'sendJson("/api/admin/audit", "POST", {' in script
+
+        response = await client.post(url, json=criteria, headers=ORIGIN)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert [entry["target"] for entry in response.json()["items"]] == [subject]
+        invalid = await client.post(url, json={**criteria, "limit": True}, headers=ORIGIN)
+        assert invalid.status_code == 400
 
 
 @asynccontextmanager

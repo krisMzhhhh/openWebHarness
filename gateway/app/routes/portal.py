@@ -175,7 +175,7 @@ async def portal_home(request: Request) -> Response:
     if endpoint is not None:
         return RedirectResponse(url=target_url, status_code=303, headers=_NO_STORE)
     return render_launching(
-        identity.username,
+        identity.display_name,
         target_url,
         companion_download_url=request.app.state.settings.companion_download_url,
     )

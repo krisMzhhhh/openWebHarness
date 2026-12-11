@@ -16,7 +16,7 @@ import yaml
 from docker.errors import NotFound
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from sqlalchemy import Connection, select, text
+from sqlalchemy import Connection, create_engine, select, text
 
 from app.audit import AuditStore
 from app.auth.local_db import LocalDBAuth
@@ -354,7 +354,9 @@ def _make_spec(patch_yaml: str = "- id: agent-default-model\n", preset_hash: str
 # --- 1. SQLite idempotent migrator -------------------------------------------
 
 
-async def test_fresh_database_migrates_to_v2_with_all_tables_and_indexes(tmp_path: Path) -> None:
+async def test_fresh_database_migrates_to_the_latest_version_with_all_tables_and_indexes(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "fresh.db"
     db = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     try:
@@ -365,7 +367,13 @@ async def test_fresh_database_migrates_to_v2_with_all_tables_and_indexes(tmp_pat
 
         async with db.session_factory() as session:
             user_version = (await session.execute(text("PRAGMA user_version"))).scalar()
-            assert user_version == 2
+            assert user_version == LATEST_SCHEMA_VERSION
+            # v1 creates the phase-1 shape; the later steps bring ``users`` up to the model's.
+            columns = {
+                row[1]
+                for row in (await session.execute(text("PRAGMA table_info(users)"))).fetchall()
+            }
+            assert {"full_name", "department", "phone", "is_disabled"} <= columns
             tables = (
                 await session.execute(
                     text("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
@@ -490,12 +498,14 @@ async def test_legacy_phase1_sqlite_migrates_without_data_loss(
 
     db = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     try:
-        assert await db.migrate() == 2
-        assert await db.migrate() == 2
+        assert await db.migrate() == LATEST_SCHEMA_VERSION
+        assert await db.migrate() == LATEST_SCHEMA_VERSION
         async with db.session_factory() as session:
             user = (await session.execute(select(User).where(User.user_id == "alice"))).scalar_one()
             assert user.username == "alice"
             assert user.is_disabled is False
+            # The profile columns arrived with v3; an account that predates them has none.
+            assert (user.full_name, user.department, user.phone) == (None, None, None)
             role = (await session.execute(select(Role).where(Role.name == "default"))).scalar_one()
             assert role.display_name == "Default"
             audit = (await session.execute(select(AuditLog))).scalars().all()
@@ -503,6 +513,58 @@ async def test_legacy_phase1_sqlite_migrates_without_data_loss(
             assert audit[0].action == "auth.login"
     finally:
         await db.dispose()
+
+
+async def test_a_database_from_before_sign_up_gains_the_profile_columns(tmp_path: Path) -> None:
+    """Schema version 2 is what every deployment had before self-service sign-up.
+
+    Step 3 adds three columns to ``users`` and touches nothing else; running it on a
+    database that already has one of them adds nothing twice.
+    """
+    db_path = tmp_path / "v2.db"
+    url = f"sqlite:///{db_path.as_posix()}"
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            migrations._migrate_v1(conn)
+            migrations._migrate_v2(conn)
+            conn.execute(text("INSERT INTO roles (name, display_name) VALUES ('default', 'Default')"))
+            conn.execute(
+                text(
+                    "INSERT INTO users (user_id, username, password_hash, role_id, is_admin) "
+                    "VALUES ('admin', 'admin', 'argon2$abc', 1, 1)"
+                )
+            )
+            conn.exec_driver_sql("PRAGMA user_version = 2")
+    finally:
+        engine.dispose()
+
+    db = create_database(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    try:
+        assert await db.migrate() == LATEST_SCHEMA_VERSION == 3
+        async with db.session_factory() as session:
+            user = (await session.execute(select(User).where(User.user_id == "admin"))).scalar_one()
+            assert (user.username, user.password_hash, user.is_admin) == ("admin", "argon2$abc", True)
+            assert (user.full_name, user.department, user.phone) == (None, None, None)
+            # The upgraded table accepts a profile.
+            user.full_name, user.phone = "管理员", "13800138000"
+            await session.commit()
+    finally:
+        await db.dispose()
+
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            migrations._migrate_v3(conn)
+            conn.exec_driver_sql("ALTER TABLE users DROP COLUMN department")
+            migrations._migrate_v3(conn)
+            columns = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()]
+            kept = conn.execute(text("SELECT full_name, department, phone FROM users")).fetchall()
+    finally:
+        engine.dispose()
+    assert columns.count("full_name") == 1 and columns.count("phone") == 1
+    assert "department" in columns
+    assert kept == [("管理员", None, "13800138000")]
 
 
 async def test_migrator_rejects_newer_schema_version(tmp_path: Path) -> None:
@@ -538,6 +600,7 @@ async def test_a_failed_migration_step_is_rolled_back_whole(
         migrations._migrate_v2(conn)
 
     v1 = (1, migrations._migrate_v1)
+    v3 = (3, migrations._migrate_v3)
     monkeypatch.setattr(migrations, "_MIGRATIONS", (v1, (2, half_of_v2)))
     try:
         with pytest.raises(RuntimeError, match="disk full"):
@@ -553,7 +616,7 @@ async def test_a_failed_migration_step_is_rolled_back_whole(
         assert "container_runs" not in tables
 
         # The next start picks up at the failed step, not from the top.
-        monkeypatch.setattr(migrations, "_MIGRATIONS", (v1, (2, whole_of_v2)))
+        monkeypatch.setattr(migrations, "_MIGRATIONS", (v1, (2, whole_of_v2), v3))
         assert await db.migrate() == LATEST_SCHEMA_VERSION
         assert steps_run == [2, 2]
     finally:

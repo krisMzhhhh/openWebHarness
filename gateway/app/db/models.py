@@ -73,6 +73,12 @@ class User(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    # Who the account belongs to. An account created at /register logs in with an ID
+    # number, so the console shows these three instead of the login name. NULL on an
+    # account that predates them or was never given a profile (``migrations.py`` v3).
+    full_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    department: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     role: Mapped[Role] = relationship(back_populates="users")
 

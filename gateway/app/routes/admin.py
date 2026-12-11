@@ -6,7 +6,9 @@
   and the audit stream. Read-only — nothing here starts, stops or removes a
   container at an admin's request.
 - ``/api/admin/users`` and ``/api/admin/roles`` manage local accounts. Every
-  change is audited.
+  change is audited. An account may carry a profile (name, department, phone):
+  a self-registered one must, since its login name is an ID number, and the
+  console shows the name where it used to show the login name.
 
 Decoupling: accounts go through ``UserAdminProvider`` (an ``AuthProvider``
 extension), containers through ``RuntimeBackend`` and ``ActivityTracker``.
@@ -18,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Query, Request
@@ -48,7 +50,12 @@ _PATCH_FIELDS: dict[str, type] = {
     "is_admin": bool,
     "is_disabled": bool,
     "password": str,
+    "full_name": str,
+    "department": str,
+    "phone": str,
 }
+# The three an administrator may also give an account when creating it.
+_PROFILE_FIELDS = ("full_name", "department", "phone")
 
 
 def _user_admin(app: FastAPI) -> UserAdminProvider | None:
@@ -74,6 +81,9 @@ def _user_payload(info: UserInfo) -> dict[str, object]:
         "is_disabled": info.is_disabled,
         "created_at": _iso(info.created_at),
         "last_login_at": _iso(info.last_login_at),
+        "full_name": info.full_name,
+        "department": info.department,
+        "phone": info.phone,
     }
 
 
@@ -106,7 +116,7 @@ async def admin_console(request: Request) -> Response:
         return RedirectResponse(url="/login", status_code=303, headers=NO_STORE)
     if not identity.is_admin:
         return render_error(403, "无权访问", "仅管理员可查看管理后台。")
-    return HTMLResponse(render("admin.html", username=identity.username), headers=NO_STORE)
+    return HTMLResponse(render("admin.html", username=identity.display_name), headers=NO_STORE)
 
 
 @router.get("/admin/containers", include_in_schema=False)
@@ -224,7 +234,36 @@ async def audit_stream(
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    audit = _audit_store(request.app)
+    return await _audit_page(request.app, limit=limit, offset=offset, action=action, target=target)
+
+
+@router.post("/api/admin/audit")
+async def search_audit(request: Request) -> Response:
+    """Read the audit trail without putting a login name in the request URL."""
+    admin = await require_admin(request)
+    if isinstance(admin, Response):
+        return admin
+    payload = await read_json_object(request)
+    if isinstance(payload, Response):
+        return payload
+    limit = payload.get("limit", 50)
+    offset = payload.get("offset", 0)
+    action = payload.get("action")
+    target = payload.get("target")
+    if type(limit) is not int or not 1 <= limit <= AUDIT_PAGE_MAX:
+        return json_error(400, "invalid request")
+    if type(offset) is not int or offset < 0:
+        return json_error(400, "invalid request")
+    for value, max_length in ((action, AUDIT_ACTION_MAX), (target, AUDIT_TARGET_MAX)):
+        if value is not None and (not isinstance(value, str) or not 1 <= len(value) <= max_length):
+            return json_error(400, "invalid request")
+    return await _audit_page(request.app, limit=limit, offset=offset, action=action, target=target)
+
+
+async def _audit_page(
+    app: FastAPI, *, limit: int, offset: int, action: str | None, target: str | None
+) -> Response:
+    audit = _audit_store(app)
     if audit is None:
         return json_error(503, "audit unavailable")
     entries = await audit.recent(limit=limit, offset=offset, action=action, target=target)
@@ -299,12 +338,16 @@ async def create_user(request: Request) -> Response:
         return json_error(400, "invalid request")
     if not isinstance(is_admin, bool):
         return json_error(400, "invalid request")
+    # The profile is optional here; a value has to be a string (blank means "not set").
+    profile = {name: payload[name] for name in _PROFILE_FIELDS if name in payload}
+    if not all(isinstance(value, str) for value in profile.values()):
+        return json_error(400, "invalid request")
     if role not in {preset.name for preset in await _assignable_roles(request.app)}:
         return json_error(422, "unknown role")
 
     try:
         identity = await admin_api.create_user(
-            username=username, password=password, role=role, is_admin=is_admin
+            username=username, password=password, role=role, is_admin=is_admin, **profile
         )
     except UsernameTakenError:
         return json_error(409, "username already exists")
@@ -317,22 +360,9 @@ async def create_user(request: Request) -> Response:
         target=identity.username,
         detail=f"role={identity.role} is_admin={str(identity.is_admin).lower()}",
     )
-    return JSONResponse(
-        {
-            "user": _user_payload(
-                UserInfo(
-                    user_id=identity.user_id,
-                    username=identity.username,
-                    role=identity.role,
-                    is_admin=identity.is_admin,
-                    is_disabled=False,
-                    created_at=datetime.now(timezone.utc),
-                )
-            )
-        },
-        status_code=201,
-        headers=NO_STORE,
-    )
+    # Read the row back: it carries the profile as stored (trimmed) and its own timestamps.
+    created = next(user for user in await admin_api.list_users() if user.user_id == identity.user_id)
+    return JSONResponse({"user": _user_payload(created)}, status_code=201, headers=NO_STORE)
 
 
 @router.patch("/api/admin/users/{user_id}")

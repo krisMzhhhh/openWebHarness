@@ -34,6 +34,7 @@ packages = ["app"]
 "app/templates/launching.html" = "app/templates/launching.html"
 "app/templates/error.html" = "app/templates/error.html"
 "app/templates/admin.html" = "app/templates/admin.html"
+"app/templates/register.html" = "app/templates/register.html"
 # ``app/static`` needs no entry: every non-Python file under ``packages`` is
 # picked up unless a force-include adds it a second time (the build then fails).
 

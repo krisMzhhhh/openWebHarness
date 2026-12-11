@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.db.models import Base
 
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 3
 
 
 class SchemaVersionError(RuntimeError):
@@ -198,9 +198,22 @@ def _migrate_v2(conn: Connection) -> None:
     )
 
 
+def _migrate_v3(conn: Connection) -> None:
+    """Give ``users`` the three profile columns; an account that predates them keeps NULL."""
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+    for name, decl in (
+        ("full_name", "VARCHAR(64)"),
+        ("department", "VARCHAR(64)"),
+        ("phone", "VARCHAR(32)"),
+    ):
+        if name not in columns:
+            conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} {decl}"))
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[Connection], None]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
+    (3, _migrate_v3),
 )
 
 

@@ -69,6 +69,10 @@ USER_DSH = f"{USER_PREFIX}a"
 USER_STREAM = f"{USER_PREFIX}b"
 ADMIN = ("l6live-admin", "L6live-admin-password-0001")
 USER_PASSWORD = "L6live-user-password-0001"
+# A self-registered account: the sample ID number of GB 11643-1999 and what it becomes.
+SIGNUP_ID = "11010519491231002X"
+SIGNUP_PASSWORD = "L6live-signup-password-1"
+SIGNUP_CODE = "u-426695a0efdb"
 COOKIE = "__Host-openharness_session"  # COOKIE_SECURE=true, so the browser gets the __Host- cookie
 
 # The stand-in for one user's DSH: launch handshake, upload counter, SSE flood.
@@ -361,6 +365,32 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
         overview = await pages.get("/api/admin/overview")
         assert overview.status_code == 200 and "companion_online" in overview.text
 
+        # Self-service sign-up comes through the same way: its page, a real sign-up, and
+        # a session for the account it made. The number stays a login name: the account's
+        # code, which is what URLs carry, does not contain it.
+        sign_up_page = await pages.get("/register")
+        assert sign_up_page.status_code == 200 and 'action="/register"' in sign_up_page.text
+        sign_up = await pages.post(
+            "/register",
+            data={
+                "id_number": SIGNUP_ID,
+                "full_name": "注册测试",
+                "department": "测试部",
+                "phone": "13800138000",
+                "password": SIGNUP_PASSWORD,
+                "password_confirm": SIGNUP_PASSWORD,
+            },
+            headers={"origin": origin},
+        )
+        assert (sign_up.status_code, sign_up.headers.get("location")) == (303, "/login?registered=1")
+        signed_up = await pages.post(
+            "/login",
+            json={"username": SIGNUP_ID, "password": SIGNUP_PASSWORD},
+            headers={"origin": origin},
+        )
+        assert signed_up.status_code == 200, signed_up.text[:200]
+        assert signed_up.json()["user_id"] == SIGNUP_CODE
+
     # 2. >32 MiB upload + high-rate SSE abrupt disconnect over Nginx HTTPS
     async with httpx.AsyncClient(base_url=origin, verify=context, trust_env=False, timeout=60.0) as stream_client:
         login = await stream_client.post(
@@ -421,7 +451,8 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
         again = await stream_client.get(f"/u/{USER_STREAM}/anything")
         assert again.status_code == 200 and again.text == "ok", again.text[:200]
 
-    # 3. /login rate limit (30r/m + burst=10) returns 429 on rapid flood
+    # 3. /login rate limit (30r/m + burst=10) returns 429 on rapid flood. /register shares
+    #    that budget, so with it spent here the sign-up page is refused as well.
     async with httpx.AsyncClient(base_url=origin, verify=context, trust_env=False, timeout=10.0) as rl_client:
         statuses = [
             (
@@ -434,9 +465,10 @@ async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
             for _ in range(18)
         ]
         assert 429 in statuses
+        assert 429 in [(await rl_client.get("/register")).status_code for _ in range(6)]
     print(
         f"\n[live] nginx https: real DSH shell up in {boot:.1f}s, page + bundle + session/list + WebSocket "
-        f"served; gateway's own stylesheet, script and admin console served; "
+        f"served; gateway's own stylesheet, script, admin console and sign-up served; "
         f"{upload_size // (1024 * 1024)} MiB uploaded and 301 MiB refused with 413; SSE flood "
         f"dropped by the gateway when the client went"
     )

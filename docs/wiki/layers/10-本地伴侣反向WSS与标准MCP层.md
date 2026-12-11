@@ -29,6 +29,7 @@ code_paths:
   - gateway/app/routes/portal.py
   - gateway/app/routes/proxy.py
   - gateway/app/templates/launching.html
+  - gateway/app/static/portal.js
   - gateway/app/main.py
   - gateway/tests/test_layer10_companion.py
   - gateway/tests/test_layer10_live.py
@@ -41,7 +42,7 @@ code_paths:
   - companion/src/panic.mjs
   - companion/src/ws_client.mjs
   - companion/tests/companion.test.mjs
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # 第 10 层：本地伴侣反向 WSS 与标准开源 MCP 桥接（仅 Windows / Linux）
@@ -72,7 +73,7 @@ updated: 2026-12-10
   1. **连接模式**：`cli.mjs` 默认以持久化 Profile（`--browser chrome --user-data-dir <伴侣目录>/.chrome-profile`）启动有头 Chrome，员工首次登录后跨重启自动保留登录态（伴侣目录：有 `--root` 时是它，否则是用户主目录下的 `.openharness-companion/`）；同时支持 `--cdp-endpoint http://127.0.0.1:9222` 附着已运行的 Chrome（Chrome 136+ 需配合独立 `--user-data-dir`，实测伴侣被停止后原浏览器进程保持存活 `[实测值]`）及 `--extension` 扩展桥接，以及 `--no-browser` 仅启文件槽。
   2. **落盘位置**：实测 `@playwright/mcp@0.0.86` 的 25 个工具里，落盘参数名为 `filename`（覆盖截图、快照、控制台/网络日志导出与求值结果），持久化上下文的下载由 `download.saveAs` 自动落入 `--output-dir`（默认 `<伴侣目录>/browser-outputs`），CDP 模式因 `connectOverCDP(noDefaults: true)` 走浏览器默认下载目录 `[实测值]`。文件能落在哪由官方浏览器服务自己的 `--output-dir` 边界决定，伴侣不再另加约束。
   3. **权限边界**：复用登录态意味着云端智能体以员工身份操作内网网页；2026-12-08 起伴侣不做任何拦截，`browser_run_code_unsafe` 在内的全部浏览器工具可用，`browser_file_upload` 能上传本机任意可读文件（官方 `@playwright/mcp` 对读路径无限制，即使传了 `--root` 也不受该目录约束，见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。向非受信用户开放前须先完成三期模块 B。角色技能 `data/presets/default/skills/companion/SKILL.md` 告诉模型这组工具操作的是员工本人的电脑，`companion/README.md` 写明了权限边界。
-- **网页端「停止」转发与门户提示**：`gateway/app/routes/proxy.py` 在转发 `POST /u/{user}/api/session/cancel` 时同步经反向 WSS 发送 `stop` 信号并中止在途伴侣 RPC（记录 `companion.web_stop` 审计）；伴侣收到 `stop` 后立即强杀运行中的 MCP 子进程并由监督器自动拉起新进程待命（不触发永久 Panic 断连）；`gateway/app/templates/launching.html` 已补充「先启动本地伴侣并完成配对，再打开工作空间」提示（[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]）。
+- **网页端「停止」转发**：`gateway/app/routes/proxy.py` 转发 `POST /u/{user}/api/session/cancel` 时，经反向 WSS 发送 `stop` 中止在途伴侣 RPC，并记录 `companion.web_stop`。伴侣终止 MCP 子进程，监督器拉起新进程待命。门户配对流程见 [[12-门户焕新与统一管理后台层]] §1。
 - **免装环境分发**：新增 `companion/scripts/package.mjs`（`npm run package`），构建含便携 Node 运行时、离线 `node_modules`、`start-companion.cmd/.sh`、`companion.config.example.json` 与 SHA-256 `manifest.json` 的 Windows / Linux 便携分发包（显式拒绝 macOS）。Windows 代码签名与内网分发渠道仍待上线前确认。
 - **现行验收结论（2026-12-10，`gb/06`，Windows / Docker Desktop `[实测值]`）**：
   - **离线单测**：`gateway/tests/test_layer10_companion.py` 全绿，`node --test companion/tests/companion.test.mjs` `11` 通过。
