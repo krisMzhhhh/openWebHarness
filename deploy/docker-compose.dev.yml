@@ -28,12 +28,23 @@ services:
       - docker-socket-proxy
     volumes:
       - ../data:/data
+    # deploy/.env is the one configuration file: Compose reads the ${...} values
+    # below from it and hands it to the gateway whole. A value set in
+    # `environment` wins over the same name in the file. The file is optional so
+    # that `compose config` also works before it has been created.
+    env_file:
+      - path: .env
+        required: false
     environment:
+      # Fixed for the containerised gateway; the same names in deploy/.env do not change them.
+      # Settings accepts only these exact uppercase environment names for the fixed keys.
       COOKIE_SECURE: "true"
+      ALLOW_INSECURE_COOKIES: "false"
       MAX_BODY_MB: "300"
+      REAPER_ENABLED: ${REAPER_ENABLED:-true}
       DATA_DIR: /data
       HOST_DATA_DIR: ${HOST_DATA_DIR:-}
-      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://localhost:8443}
+      PUBLIC_ORIGIN: &public_origin ${PUBLIC_ORIGIN:-https://localhost:${NGINX_HTTPS_PORT:-8443}}
       INTERNAL_GATEWAY_URL: ${INTERNAL_GATEWAY_URL:-http://gateway:8080}
       GATEWAY_SECRET: ${GATEWAY_SECRET:-}
       COMPANION_SLOTS: ${COMPANION_SLOTS:-fs,browser}
@@ -72,6 +83,9 @@ services:
 
   nginx:
     image: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    environment:
+      PUBLIC_ORIGIN: *public_origin
+      NGINX_ENVSUBST_FILTER: "^PUBLIC_ORIGIN$"
     depends_on:
       gateway:
         condition: service_healthy
@@ -79,7 +93,7 @@ services:
       - "${NGINX_HTTPS_PORT:-8443}:443"
       - "${NGINX_HTTP_PORT:-8088}:80"
     volumes:
-      - ./nginx/dsh-portal.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/dsh-portal.conf:/etc/nginx/templates/default.conf.template:ro
       - ./nginx/certs:/etc/nginx/certs:ro
     networks:
       - edge

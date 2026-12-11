@@ -138,6 +138,7 @@ def test_same_origin_compares_host_and_fails_closed() -> None:
     assert not same_origin("portal.local", "https://portal.local:8443")
     assert not same_origin("testserver", "http://testserver:99999")
     assert not same_origin("testserver", "http://testserver:abc")
+    assert not same_origin("testserver", "http://[testserver")
     assert not same_origin("testserver", None, "http://testserver:99999/login")
     assert not same_origin("testserver", "http://evil.example")
     assert not same_origin("127.0.0.1:8080", "http://127.0.0.1")

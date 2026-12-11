@@ -257,6 +257,9 @@ async def container_restart(request: Request) -> JSONResponse:
                     await asyncio.shield(pending)
                 except Exception:  # noqa: BLE001 — stop proceeds based on current runtime state
                     pass
+        if injector is None:
+            raise PresetLoadError("preset injector unavailable")
+        spec = await _render_spec(request.app, injector, identity.role, identity.user_id)
         # The restart is user activity, and it holds no in-flight slot while
         # it stops the container. Stamp the clock first, or the reaper may
         # mistake the about-to-restart container for an idle one.
@@ -266,9 +269,6 @@ async def container_restart(request: Request) -> JSONResponse:
         await safe_record_stop(duration, identity.user_id, reason="user_restart")
         if handshake is not None:
             handshake.invalidate(identity.user_id)
-        if injector is None:
-            raise PresetLoadError("preset injector unavailable")
-        spec = await _render_spec(request.app, injector, identity.role, identity.user_id)
         await runtime.ensure_running(identity.user_id, role=identity.role, spec=spec)
         await safe_record_start(
             duration,

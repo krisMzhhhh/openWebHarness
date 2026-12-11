@@ -12,7 +12,6 @@ code_paths:
   - deploy/nginx/dsh-portal.conf
   - deploy/docker-compose.dev.yml
   - deploy/.env.dev.example
-  - gateway/.env.example
   - gateway/app/config.py
   - gateway/app/auth/session.py
   - gateway/app/companion/__init__.py
@@ -50,7 +49,7 @@ updated: 2026-12-11
 > 作为二期头号核心亮点前置交付，拆为 **10a（桥接内核 + 本地文件生成）** 与 **10b（本机 Playwright 浏览器 + 便携打包）** 两小步闭环，预估工期 `5~6` 天 `[预估区间]`。
 
 ## 1. 边界与前置铁律
-- **操作系统边界**：服务端与本地伴侣客户端**仅支持 Windows 与 Linux**，不含任何 macOS 代码或构建目标。
+- **平台**：本地伴侣只支持 Windows 与 Linux，网关按 Linux 容器部署。
 - **开放范围（2026-12-07 拍板）**：伴侣不设白名单，能登录的员工都可以配对。横向隔离在三期模块 B 才落地，所以向非受信用户（比如外部合作方）开放之前，必须先完成模块 B（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
 - **零插件入侵、零重复造轮子**：不向容器安装任何额外 DSH 插件，客户端不自行编写文件读写或浏览器控制底层逻辑，100% 原装托管官方开源 `@modelcontextprotocol/server-filesystem` 与 `@playwright/mcp`（依据见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）。
 - **运行前提**：容器与网关同处 `DOCKER_NETWORK`（默认 `openharness`），伴侣常开（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）。本层开发与测试均在容器化网关下进行，本机联调须带 `deploy/docker-compose.source.yml`（[[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]]）。
@@ -63,7 +62,7 @@ updated: 2026-12-11
   1. 员工登录后签发/刷新配对令牌（持久化哈希至 `companion_devices`），客户端主动外呼连接 `WSS /api/companion/ws`（单活绑定、心跳保活、断连清槽）；
   2. 暴露内部端点 `/internal/mcp/companion/{user_id}/{slot}`，**强制同时校验每容器令牌与请求源 IP == `DockerBackend` 当前记录的该用户容器 IP**；令牌由网关密钥派生，网关重启后不换壳也有效（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]]）；伴侣未在线时返回可读引导说明，不中断对话——**只在伴侣在线时列出过工具、之后才掉线的情况下成立**：工具结果为 `Error: 本地伴侣未连接：…`（`isError: true`），本轮对话照常结束 `[实测值]`（2026-12-06 探针原型 P2-4；2026-12-07 生产代码复测）。工作空间启动时伴侣就不在线的，模型拿到的是 `unknown tool`；启动约 `152` 秒后 DSH 放弃重连，伴侣再上线也接不上，要重启工作空间——已拍板先不改代码，仅用门户提示与 `xfail` 守门，见 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]；
   3. `DockerBackend` 向容器注入每用户独立的派生令牌（环境变量）；伴侣地址与 MCP 条目由网关按用户渲染成 `insert` 静态 `dsh-mcp-client` 行，补丁里用 `!!js` 表达式从环境变量取令牌，不在 `entrypoint.sh` 里合并 `[实测值]`（2026-12-06，P2-6；见 [[ADR-004-内置LLM计量代理与纯文本预设快照]] 决策 2）。每条静态行都要带 `startupTimeoutMs`（规划 `4000` `[规划配置值]`），网关端点对未配对的用户要立刻拒绝，否则会拖住容器启动（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）。
-- **客户端与文件范围（2026-12-08 拍板：不做拦截，权限由员工自己负责）**：托管 `server-filesystem`；不传 `--root` 时覆盖本机全部磁盘（Windows 自动探测所有可用盘符，Linux 为 `/`），传了则只限这一个目录、由官方服务自己守住边界。伴侣不拦截、不弹确认，工具调用原样转发（见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。急停以网页端的「停止」为全局终止：在网页上点停止，网关经反向 WSS 通知伴侣终止本地子进程，不做全局快捷键 `[规划配置值]`（2026-12-07 拍板，已实现并真机验证 `[实测值]`）；伴侣控制台里现有的 `Ctrl+P` 急停暂时保留。
+- **客户端与文件范围**：文件槽由官方 `server-filesystem` 控制范围。员工配置看 `companion/README.md`，开放边界见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3。网页「停止」会通知伴侣终止本地任务，控制台另有 `Ctrl+P` 急停。网页停止转发已真机验证 `[实测值]`。
 
 - **10a 现行实现（2026-12-08，`gb/06`）**：网关侧是 `gateway/app/companion/`（配对令牌 SHA-256 持久化、停用态 `503`、单活 WSS、双校验内部端点、`owhc_`/`owht_` 脱敏、`hello.slots` 正则/上限校验与内存已上报槽位表、动态渲染 `COMPANION_SLOTS ∪ online_slots`）与 `routes/companion.py`（先做双校验鉴权再验槽位防未授权探测）；`session.py` 只豁免 `/internal/` 与 `/api/companion/ws` 升级；`DockerBackend` 注入 `openharness.shell-id` 与派生令牌；`deploy/nginx/dsh-portal.conf` 封外部 `/internal/`、放行伴侣 `wss://`；`companion/src/` 是纯 Node ESM 反向 WSS 壳（支持 `companion.config.json` 的 `mcpServers` 显式配置化插槽：内置 `filesystem`/`playwright` 与任意自定义本机 `stdio` MCP，无 `mcpServers` 时兼容旧配置；`McpChild` 崩溃后按 `0.5`→`15` 秒退避自重启、可选 `--root` 全盘发现、`PanicController`）。`bridge.py` 里的 `cached_tools` / `_tool_cache` 暂留，供日后修 [[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]] 使用。
 
@@ -74,7 +73,7 @@ updated: 2026-12-11
   2. **落盘位置**：实测 `@playwright/mcp@0.0.86` 的 25 个工具里，落盘参数名为 `filename`（覆盖截图、快照、控制台/网络日志导出与求值结果），持久化上下文的下载由 `download.saveAs` 自动落入 `--output-dir`（默认 `<伴侣目录>/browser-outputs`），CDP 模式因 `connectOverCDP(noDefaults: true)` 走浏览器默认下载目录 `[实测值]`。文件能落在哪由官方浏览器服务自己的 `--output-dir` 边界决定，伴侣不再另加约束。
   3. **权限边界**：复用登录态意味着云端智能体以员工身份操作内网网页；2026-12-08 起伴侣不做任何拦截，`browser_run_code_unsafe` 在内的全部浏览器工具可用，`browser_file_upload` 能上传本机任意可读文件（官方 `@playwright/mcp` 对读路径无限制，即使传了 `--root` 也不受该目录约束，见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。向非受信用户开放前须先完成三期模块 B。角色技能 `data/presets/default/skills/companion/SKILL.md` 告诉模型这组工具操作的是员工本人的电脑，`companion/README.md` 写明了权限边界。
 - **网页端「停止」转发**：`gateway/app/routes/proxy.py` 转发 `POST /u/{user}/api/session/cancel` 时，经反向 WSS 发送 `stop` 中止在途伴侣 RPC，并记录 `companion.web_stop`。伴侣终止 MCP 子进程，监督器拉起新进程待命。门户配对流程见 [[12-门户焕新与统一管理后台层]] §1。
-- **免装环境分发**：新增 `companion/scripts/package.mjs`（`npm run package`），构建含便携 Node 运行时、离线 `node_modules`、`start-companion.cmd/.sh`、`companion.config.example.json` 与 SHA-256 `manifest.json` 的 Windows / Linux 便携分发包（显式拒绝 macOS）。Windows 代码签名与内网分发渠道仍待上线前确认。
+- **启动与分发**：MCP 初始化失败会清理子进程，WSS 启动失败会清理已启动的槽位。Windows/Linux 便携包由 `companion/scripts/package.mjs` 生成，使用步骤见 `companion/README.md`。
 - **现行验收结论（2026-12-10，`gb/06`，Windows / Docker Desktop `[实测值]`）**：
   - **离线单测**：`gateway/tests/test_layer10_companion.py` 全绿，`node --test companion/tests/companion.test.mjs` `11` 通过。
   - **真机生产拓扑**（`gateway/tests/test_layer10_live.py`，公共脚手架 `tests/_live_stack.py`，`6` 通过、`1` 预期失败，`77.92s`~`80.26s`，早期记录见 [[live_tests_windows_docker_desktop]] 与 [[dsh_sandbox_landlock_recheck]]）：① 内部端点五种伪造全 `403`；② 云端智能体经伴侣在员工机写文件（目录外由官方 filesystem 服务拒绝）、网关重启后旧壳照常调通、伴侣退出得可读引导（`266` ms）；③ 默认预设 `workspace-write` 限制容器命令仅写工作区与 `/tmp`；④ Nginx 封锁外部 `/internal/` 并承载伴侣 `wss://`；⑤ 伴侣托管本机 Chrome 完成导航/DOM 读取/截图落盘，直通 `browser_run_code_unsafe` 等全工具，网页 `session/cancel` 转发 `stop` 后子进程自动恢复；⑥ 仅开 `fs` 槽的伴侣对着 `fs,browser` 配置时，网关对缺席槽位回「已连接、零工具」与引导，文件槽照常可用；⑦ 启动时伴侣离线呈 `xfail(strict=True)`（[[PIT-031-工作空间启动时伴侣不在线DSH不登记伴侣工具]]）。
@@ -100,7 +99,7 @@ updated: 2026-12-11
 - [[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]] — `SKILL.md` 开头没有 YAML 文件头时，DSH 把整份技能忽略，模型永远看不到
 - [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] — 仓库目录带「低完整性」标签时，真机测试全部静默跳过，Python 连不上 Docker
 - [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] — 底层模块为了拿一个常量去 import 上层的包，会形成循环导入，换一个入口才报 `ImportError`
-- [[PIT-013-Telemetry枚举非法]] — 镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
+- [[PIT-013-Telemetry枚举非法]] — 旧镜像的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 - [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
 - [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]] — 不带 `docker-compose.source.yml` 启动时，网关跑的是镜像里的旧代码，改完重启也不生效
 <!-- kb:pits:end -->

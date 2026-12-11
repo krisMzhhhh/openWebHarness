@@ -11,7 +11,7 @@ USER root
 COPY --chmod=0755 docker/dsh/entrypoint.sh /usr/local/bin/dsh-entrypoint
 
 # Default offline-safe telemetry posture (no external OTLP export in LAN)
-ENV DSH_TELEMETRY_MODE=OFF \
+ENV DSH_TELEMETRY_MODE=DISABLED \
     DSH_PATCH_FILE=/etc/openharness/cordis.patch.yml
 
 USER node

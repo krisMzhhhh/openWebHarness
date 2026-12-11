@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import case, delete, func, select
 
@@ -186,7 +187,8 @@ class LlmUsageStore:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._utc_offset = timedelta(hours=utc_offset_hours)
         self._queue: asyncio.Queue[UsageRecord | object] = asyncio.Queue(maxsize=max_queue_size)
-        self._pending_by_user: dict[str, int] = {}
+        self._pending_by_user: dict[str, Counter[date]] = {}
+        self._usage_lock = asyncio.Lock()
         self._writer_task: asyncio.Task[int] | None = None
         self._direct_tasks: set[asyncio.Task[None]] = set()
         self._flushing = False
@@ -201,21 +203,27 @@ class LlmUsageStore:
         if self._writer_task is None or self._writer_task.done():
             self._writer_task = asyncio.create_task(self._writer_loop())
 
+    def _pending_day(self, record: UsageRecord) -> date | None:
+        if record.source_type != "user" or record.total_tokens <= 0 or record.created_at is None:
+            return None
+        return (_to_naive_utc(record.created_at) + self._utc_offset).date()
+
     def _add_pending(self, record: UsageRecord) -> None:
-        if record.source_type == "user" and record.total_tokens > 0:
-            self._pending_by_user[record.user_id] = (
-                self._pending_by_user.get(record.user_id, 0) + record.total_tokens
-            )
+        day = self._pending_day(record)
+        if day is not None:
+            self._pending_by_user.setdefault(record.user_id, Counter())[day] += record.total_tokens
 
     def _release_pending(self, records: list[UsageRecord]) -> None:
         for record in records:
-            if record.source_type != "user" or record.total_tokens <= 0:
+            day = self._pending_day(record)
+            pending = self._pending_by_user.get(record.user_id)
+            if day is None or pending is None:
                 continue
-            remaining = self._pending_by_user.get(record.user_id, 0) - record.total_tokens
-            if remaining <= 0:
+            pending[day] -= record.total_tokens
+            if pending[day] <= 0:
+                del pending[day]
+            if not pending:
                 self._pending_by_user.pop(record.user_id, None)
-            else:
-                self._pending_by_user[record.user_id] = remaining
 
     def _to_orm(self, record: UsageRecord) -> LlmUsageEvent:
         created = _to_naive_utc(record.created_at) if record.created_at else _to_naive_utc(self._now_utc())
@@ -237,7 +245,7 @@ class LlmUsageStore:
         if not batch:
             return 0
         try:
-            async with self._db.session_factory() as session:
+            async with self._usage_lock, self._db.session_factory() as session:
                 session.add_all([self._to_orm(item) for item in batch])
                 await session.commit()
             return len(batch)
@@ -410,7 +418,11 @@ class LlmUsageStore:
         day_start, month_start = self.quota_window_starts(now)
         day_start_naive = _to_naive_utc(day_start)
         month_start_naive = _to_naive_utc(month_start)
-        async with self._db.session_factory() as session:
+        quota_day = (day_start_naive + self._utc_offset).date()
+        quota_month = (month_start_naive + self._utc_offset).date()
+        # Read the ledger and pending totals together so a committing batch
+        # cannot be counted twice or fall between the two reads.
+        async with self._usage_lock, self._db.session_factory() as session:
             row = (
                 await session.execute(
                     select(
@@ -434,10 +446,14 @@ class LlmUsageStore:
                     )
                 )
             ).one()
-
-        pending = self._pending_by_user.get(user_id, 0)
-        daily_used = int(row[0] or 0) + pending
-        monthly_used = int(row[1] or 0) + pending
+            daily_used, monthly_used = int(row[0] or 0), int(row[1] or 0)
+            pending = self._pending_by_user.get(user_id)
+            if pending:
+                for day, tokens in pending.items():
+                    if day >= quota_day:
+                        daily_used += tokens
+                    if day >= quota_month:
+                        monthly_used += tokens
         return daily_used, monthly_used
 
     async def check_quota(

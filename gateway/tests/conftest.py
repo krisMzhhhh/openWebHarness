@@ -16,10 +16,10 @@ from app.config import Settings
 from app.db import database as database_module
 from app.db.database import Database
 
-# Tests must not depend on a developer's gateway/.env (PUBLIC_ORIGIN,
-# BOOTSTRAP_ADMIN_*, ...), which Settings would otherwise pick up silently from
-# the working directory. No env file for the whole run; a test that wants one
-# passes ``_env_file=...`` explicitly.
+# Settings reads no env file of its own; a containerised gateway gets every
+# setting from deploy/.env through Compose. Keep env_file off for the run as
+# well, so no stray gateway/.env can ever leak in; a test that wants one passes
+# ``_env_file=...`` explicitly.
 Settings.model_config["env_file"] = None
 
 # The background Reaper lists containers the moment an app starts. Tests drive

@@ -1784,8 +1784,8 @@ async def test_roles_list_shows_who_holds_each_role(apps: Apps) -> None:
         await create(client, "bob", password=BOB_PASSWORD)
         await create(client, "carol", password="carol-secret-1", role="viewer")
         roles = (await client.get("/api/admin/roles")).json()["roles"]
-        # Only roles whose preset loads are offered, so the bootstrap admin's own is not.
-        assert [(role["name"], role["users"]) for role in roles] == [("default", 1), ("viewer", 1)]
+        # The fresh admin also uses the bundled default preset.
+        assert [(role["name"], role["users"]) for role in roles] == [("default", 2), ("viewer", 1)]
         assert roles[0]["display_name"] == "Default"
 
 
@@ -1867,6 +1867,25 @@ async def test_a_restart_closes_the_run_interval_and_opens_a_new_one(apps: Apps)
         ("user_restart", START, START + timedelta(minutes=5)),
         (None, START + timedelta(minutes=5), None),
     ]
+
+
+@pytest.mark.parametrize("broken_yaml", ["models: [\n", "name: default\n"])
+async def test_a_restart_with_an_invalid_preset_keeps_the_running_container(
+    apps: Apps, broken_yaml: str
+) -> None:
+    h = apps()
+    async with running(h.app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        me = (await client.get("/api/me")).json()
+        assert me["role"] == "default" and me["is_admin"] is True
+        assert (await client.post("/api/me/container/launch", headers=ORIGIN)).status_code == 200
+
+        preset = h.app.state.settings.presets_dir / "default" / "preset.yaml"
+        preset.write_text(broken_yaml, encoding="utf-8")
+        response = await client.post("/api/me/container/restart", headers=ORIGIN)
+        assert response.status_code == 503
+        assert h.runtime.state("admin") == "running"
+        assert h.calls("stop") == []
 
 
 # --- assembly ------------------------------------------------------------------

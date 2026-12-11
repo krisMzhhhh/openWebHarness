@@ -1,34 +1,26 @@
 # openWebHarness
 
-把原生 DSH（DeepSeek Harness）以「一人一容器」的方式安全分发给每位成员——100% 保留原生功能与插件市场，纯局域网断网可用，按角色预置能力，空闲自动回收。
+OpenWebHarness 在受信内网中为每位员工提供独立的原生 DSH 工作空间，包含角色预设、空闲回收、模型计量和管理后台。Windows 与 Linux 可使用本地伴侣。生产断网整包、私有插件源和非受信多租户隔离的交付状态见[三期路线](./docs/wiki/layers/99-三期选装模块路由.md)。
 
-## 项目文档与 Obsidian CLI 知识库
+## 本机开发
 
-本仓库将 **`docs/` 目录同时作为 Obsidian Vault（知识库）**，与代码同仓版本化管理，并用官方 Obsidian CLI（Obsidian v1.12+）做检索与防断链重构：
+1. 从仓库根目录生成本地 TLS 证书，并构建默认预设使用的 DSH 镜像。
 
-### 一次性本地启用步骤（Windows / macOS）
-1. 在 Obsidian（要求 **v1.12.4+**）中选择 **「打开本地仓库」→ 指向本项目的 `docs/` 文件夹**。
-2. 在 Obsidian 中进入 **Settings → General → Advanced（设置 → 通用 → 高级）**：
-   - 打开 **Command line interface（命令行界面）** 开关；
-   - 点击 **Register CLI** 将 `obsidian` 注册到系统命令行（未注册 PATH 时 `scripts/kb.py` 也会自动定位 Windows 的 `%LOCALAPPDATA%\Programs\obsidian\Obsidian.com`）。
-3. 在终端验证连接：
    ```bash
-   python scripts/kb.py status
+   python scripts/gen_self_signed_cert.py
+   docker build -f docker/dsh/Dockerfile -t openharness-dsh:dsh-v0.2.2-rc.5 .
    ```
 
-### 知识库目录结构
-- `docs/raw/`（只读的方案原文：一期 `openWebHarness-v1*.md`，二期 `openWebHarness-v2*.md`，三期 `openWebHarness-v3-roadmap.md`）
-- `docs/reports/`（实测报告，写完不再改）
-- `docs/wiki/`（原子笔记：`contracts/` 契约、`decisions/` 决策记录、`layers/` 开发卡、`pitfalls/` 踩坑记录）
-- `docs/index.md`（知识库地图，列出每一篇笔记，100 行以内）
-- `docs/status.md`（当前进度与下一步）、`docs/log.md`（变更时间线，只追加）
+2. 复制 [Compose 环境变量模板](./deploy/.env.dev.example) 为 `deploy/.env`。这是整个项目唯一的配置文件，网关的设置和编排的设置都写在这里；模板里注释掉的行是各项默认值，取消注释即可修改。首次启动前填写宿主机 `data` 的绝对路径、首启管理员凭据和受限模型子 Key。默认预设的模型地址在 [preset.yaml](./data/presets/default/preset.yaml) 中配置。`PUBLIC_ORIGIN` 的端口须匹配对外 HTTPS 端口，域名或 IP 须包含在证书 SAN 中。
 
-知识库的规则只在 `.agents/skills/openharness-kb/SKILL.md` 维护一份：每份文档回答什么问题、谁来写、Frontmatter 规范、坑笔记怎么写。
+3. 启动开发栈，浏览器打开 `PUBLIC_ORIGIN`（默认 `https://localhost:8443`）。
 
-## AI Agent 协作入口
+   ```bash
+   docker compose --env-file deploy/.env -f deploy/docker-compose.dev.yml -f deploy/docker-compose.source.yml up -d
+   ```
 
-新 Agent 进入本仓库时，先读根目录 [`AGENTS.md`](./AGENTS.md)，再按 `.agents/skills/openharness-kb/SKILL.md` 操作，脚本入口是 [`scripts/kb.py`](./scripts/kb.py)：
-- **冷启动**：依次读 `AGENTS.md` → `docs/status.md` → `docs/index.md`，再读 status 指向的开发卡和卡里的“动手前必读的坑”；
-- **检索与体检**：`scripts/kb.py search/backlinks/links/tags`（底层调用官方 Obsidian CLI 索引，支持 `path:`、`tag:`、`[属性:值]` 过滤；无界面 Linux/CI 自动降级为关键词检索），`scripts/kb.py lint` 检查断链、孤立页、Frontmatter 与预算；
-- **收尾**：谁完成谁刷新——更新本层笔记，把新笔记登记进 `docs/index.md`，改 `docs/status.md` 里和自己工作相关的行，在 `docs/log.md` 末尾追加；新增或改动坑笔记后运行 `scripts/kb.py sync`，由它生成地图坑表和各开发卡的“动手前必读的坑”；
-- **防断链**：重命名或移动笔记必须走 `scripts/kb.py move/rename`（自动更新全库 `[[双链]]`）。
+运行离线测试可在根目录用 `uv sync --package openharness-gateway --extra dev` 安装测试依赖，然后在 `gateway/` 下执行 `uv run pytest`，在 `companion/` 下执行 `npm test`。伴侣的配置和打包见[本地伴侣指南](./companion/README.md)。
+
+## 项目文档
+
+从[接力看板](./docs/status.md)查看进度，从[知识库地图](./docs/index.md)按主题查阅。将 `docs/` 作为 Obsidian 仓库打开即可浏览双链。协作和 CLI 操作见 [AGENTS.md](./AGENTS.md) 与[知识库手册](./.agents/skills/openharness-kb/SKILL.md)。

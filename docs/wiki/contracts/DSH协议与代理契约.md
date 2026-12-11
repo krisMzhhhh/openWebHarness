@@ -21,7 +21,7 @@ code_paths:
   - gateway/app/proxy/ws_proxy.py
   - gateway/tests/test_reaper_live.py
   - scripts/verify_v2_contracts.py
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # DSH 协议与代理契约
@@ -32,7 +32,7 @@ updated: 2026-12-10
 - **端口与版本锁**：DSH Web 监听 `:3080` `[上游锁定值]`，版本与基础镜像 digest 统一锁在 `docker/dsh/versions.env`（`PNPM_VERSION=11.28.5`、`node:24-trixie-slim` `[上游锁定值]`）。
 - **禁止通配符绑定**：DSH 拒绝监听 `0.0.0.0` `[上游锁定值]`，`entrypoint.sh` 须动态探测容器首个非回环 IPv4（`--network none` 诊断时回退 `127.0.0.1`），并显式传入 `--public-url` 与 `--trusted-host`。
 - **就绪探活走 `/favicon.svg`**：不带 Cookie 访问 `/` 恒返回 `401` `[上游锁定值]`，调度层探活必须轮询 `GET /favicon.svg`（返回 `200` 即就绪）。
-- **telemetry 枚举**：`DSH_TELEMETRY_MODE` 只接受 `FEEDBACK_ONLY` / `DISABLED`。镜像默认的 `OFF` 会让 `session-telemetry-otel` 激活失败（非致命，Web 仍就绪），调度层启动容器时须显式注入 `DISABLED` `[实测值]`（2026-12-05，详见 [[PIT-013-Telemetry枚举非法]]）。
+- **telemetry 枚举**：`DSH_TELEMETRY_MODE` 接受 `FEEDBACK_ONLY` / `DISABLED` `[实测值]`（2026-12-05，见 [[PIT-013-Telemetry枚举非法]]）。镜像和调度层均默认 `DISABLED`。旧镜像的 `OFF` 会导致 `session-telemetry-otel` 激活失败。
 
 ## 2. 服务端免密握手（Launch Token → `dsh-auth-*`）
 - **日志抓取**：扫描容器尾部最多 `2000` 行日志 `[上游锁定值]`，按正则 `dsh web:\s+(?P<url>https?://\S+)` 提取**最后一条**匹配中的 `?token=`（防重启命中旧凭证）。

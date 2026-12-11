@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+from pydantic import ValidationError
 
 from app.presets.schemas import RolePreset
 
@@ -52,10 +53,16 @@ class PresetManager:
         path = root / "preset.yaml"
         if not path.is_file():
             raise PresetLoadError(f"preset not found: {role}")
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise PresetLoadError(f"cannot read preset YAML: {role}") from exc
         if not isinstance(loaded, dict):
             raise PresetLoadError("preset.yaml must be a mapping")
-        preset = RolePreset.model_validate(loaded)
+        try:
+            preset = RolePreset.model_validate(loaded)
+        except ValidationError as exc:
+            raise PresetLoadError(f"invalid preset fields: {role}") from exc
         if preset.name != role:
             raise PresetLoadError("preset name must match its directory")
         skills = (root / preset.skills_dir).resolve()

@@ -156,6 +156,7 @@ class _FakeContainer:
             "Name": f"/{name}",
             "Image": engine.image_id,
             "Config": {"Image": image, "Labels": dict(labels), "Env": kwargs.get("environment", {})},
+            "HostConfig": {"NetworkMode": kwargs.get("network", "default")},
             "State": {"Status": "created", "Running": False, "ExitCode": 0},
             "NetworkSettings": {"Networks": {}, "Ports": {}},
         }

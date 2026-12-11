@@ -55,6 +55,7 @@ export class McpChild extends EventEmitter {
     this.child.stdout.on("data", (chunk) => this._onStdout(chunk));
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk) => this._onStderr(chunk));
+    this.child.stdin.on("error", (err) => this._failAllPending(err));
 
     this.child.on("exit", (code, signal) => {
       this.exited = true;
@@ -69,21 +70,29 @@ export class McpChild extends EventEmitter {
       this.emit("error", err);
     });
 
-    const initReply = await this.request(
-      {
-        jsonrpc: "2.0",
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "openharness-companion", version: "0.1.0" },
+    try {
+      const initReply = await this.request(
+        {
+          jsonrpc: "2.0",
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "openharness-companion", version: "0.1.0" },
+          },
         },
-      },
-      this.initTimeoutMs
-    );
-    this.serverInfo = initReply?.result || {};
-    this._writeJson({ jsonrpc: "2.0", method: "notifications/initialized" });
-    return this.serverInfo;
+        this.initTimeoutMs
+      );
+      if (initReply?.error || !initReply?.result || typeof initReply.result !== "object") {
+        throw new Error(`MCP child ${this.slot} rejected initialization`);
+      }
+      this.serverInfo = initReply.result;
+      this._writeJson({ jsonrpc: "2.0", method: "notifications/initialized" });
+      return this.serverInfo;
+    } catch (err) {
+      this.killImmediate();
+      throw err;
+    }
   }
 
   async request(message, timeoutMs = 60000) {
@@ -127,10 +136,11 @@ export class McpChild extends EventEmitter {
   }
 
   killImmediate() {
+    if (this._stopped) return;
     this._stopped = true;
     const proc = this.child;
     this._failAllPending(new Error(`MCP child ${this.slot} terminated`));
-    if (!proc || proc.exitCode !== null) return;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
     if (process.platform === "win32" && proc.pid) {
       try {
         spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {

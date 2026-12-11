@@ -346,13 +346,13 @@ def readiness_in_network(client: docker.DockerClient, network: str, labels: dict
 class OwnShells(DockerBackend):
     """A ``DockerBackend`` for gateway parts assembled next to a real deployment.
 
-    The gateway finds its shells by label alone, which is right in production,
-    where one gateway owns an engine. Assembled in a test on a machine that also
-    runs a real stack, it would treat that stack's shells as its own, and a
-    sweep would retire them by the test's clock: on 2026-12-10 one removed a
-    stopped shell of the developer's own stack (the volume stayed). So this
-    backend only ever lists — counts, adopts, sleeps or removes — shells whose
-    user id starts with ``user_prefix``.
+    On 2026-12-10 the gateway matched its shells by label alone, so a backend
+    assembled in a test on a machine that also ran a real stack treated that
+    stack's shells as its own, and a sweep retired a stopped shell of the
+    developer's own stack (the volume stayed). Since 2026-12-11 the gateway also
+    checks the network, and these tests use one of their own; the prefix stays as
+    the second guard. This backend only ever lists — counts, adopts, sleeps or
+    removes — shells whose user id starts with ``user_prefix``.
     """
 
     def __init__(self, settings: Any, *, user_prefix: str, **options: Any) -> None:
@@ -770,16 +770,18 @@ def start_nginx(
         network=stack.network_edge,
         labels=stack.labels,
         ports=ports,
+        environment={
+            "PUBLIC_ORIGIN": f"https://127.0.0.1:{https_port}",
+            "NGINX_ENVSUBST_FILTER": "^PUBLIC_ORIGIN$",
+        },
         volumes={
             str((REPO_ROOT / "deploy" / "nginx" / "dsh-portal.conf").resolve()): {
-                "bind": "/etc/nginx/conf.d/default.conf",
+                "bind": "/etc/nginx/templates/default.conf.template",
                 "mode": "ro",
             },
             str(certs.resolve()): {"bind": "/etc/nginx/certs", "mode": "ro"},
         },
     )
-    exit_code, output = nginx.exec_run("nginx -t")
-    assert exit_code == 0, output
     context = ssl.create_default_context(cafile=str(certs / "portal.crt"))
     await_http(
         f"https://127.0.0.1:{https_port}/healthz",
@@ -787,6 +789,8 @@ def start_nginx(
         nginx.logs().decode("utf-8", errors="replace")[-1500:],
         verify=context,
     )
+    exit_code, output = nginx.exec_run("nginx -t")
+    assert exit_code == 0, output
     return nginx, https_port, context
 
 

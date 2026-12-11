@@ -282,6 +282,27 @@ test("McpChild: a command that cannot be spawned rejects start() instead of cras
   );
 });
 
+test("McpChild terminates a process that rejects initialization", async () => {
+  const child = new McpChild({
+    slot: "broken",
+    command: process.execPath,
+    args: ["-e", `
+      process.stdin.once("data", (data) => {
+        const { id } = JSON.parse(data);
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603 } }) + "\\n");
+      });
+      process.stdin.resume();
+    `],
+    cwd: os.tmpdir(),
+  });
+  try {
+    await assert.rejects(() => child.start(), /rejected initialization/);
+    await waitFor(() => child.exited);
+  } finally {
+    child.killImmediate();
+  }
+});
+
 test("CompanionClient end-to-end: auth, script pass-through, reconnect, child restart, and Panic Stop", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "owh-client-"));
   const gw = createMockWsGateway();
@@ -300,7 +321,7 @@ test("CompanionClient end-to-end: auth, script pass-through, reconnect, child re
       slots: { fs: { command: process.execPath, args: [serverScript, tmp], cwd: os.tmpdir() } },
     });
     await assert.rejects(() => badClient.start(), /403/);
-    await badClient.stop();
+    assert.equal(badClient.children.size, 0);
 
     client = new CompanionClient({
       url: wsUrl,

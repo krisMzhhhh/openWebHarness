@@ -867,6 +867,32 @@ async def test_llm_proxy_auth_sse_passthrough_and_gateway_restart_survival(
 # ---------------------------------------------------------------------------
 
 
+async def test_pending_usage_follows_the_same_day_and_month_as_persisted_usage(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await database.create_all()
+    now = datetime(2026, 12, 1, 16, 5, tzinfo=timezone.utc)  # Dec 2 in UTC+8
+    store = LlmUsageStore(database, clock=lambda: now, utc_offset_hours=8)
+    ready = asyncio.Event()
+    persist = store._persist_batch
+
+    async def hold_batch(records: list[UsageRecord]) -> int:
+        await ready.wait()
+        return await persist(records)
+
+    monkeypatch.setattr(store, "_persist_batch", hold_batch)
+    for hour, tokens in ((25, 13), (1, 3), (0, 5)):
+        store.enqueue_usage(UsageRecord(
+            "alice", "default", "user", "m", 0, 0, 0, tokens, 10, 200, now - timedelta(hours=hour)
+        ))
+    try:
+        assert await store.get_usage_totals("alice") == (5, 8)
+    finally:
+        ready.set()
+        assert await store.flush() == 3
+    assert await store.get_usage_totals("alice") == (5, 8)
+
+
 @pytest.mark.asyncio
 async def test_quota_governance_precedence_pit021_and_pending_race(
     tmp_path: Path, database: Database, monkeypatch: pytest.MonkeyPatch

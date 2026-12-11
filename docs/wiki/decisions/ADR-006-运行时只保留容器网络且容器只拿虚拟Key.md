@@ -15,7 +15,7 @@ code_paths:
   - gateway/app/llm_proxy/service.py
   - gateway/app/companion/service.py
   - gateway/tests/_live_stack.py
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # ADR-006：运行时只保留容器网络模式，容器只拿虚拟 Key，计费开关只管计费
@@ -28,7 +28,7 @@ updated: 2026-12-10
 - **配置**：`DOCKER_NETWORK` 默认 `openharness`，`INTERNAL_GATEWAY_URL` 默认 `http://gateway:8080`，即 `deploy/docker-compose.dev.yml` 的网络名与服务名；两者留空等同未设置，取默认。旧 `.env` 里被删掉的变量名会被静默忽略。
 - **容器不再发布任何端口**，只能经 `DOCKER_NETWORK` 到达；网关自己必须接入这个网络，所以**网关只能以容器方式运行**。Windows 宿主机进程进不了 Docker 虚拟机内的网络，「在宿主机上 `uv run uvicorn` 连真实容器」不再可用。
 - **伴侣常开**：以前它是顺带被网络模式关掉的，没有自己的开关。
-- **安全面**：少了一整类「容器端口被发布到宿主机」的风险；[[安全边界与个人卷红线]] 里「同一网桥上用户容器互相可达」那条 `[待实测]` 风险不变。
+- **受管范围**：运行时操作同时核对受管标签、用户标识和 `DOCKER_NETWORK`。同一引擎上的不同网络互不纳入回收和容量统计（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]）。容器名、卷名与同网桥多租户安全边界见 [[安全边界与个人卷红线]]。
 
 ## 决策 2：容器永远只拿虚拟 Key
 - 渲染出来的 provider 恒指向网关的转发代理（`INTERNAL_GATEWAY_URL` 加 `/internal/llm/v1`），`apiKeyEnv` 恒为 `OPENHARNESS_LLM_TOKEN`。预设里的上游地址和真实 Key 的变量名只在网关进程内使用。
@@ -39,13 +39,8 @@ updated: 2026-12-10
 ## 决策 3：本地联调用源码挂载
 - `deploy/docker-compose.source.yml` 是开发用的 compose 覆盖文件：把 `gateway/` 只读挂进容器的 `/src` 并设 `PYTHONPATH=/src`，网关读的就是工作区代码。不带它启动时跑的是镜像里的旧代码，见 [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]]。服务器上不要带这个文件。
 
-## 验收结果（2026-12-10）
-- 离线 `pytest` 全绿，新增 `test_import_order.py` 全模块首导入守卫（防 [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]）及 `LLM_METERING_ENABLED` 开关正反用例 `[实测值]`。
-- 七份真机文件全部通过（`24` 通过、`1` 预期失败 `[实测值]`，Windows / Docker Desktop，引擎 `29.8.2`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5`）：
-  - 容器化网关拓扑（`tests/_live_stack.py` 挂载工作区代码）：`test_proxy_live.py`（`1` 通过）、`test_layer6_nginx_live.py`（`1` 通过）、`test_layer10_live.py`（`6` 通过、`1` 预期失败）、`test_layer11_live.py`（`3` 通过）。
-  - 宿主机进程直接拼装 `DockerBackend`、回收器与台账并手拨时钟（`test_docker_backend_live.py` `4` 通过、`test_reaper_live.py` `5` 通过、`test_layer9_live.py` `4` 通过）：它不起网关容器，够到容器靠 `_live_stack.py` 的网内探活与中继（`readiness_in_network`、`ShellRelays`、`llm_door`），并用 `OwnShells` 隔离前缀（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]）。
-- `2184171` 改了代理的收尾（用 `asyncio.wait` 排空已取消的子任务，见 [[PIT-043-先cancel子任务再gather会抹掉AnyIO取消标记]]）和 `test_docker_backend_live.py`（改用 `OwnShells`）之后，受影响的五个真机文件在改后的代码上重跑通过 `[实测值]`（2026-12-10，Windows / Docker Desktop，一次一个，没有跳过、没有残留）：`test_docker_backend_live.py` `4` 通过 `44.58s`、`test_proxy_live.py` `1` 通过 `13.46s`、`test_layer6_nginx_live.py` `1` 通过 `19.97s`、`test_layer10_live.py` `6` 通过、`1` 预期失败 `81.90s`、`test_layer11_live.py` `3` 通过 `59.24s`。`test_reaper_live.py` 与 `test_layer9_live.py` 不受该提交影响，沿用上面的结果。
-- 验收期间顺带落盘或更正的坑：[[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]]、[[PIT-040-底层模块为拿常量去import上层包会形成循环导入]]、[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]、[[PIT-005-DSH的页面与API每次都要Cookie]]（详细过程见 [[log]]）。
+## 验收入口
+- 从 `gateway/tests/` 运行导入顺序守卫 `test_import_order.py`、运行时和代理真机用例。容器化网关走 `_live_stack.py`，宿主机直测通过网内探活与中继。历史环境、通过数和逐模块耗时见 [[log]] 的 2026-12-10 条目。
 
 ## 关联笔记
 - [[04-06-调度代理与Nginx接入层]]、[[10-本地伴侣反向WSS与标准MCP层]]、[[11-内置LLM计量与配额治理层]]

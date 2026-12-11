@@ -8,7 +8,7 @@
 
 ```bash
 cd companion
-npm install   # 拉取 @modelcontextprotocol/server-filesystem@2.4.2 与 @playwright/mcp@0.0.86
+npm ci   # 首次联网安装锁文件中的依赖（Node 22+）
 
 # 令牌不要写在命令行上：同一台机器上的其他进程看得到命令行。放进配置文件或环境变量。
 # companion.config.json（推荐显式列出 mcpServers；不写 mcpServers 时按默认 fs+browser 兼容老配置）
@@ -35,15 +35,18 @@ npm install -g .
 openharness-companion --config companion.config.json
 ```
 
+使用内网自签证书时，把管理员提供的 PEM 证书路径填入 `caPemPath`，也可通过 `--ca` 或 `OWH_CA_CERT` 设置。门户下载的配对配置需要自行补上该路径，除非 Node 已信任该证书。
+
 ## 2. 本机浏览器与登录态复用（默认 Chrome）
 
 伴侣默认托管 `@playwright/mcp@0.0.86`（`--browser chrome --caps devtools`，不使用 Edge），下载与截图输出目录默认放在伴侣目录下的 `browser-outputs/`（伴侣目录见第 3 节）。默认启用 `devtools` 能力以支持 `browser_start_recording` / `browser_stop_recording` 人工操作录制；如需关闭或调整，可传 `--caps none`（或配置 `browserCaps` / `OWH_BROWSER_CAPS`）。
 
-复用登录态的三种方式：
+### 登录态复用
 1. **默认持久化 Profile（开箱即用）**：默认使用伴侣目录下的 `.chrome-profile` 拉起 Chrome。员工首次在打开的 Chrome 窗口里登录内网 SSO，后续重启伴侣或新开会话都会自动复用该登录态。
 2. **连接已运行的日常 Chrome（CDP）**：若需直接复用正在使用的 Chrome 登录态，请先用 `--remote-debugging-port=9222`（Chrome 136+ 需配合独立 `--user-data-dir`）启动 Chrome，再给伴侣传入 `--cdp-endpoint http://127.0.0.1:9222`（或配置 `cdpEndpoint` / `OWH_CDP_ENDPOINT`）。网页端点击「停止」或伴侣退出时，员工的 Chrome 进程保持运行。
 3. **浏览器扩展桥接（`--extension`）**：在日常 Chrome 安装 Playwright MCP Bridge 扩展后，启动伴侣传入 `--extension`，即可直接操作已登录的日常标签页。
-4. **仅启文件槽**：传入 `--no-browser` 或 `--slots fs`。这样启动的伴侣里浏览器能力不可用，模型调用时会得到「没有启用这项能力」的提示；之后想启用，要重启伴侣，再重启一次工作空间。
+
+只使用文件槽时可传入 `--no-browser` 或 `--slots fs`。以后启用浏览器槽需要依次重启伴侣、工作空间。
 
 ## 3. 文件范围、权限边界与停止
 
@@ -69,5 +72,5 @@ npm run package -- --platform windows --out-dir dist
 # 不写的话打包会直接报错停下，不会悄悄产出一个缺运行时的包。
 
 # 离线单元测试
-node --test companion/tests/companion.test.mjs
+npm test
 ```

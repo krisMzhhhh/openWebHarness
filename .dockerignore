@@ -1,6 +1,11 @@
 .git/
 .venv/
 venv/
+**/.env
+**/.env.*
+**/companion.config.json
+**/node_modules/
+**/dist/
 .obsidian/
 docs/
 data/

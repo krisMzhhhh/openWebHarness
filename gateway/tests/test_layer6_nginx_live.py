@@ -1,6 +1,6 @@
 """Layer-6 live end-to-end test: browser → Nginx HTTPS → containerised gateway → DSH (opt-in).
 
-``deploy/nginx/dsh-portal.conf`` is mounted unmodified into the pinned Nginx,
+The pinned Nginx renders ``deploy/nginx/dsh-portal.conf`` with ``PUBLIC_ORIGIN``,
 which sits on the edge network in front of a gateway container started from
 the working tree by ``tests/_live_stack.py`` — the topology of
 ``deploy/docker-compose.dev.yml``, with Secure cookies and HTTPS as on a real
@@ -278,10 +278,15 @@ async def _mux_round_trip(url: str, *, ssl: Any, cookie: str, origin: str) -> di
 async def test_nginx_https_full_e2e_dsh_upload_sse_and_ratelimit(
     stack: Stack, house: House, tmp_path: Path
 ) -> None:
+    http_port = free_port()
     _nginx, https_port, context = await asyncio.to_thread(
-        start_nginx, stack, tmp_path / "certs", https_port=stack.extras["https_port"]
+        start_nginx, stack, tmp_path / "certs", https_port=stack.extras["https_port"], http_port=http_port
     )
     origin = f"https://127.0.0.1:{https_port}"
+    async with httpx.AsyncClient(trust_env=False) as client:
+        redirect = await client.get(f"http://127.0.0.1:{http_port}/healthz?source=redirect")
+        assert redirect.status_code == 301
+        assert redirect.headers["location"] == f"{origin}/healthz?source=redirect"
     # Every session of this module is a browser's, and a browser enters through Nginx.
     House.origin, House.tls = origin, context
     await house.add_user(USER_DSH)

@@ -126,17 +126,16 @@ def same_origin(host: str | None, origin: str | None, referer: str | None = None
 def _host_matches(host_header: str, url: str) -> bool:
     if url == "null":
         return False
-    parts = urlsplit(url)
+    # Invalid hosts and ports must fail the check even if URL parsing raises.
+    try:
+        parts = urlsplit(url)
+        origin_port = parts.port
+        host_name, host_port = _split_host(host_header)
+    except ValueError:
+        return False
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         return False
-    host_name, host_port = _split_host(host_header)
     if host_name != parts.hostname.lower():
-        return False
-    # urlsplit rejects ports outside 0–65535 (and non-numeric ports) with ValueError.
-    # A malformed Origin/Referer is a failed check, not a server error.
-    try:
-        origin_port = parts.port
-    except ValueError:
         return False
     if not _valid_port(host_port) or not _valid_port(origin_port):
         return False

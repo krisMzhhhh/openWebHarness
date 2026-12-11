@@ -20,7 +20,7 @@ code_paths:
   - gateway/app/proxy/http_proxy.py
   - gateway/app/proxy/ws_proxy.py
   - deploy/nginx/dsh-portal.conf
-updated: 2026-12-09
+updated: 2026-12-11
 ---
 
 # 单 Worker 防阻塞与背压铁律
@@ -37,7 +37,7 @@ updated: 2026-12-09
 
 ## 2. 上传请求体三层上限对齐（防误报 413）
 - 上游示例网关默认 `MAX_BODY_MB=32` `[上游锁定值]`，而 DSH 默认上限为 `300 MiB` `[上游锁定值]`。
-- **必须三层对齐**：Nginx `client_max_body_size 300m` → 网关 `.env` / `config.py` 中 `MAX_BODY_MB=300` → DSH 上限 `300 MiB`。否则大上传会被网关先于 Nginx 截断返回 `413`（见 [[PIT-001-上游已知高危暗坑汇总]]）。
+- **必须三层对齐**：Nginx `client_max_body_size 300m` → 网关 `MAX_BODY_MB=300`（`deploy/docker-compose.dev.yml` 写死，见 [[ADR-007-配置只留deploy的env一份并由Compose整体交给网关]]）→ DSH 上限 `300 MiB`。否则大上传会被网关先于 Nginx 截断返回 `413`（见 [[PIT-001-上游已知高危暗坑汇总]]）。
 
 ## 3. WebSocket 与流式响应背压规范
 - **有界限制**：WS 单帧上限 `16 MiB` `[上游锁定值]`；单用户并发在途槽位上限 `32` `[上游锁定值]`（由阻塞请求 `active_requests` 与常驻长连接 `open_streams` 共用总上限，超限 HTTP 返 `503 + Retry-After`，WS 关闭 `1011`）。

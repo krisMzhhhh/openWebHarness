@@ -127,31 +127,45 @@ def _state_of(attrs: dict[str, Any] | None) -> str:
     return ((attrs or {}).get("State") or {}).get("Status") or "unknown"
 
 
-def _is_managed(attrs: dict[str, Any], user_id: str) -> bool:
+def _networks_of(attrs: dict[str, Any]) -> dict[str, Any]:
+    return (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+
+
+def _is_managed(attrs: dict[str, Any], user_id: str, network: str) -> bool:
     labels = _labels_of(attrs)
-    return labels.get(MANAGED_BY_LABEL) == MANAGED_BY and labels.get(USER_LABEL) == user_id
+    network_mode = (attrs.get("HostConfig") or {}).get("NetworkMode")
+    return (
+        labels.get(MANAGED_BY_LABEL) == MANAGED_BY
+        and labels.get(USER_LABEL) == user_id
+        and (network_mode == network or network in _networks_of(attrs))
+    )
 
 
-def _require_managed(attrs: dict[str, Any], user_id: str) -> None:
+def _require_managed(attrs: dict[str, Any], user_id: str, network: str) -> None:
     """Refuse to touch anything that is not this backend's container for ``user_id``."""
-    if not _is_managed(attrs, user_id):
+    if not _is_managed(attrs, user_id, network):
         raise UnmanagedContainerError(
             f"container {attrs.get('Name', '').lstrip('/')} exists but is not an "
-            f"OpenWebHarness container for {user_id}"
+            f"OpenWebHarness container for {user_id} on network {network}"
         )
 
 
-def _to_managed(attrs: dict[str, Any]) -> ManagedContainer | None:
+def _to_managed(attrs: dict[str, Any], network: str) -> ManagedContainer | None:
     """Snapshot one container, or ``None`` when it is not a user sandbox.
 
     ``managed-by=openharness`` is also a convenient label for the gateway's
-    own compose services; only the exact name plus ``openharness.user`` makes
-    a container ours to manage.
+    own compose services. A workspace must have the canonical name, the user
+    label and the configured runtime network.
     """
     labels = _labels_of(attrs)
     user_id = labels.get(USER_LABEL)
     name = (attrs.get("Name") or "").lstrip("/")
-    if user_id is None or not is_user_id(user_id) or name != container_name(user_id):
+    if (
+        user_id is None
+        or not is_user_id(user_id)
+        or name != container_name(user_id)
+        or not _is_managed(attrs, user_id, network)
+    ):
         return None
     state = attrs.get("State") or {}
     return ManagedContainer(
@@ -301,7 +315,9 @@ class DockerBackend(RuntimeBackend):
     async def get_endpoint(self, user_id: str) -> Endpoint | None:
         self._check_user_id(user_id)
         attrs = await self._inspect(container_name(user_id))
-        if attrs is None or not _is_managed(attrs, user_id) or _state_of(attrs) != "running":
+        if attrs is None or not _is_managed(attrs, user_id, self._settings.docker_network):
+            return None
+        if _state_of(attrs) != "running":
             return None
         return self._endpoint_of(attrs)
 
@@ -323,10 +339,11 @@ class DockerBackend(RuntimeBackend):
                     return identity
                 self._identity_cache.pop(user_id, None)
         attrs = await self._inspect(container_name(user_id))
-        if attrs is None or not _is_managed(attrs, user_id) or _state_of(attrs) != "running":
+        if attrs is None or not _is_managed(attrs, user_id, self._settings.docker_network):
             return None
-        networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
-        net_entry = networks.get(self._settings.docker_network)
+        if _state_of(attrs) != "running":
+            return None
+        net_entry = _networks_of(attrs).get(self._settings.docker_network)
         ip_address = (net_entry or {}).get("IPAddress") if isinstance(net_entry, dict) else None
         if not isinstance(ip_address, str) or not ip_address.strip():
             return None
@@ -382,7 +399,7 @@ class DockerBackend(RuntimeBackend):
 
         def job(client: Any) -> str:
             container = client.containers.get(name)
-            _require_managed(container.attrs, user_id)
+            _require_managed(container.attrs, user_id, self._settings.docker_network)
             raw = container.logs(tail=lines, stdout=True, stderr=True)
             return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
 
@@ -404,7 +421,7 @@ class DockerBackend(RuntimeBackend):
                 attrs = await self._inspect(name)
                 if attrs is None:
                     return
-                _require_managed(attrs, user_id)
+                _require_managed(attrs, user_id, self._settings.docker_network)
                 if _state_of(attrs) != "running":
                     return
                 try:
@@ -437,7 +454,7 @@ class DockerBackend(RuntimeBackend):
             attrs = await self._inspect(name)
             if attrs is None:
                 return
-            _require_managed(attrs, user_id)
+            _require_managed(attrs, user_id, self._settings.docker_network)
             if _state_of(attrs) == "running":
                 raise ContainerStillRunningError(f"container for {user_id} is running; stop it first")
             await self._remove_shell(name)
@@ -450,7 +467,11 @@ class DockerBackend(RuntimeBackend):
                 filters={"label": f"{MANAGED_BY_LABEL}={MANAGED_BY}"},
                 ignore_removed=True,
             )
-            return [item for item in map(_to_managed, (c.attrs for c in containers)) if item]
+            network = self._settings.docker_network
+            return [
+                item for container in containers
+                if (item := _to_managed(container.attrs, network)) is not None
+            ]
 
         return await self._docker(job)
 
@@ -489,7 +510,7 @@ class DockerBackend(RuntimeBackend):
         async with self._creation_gate():
             attrs = await self._inspect(name)
             if attrs is not None:
-                _require_managed(attrs, user_id)
+                _require_managed(attrs, user_id, self._settings.docker_network)
             if attrs is None or _state_of(attrs) != "running":
                 replace = attrs is None
                 if attrs is not None:
@@ -765,7 +786,7 @@ class DockerBackend(RuntimeBackend):
                         saw_disappeared = True
                         running_count -= 1
                         continue
-                    _require_managed(attrs, uid)
+                    _require_managed(attrs, uid, self._settings.docker_network)
                     if _state_of(attrs) != "running":
                         saw_disappeared = True
                         running_count -= 1

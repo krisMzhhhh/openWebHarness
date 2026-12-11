@@ -284,7 +284,7 @@ class LocalDBAuth(AuthProvider, UserAdminProvider, SelfRegistrationProvider):
             # ``user.role`` still points at the row loaded before the change.
             return _info(user, role=role)
 
-    async def bootstrap_admin(self) -> UserIdentity | None:
+    async def bootstrap_admin(self, *, role: str = "admin") -> UserIdentity | None:
         """Create the first admin when both bootstrap settings are set and the table is empty."""
         username = self._settings.bootstrap_admin_username
         password = self._settings.bootstrap_admin_password
@@ -303,7 +303,7 @@ class LocalDBAuth(AuthProvider, UserAdminProvider, SelfRegistrationProvider):
             identity = await self.create_user(
                 username=username,
                 password=password,
-                role="admin",
+                role=role,
                 is_admin=True,
                 display_name="Administrator",
             )

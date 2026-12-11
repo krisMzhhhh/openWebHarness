@@ -188,7 +188,7 @@
           <h2>配额</h2>
           <button class="btn" id="q-new" type="button">新增配额</button>
         </div>
-        <p class="muted">个人配额优先于角色默认配额。留空表示不限。</p>
+        <p class="muted">个人配额覆盖角色额度。个人留空时继承角色额度，角色留空时不限。</p>
         <div class="table-wrap">
           <table>
             <thead>
@@ -276,7 +276,7 @@
   <dialog id="quota-dialog">
     <form class="dialog-body" id="quota-form">
       <h2 id="quota-title">配额</h2>
-      <p class="muted">保存即整体替换：以这里的两项为准，留空表示不限。</p>
+      <p class="muted">保存时同时更新日限额和月限额。</p>
       <label class="field">范围
         <select class="select" name="scope_type">
           <option value="role">角色</option>

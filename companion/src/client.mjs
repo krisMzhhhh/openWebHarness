@@ -55,6 +55,7 @@ export class CompanionClient {
     this.log = options.log || (() => {});
 
     this.children = new Map();
+    this._startingChildren = new Set();
     this.ws = null;
     this.stopped = false;
     this.panicked = false;
@@ -69,10 +70,15 @@ export class CompanionClient {
 
   async start() {
     this.stopped = false;
-    for (const slot of Object.keys(this.slotDefs)) {
-      await this._startChild(slot);
+    try {
+      for (const slot of Object.keys(this.slotDefs)) {
+        await this._startChild(slot);
+      }
+      await this._connectOnce();
+    } catch (err) {
+      await this.stop();
+      throw err;
     }
-    await this._connectOnce();
   }
 
   async _startChild(slot) {
@@ -89,7 +95,16 @@ export class CompanionClient {
     // ``McpChild`` reports a spawn failure through both events; neither may take the companion down.
     child.on("error", (err) => this.log(`MCP child ${slot} failed: ${err.message}`));
     child.on("exit", (code, signal) => this._onChildExit(slot, child, code, signal));
-    await child.start();
+    this._startingChildren.add(child);
+    try {
+      await child.start();
+    } finally {
+      this._startingChildren.delete(child);
+    }
+    if (this.stopped || this.panicked || child.exited) {
+      child.killImmediate();
+      throw new Error(`MCP child ${slot} stopped during initialization`);
+    }
     // Only a child that finished starting is supervised: one that fails here fails the boot instead.
     child.startedAt = Date.now();
     this.children.set(slot, child);
@@ -194,7 +209,7 @@ export class CompanionClient {
 
       ws.on("error", (err) => {
         if (err instanceof WsUpgradeError && (err.statusCode === 401 || err.statusCode === 403)) {
-          this.stopped = true;
+          void this.stop();
         }
         if (!settled) {
           settled = true;
@@ -208,8 +223,8 @@ export class CompanionClient {
         this._stopHeartbeatWatch();
         if (this.ws === ws) this.ws = null;
         if (PERMANENT_CLOSE_CODES.has(code)) {
-          this.stopped = true;
           this.log(`companion closed permanently (${code}): ${reason}`);
+          void this.stop();
           return;
         }
         if (!this.stopped && !this.panicked) {
@@ -332,13 +347,6 @@ export class CompanionClient {
   async panicStop(reason = "hotkey") {
     if (this.panicked) return;
     this.panicked = true;
-    this.stopped = true;
-    if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = null;
-    }
-    this._stopHeartbeatWatch();
-    this._stopChildRestarts();
     if (this.ws && this.ws.readyState === 1) {
       try {
         this.ws.sendText(JSON.stringify({ type: "panic", reason }));
@@ -346,16 +354,10 @@ export class CompanionClient {
         // Best-effort notification.
       }
     }
-    for (const child of this.children.values()) {
-      child.killImmediate();
-    }
-    this.children.clear();
-    if (this.ws) {
-      this.ws.close(1000, "panic stop");
-    }
+    await this.stop("panic stop");
   }
 
-  async stop() {
+  async stop(reason = "companion shutdown") {
     this.stopped = true;
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
@@ -364,12 +366,16 @@ export class CompanionClient {
     this._stopHeartbeatWatch();
     this._stopChildRestarts();
     if (this.ws) {
-      this.ws.close(1000, "companion shutdown");
+      this.ws.close(1000, reason);
       this.ws = null;
     }
     for (const child of this.children.values()) {
       child.killImmediate();
     }
     this.children.clear();
+    for (const child of this._startingChildren) {
+      child.killImmediate();
+    }
+    this._startingChildren.clear();
   }
 }

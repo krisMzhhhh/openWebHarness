@@ -75,6 +75,7 @@ from app.runtime.docker_backend import DockerBackend, FaviconProbe, connect_dock
 from app.runtime.docker_probe import DockerProbe, ping_docker
 from app.runtime.k8s_backend import K8sBackend
 from app.runtime.token_extractor import extract_launch_token
+from tests._env_example import activated
 
 GATEWAY_DIR = Path(__file__).resolve().parents[1]
 IMAGE = "openharness-dsh:dsh-v0.2.2-rc.5"
@@ -120,6 +121,7 @@ class FakeContainer:
             # A shell pins the image id it was created from.
             "Image": engine.image_id,
             "Config": {"Image": image, "Labels": dict(labels)},
+            "HostConfig": {"NetworkMode": kwargs.get("network", "default")},
             "State": {
                 "Status": "created",
                 "Running": False,
@@ -319,9 +321,10 @@ class FakeEngine:
         *,
         labels: dict[str, str] | None = None,
         status: str = "running",
+        network: str = "openharness",
     ) -> FakeContainer:
         """Put a container on the engine as if someone else had created it."""
-        container = FakeContainer(self, name, IMAGE, labels or {}, {})
+        container = FakeContainer(self, name, IMAGE, labels or {}, {"network": network})
         if status == "running":
             container.start()
         elif status == "exited":
@@ -769,16 +772,21 @@ async def test_containers_in_transient_states_are_left_alone(tmp_path: Path, sta
     assert rig.engine.removals == []
 
 
-async def test_a_foreign_container_on_our_name_is_never_touched(tmp_path: Path) -> None:
-    """过关标准: 仅操作受管标签容器."""
+@pytest.mark.parametrize("network", ["openharness", "another-deployment"])
+async def test_a_foreign_container_on_our_name_is_never_touched(tmp_path: Path, network: str) -> None:
+    """A matching name requires both the management labels and our runtime network."""
     rig = make_rig(tmp_path)
-    foreign = rig.engine.seed("dsh-user-alice", labels={"owner": "someone-else"})
+    labels = {"owner": "someone-else"} if network == "openharness" else {
+        "managed-by": MANAGED_BY, USER_LABEL: "alice"
+    }
+    foreign = rig.engine.seed("dsh-user-alice", labels=labels, network=network)
     rig.engine.calls.clear()
     rig.engine.starts.clear()
 
     with pytest.raises(UnmanagedContainerError):
         await rig.launch("alice")
     assert await rig.backend.get_endpoint("alice") is None
+    assert await rig.backend.list_managed() == []
     for call in (
         rig.backend.stop("alice"),
         rig.backend.remove("alice"),
@@ -1712,8 +1720,11 @@ def test_container_memory_must_be_a_size(tmp_path: Path) -> None:
 def test_env_example_layer4_defaults_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Switched on, the runtime lines of deploy/.env.dev.example load as written."""
     _clear_setting_env(monkeypatch)
-    from_example = Settings(data_dir=tmp_path, _env_file=GATEWAY_DIR / ".env.example")
+    from_example = Settings(
+        data_dir=tmp_path, allow_insecure_cookies=True, _env_file=activated(tmp_path)
+    )
     assert from_example.docker_network == "openharness"
     assert from_example.internal_gateway_url == "http://gateway:8080"
     assert from_example.llm_metering_enabled is True
@@ -1724,7 +1735,7 @@ def test_env_example_layer4_defaults_load(
     assert from_example.container_log_max_file == 3
     assert from_example.container_start_timeout_seconds == 120
     assert from_example.docker_call_timeout_seconds == 15
-    assert from_example.public_origin is None
+    assert from_example.public_origin == "https://localhost:8443"
     assert from_example.container_telemetry_mode == "DISABLED"
 
 

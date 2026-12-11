@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 import threading
@@ -20,12 +21,20 @@ from app.db.database import Database, create_database
 from app.db.models import AuditLog, Role, User
 from app.main import create_app
 from app.runtime.docker_probe import DockerProbe, ping_docker
+from tests._env_example import (
+    NOT_IN_EXAMPLE,
+    NOT_SETTINGS,
+    activated,
+    commented_settings,
+    fixed_compose_keys,
+    named_keys,
+)
 
 GATEWAY_DIR = Path(__file__).resolve().parents[1]
 
 # Every env name Settings reads (``max_body_mb`` -> ``MAX_BODY_MB``); tests that
-# exercise env / dotenv loading clear them first so a local gateway/.env or
-# shell cannot leak in. Derived from the model so new fields are covered.
+# exercise env loading clear them first so a developer's shell cannot leak in.
+# Derived from the model so new fields are covered.
 SETTING_ENV = tuple(field.upper() for field in Settings.model_fields)
 
 
@@ -100,26 +109,78 @@ def test_settings_fail_closed_when_nothing_configures_cookies(
     )
 
 
-def test_env_example_loads_and_real_env_vars_win(
+def test_env_example_is_the_one_configuration_file() -> None:
+    """deploy/.env.dev.example is the only place a deployer sets the gateway.
+
+    Compose hands deploy/.env to the gateway whole, so nothing in the example may
+    name a setting that does not exist, and no setting may be missing from it
+    unless the compose file fixes its value.
+    """
+    fields = {name.upper() for name in Settings.model_fields}
+    named = set(named_keys())
+    assert sorted(named - fields - NOT_SETTINGS) == []
+    assert sorted(fields - named - NOT_IN_EXAMPLE) == []
+    # A setting left out of the example as "fixed" really is fixed in the compose file.
+    assert NOT_IN_EXAMPLE - {"PRESETS_DIR", "DATABASE_URL"} == fixed_compose_keys()
+
+
+def test_compose_fixed_settings_use_the_exact_environment_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The shipped .env.example must parse into the fields it names."""
+    fixed = {
+        "COOKIE_SECURE": "true",
+        "ALLOW_INSECURE_COOKIES": "false",
+        "MAX_BODY_MB": "300",
+        "DATA_DIR": str(tmp_path / "configured"),
+        "DOCKER_HOST": "tcp://docker-socket-proxy:2375",
+    }
+    variants = {
+        "Cookie_Secure": "false",
+        "allow_insecure_cookies": "true",
+        "MAX_body_MB": "512",
+        "data_dir": str(tmp_path / "other"),
+        "docker_host": "tcp://other:2375",
+        "idle_stop_minutes": "60",
+    }
+    assert fixed.keys() == fixed_compose_keys()
+    # A dict preserves both spellings on Windows, like a Linux container's environment.
+    monkeypatch.setattr(os, "environ", fixed | variants)
+    settings = Settings()
+    assert settings.cookie_secure is True
+    assert settings.allow_insecure_cookies is False
+    assert settings.max_body_mb == 300
+    assert settings.data_dir == tmp_path / "configured"
+    assert settings.docker_host == "tcp://docker-socket-proxy:2375"
+    assert settings.idle_stop_minutes == 60
+
+
+def test_a_misspelled_cookie_setting_does_not_enable_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "environ", {"cookie_secure": "true", "allow_insecure_cookies": "true"})
+    with pytest.raises(ValidationError, match="insecure cookies"):
+        Settings()
+
+
+def test_env_example_states_the_code_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switched on, the example loads, and each default it states is the code's."""
     for name in SETTING_ENV:
         monkeypatch.delenv(name, raising=False)
-    example = GATEWAY_DIR / ".env.example"
+    example = activated(tmp_path)
 
-    from_example = Settings(data_dir=tmp_path, _env_file=example)
-    assert from_example.allow_insecure_cookies is True
-    assert from_example.max_body_mb == 300
+    from_example = Settings(data_dir=tmp_path, allow_insecure_cookies=True, _env_file=example)
+    wrong: dict[str, str] = {}
+    for name, value in commented_settings().items():
+        field = name.lower()
+        if field in Settings.model_fields and getattr(from_example, field) != Settings.model_fields[field].default:
+            wrong[name] = value
+    assert wrong == {}
     assert from_example.max_running_containers == 5
-    assert from_example.session_ttl_days == 7
     assert from_example.idle_stop_minutes == 30
-    assert from_example.stopped_remove_hours == 24
-    assert from_example.audit_retention_days == 30
-    assert from_example.readyz_timeout_seconds == 2
 
+    # A variable in the real environment still wins over the file.
     monkeypatch.setenv("MAX_BODY_MB", "512")
-    assert Settings(data_dir=tmp_path, _env_file=example).max_body_mb == 512
+    assert Settings(data_dir=tmp_path, allow_insecure_cookies=True, _env_file=example).max_body_mb == 512
 
 
 # --- layering ----------------------------------------------------------------

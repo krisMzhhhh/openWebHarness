@@ -260,7 +260,11 @@ def create_app(
         if injected_auth is None:
             local = LocalDBAuth(db, cfg)
             await local.warmup()
-            await local.bootstrap_admin()
+            roles = (
+                await asyncio.to_thread(preset_manager.list_roles)
+                if cfg.bootstrap_admin_username and cfg.bootstrap_admin_password else []
+            )
+            await local.bootstrap_admin(role="admin" if "admin" in roles else "default")
             app.state.auth = local
         else:
             app.state.auth = injected_auth

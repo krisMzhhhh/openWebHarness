@@ -353,7 +353,8 @@ $("t-next").addEventListener("click", () => {
 
 // --- quotas ----------------------------------------------------------------------
 
-const limitText = (value) => (value === null ? "不限" : fmtInt(value));
+const emptyLimitText = (scope) => (scope === "role" ? "不限" : "继承角色额度");
+const limitText = (value, scope) => (value === null ? emptyLimitText(scope) : fmtInt(value));
 
 async function loadQuotas() {
   const data = await getJson("/api/admin/quotas");
@@ -370,8 +371,8 @@ async function loadQuotas() {
           text: quota.scope_type === "role" ? quota.scope_key : nameOf(quota.scope_key),
           title: quota.scope_type === "role" ? undefined : quota.scope_key,
         }),
-        el("td", { class: "num", text: limitText(quota.daily_limit_tokens) }),
-        el("td", { class: "num", text: limitText(quota.monthly_limit_tokens) }),
+        el("td", { class: "num", text: limitText(quota.daily_limit_tokens, quota.scope_type) }),
+        el("td", { class: "num", text: limitText(quota.monthly_limit_tokens, quota.scope_type) }),
         el("td", { text: nameOf(quota.updated_by) }),
         el("td", { text: fmtTime(quota.updated_at) }),
         el(
@@ -398,6 +399,8 @@ const quotaForm = $("quota-form");
 // The "object" box offers the roles, or the accounts by name; picking one fills in
 // the key the API expects.
 async function fillQuotaOptions(scope) {
+  quotaForm.elements.daily.placeholder = emptyLimitText(scope);
+  quotaForm.elements.monthly.placeholder = emptyLimitText(scope);
   const options =
     scope === "role"
       ? (await ensureRoles()).map((role) => el("option", { value: role.name, text: role.display_name || role.name }))
@@ -431,7 +434,7 @@ quotaForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = quotaForm.elements;
   // The API replaces the whole policy and refuses a body with one limit
-  // missing: both always go in, and an empty box means "no limit".
+  // missing: both always go in. Null removes the limit set by this policy.
   const daily = String(form.daily.value).trim();
   const monthly = String(form.monthly.value).trim();
   const scope = `${form.scope_type.value}/${encodeURIComponent(form.scope_key.value.trim())}`;

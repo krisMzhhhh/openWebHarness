@@ -10,6 +10,7 @@ Layer-1 invariants:
 
 from __future__ import annotations
 
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -17,7 +18,14 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+from pydantic_settings.sources.utils import parse_env_vars
 
 # Defaults of ``deploy/docker-compose.dev.yml``: its network and its gateway service name.
 DEFAULT_DOCKER_NETWORK = "openharness"  # [规划配置值]
@@ -34,16 +42,48 @@ _NETWORK_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 _SLOT_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # Same shapes docker-py's ``parse_bytes`` accepts: ``2147483648``, ``2g``, ``512mb``.
 _MEMORY_SIZE = re.compile(r"^\d+(?:[kmgt]|kb|mb|gb|tb)?$", re.IGNORECASE)
+_COMPOSE_FIXED_ENV_NAMES = frozenset(
+    {"COOKIE_SECURE", "ALLOW_INSECURE_COOKIES", "MAX_BODY_MB", "DATA_DIR", "DOCKER_HOST"}
+)
 
 
 class Settings(BaseSettings):
-    """Strongly-validated process settings loaded from env / ``.env``."""
+    """Strongly-validated process settings loaded from the process environment.
 
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    No ``.env`` file is read: a containerised gateway gets every setting from
+    ``deploy/.env`` through Compose, and a file read from the working directory
+    would be a second, invisible source.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Compose overrides identical names only. Pydantic folds case by default,
+        # so restore these values from their exact spellings in the original environment.
+        assert isinstance(env_settings, EnvSettingsSource)
+        fixed_names = {env_settings.env_prefix + name for name in _COMPOSE_FIXED_ENV_NAMES}
+        folded_names = {name.lower() for name in fixed_names}
+        exact_values = parse_env_vars(
+            {name: value for name, value in os.environ.items() if name in fixed_names},
+            case_sensitive=env_settings.case_sensitive,
+            ignore_empty=env_settings.env_ignore_empty,
+            parse_none_str=env_settings.env_parse_none_str,
+        )
+        other_values = {
+            name: value
+            for name, value in env_settings.env_vars.items()
+            if name.lower() not in folded_names
+        }
+        env_settings.env_vars = {**other_values, **exact_values}
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
 
     # --- paths ---
     data_dir: Path = Field(

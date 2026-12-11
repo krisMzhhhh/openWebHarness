@@ -15,10 +15,10 @@ code_paths:
   - gateway/app/config.py
   - gateway/app/runtime/docker_backend.py
   - scripts/verify_dsh_contract.py
-updated: 2026-12-06
+updated: 2026-12-11
 ---
 
-# PIT-013：镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
+# PIT-013：旧镜像的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 
 > 改 `docker/dsh/Dockerfile` 的环境变量，或改启动容器时的环境变量注入前必读。2026-12-05 第 4 层真机联调发现，发现记录在 [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]。
 
@@ -27,12 +27,12 @@ updated: 2026-12-06
 
 ## 根因定位（2026-12-05 实测）
 - 环境：Docker Engine `29.8.2`（Docker Desktop，WSL2 内核 `6.18.58.1-microsoft-standard-WSL2`），docker-py `7.2.0`，镜像 `openharness-dsh:dsh-v0.2.2-rc.5` `[实测值]`。
-- `docker/dsh/Dockerfile` 写的是 `ENV DSH_TELEMETRY_MODE=OFF`，而 DSH v0.2.2-rc.5 的 telemetry 插件只接受 `FEEDBACK_ONLY` / `DISABLED`。
+- 旧版 `docker/dsh/Dockerfile` 使用 `ENV DSH_TELEMETRY_MODE=OFF`。DSH v0.2.2-rc.5 的 telemetry 插件接受 `FEEDBACK_ONLY` / `DISABLED`。
 - 实测：`OFF` 产生 2 条报错；`DISABLED`、`FEEDBACK_ONLY`、不设置均为干净日志，就绪耗时都约 `1.9` 秒，没有差别 `[实测值]`。
 
 ## 修复与防复发
-- 调度层启动容器时显式注入 `DSH_TELEMETRY_MODE`（配置项 `CONTAINER_TELEMETRY_MODE`，默认 `DISABLED`），不再依赖镜像默认值；真机测试断言日志不含 `ValidationError`。复验：在 `gateway/` 下执行 `OPENHARNESS_LIVE_DOCKER=1 uv run pytest tests/test_docker_backend_live.py -s`。
-- 遗留：Dockerfile 属第 8 层制品（现三期模块 B），建议改为 `DISABLED` 后重建镜像并重跑 `scripts/verify_dsh_contract.py`。该脚本的 `default_env_boot_ok` 只判断是否就绪、不判断日志是否干净，容易再次漏掉。
+- 调度层按 `CONTAINER_TELEMETRY_MODE` 注入，默认 `DISABLED`。Dockerfile 从 2026-12-11 起采用相同默认值，重建镜像后生效。真机守卫见 `gateway/tests/test_docker_backend_live.py`。
+- 待办：Dockerfile 属第 8 层制品（现三期模块 B），镜像重建后要重跑 `scripts/verify_dsh_contract.py`。该脚本的 `default_env_boot_ok` 只判断是否就绪、不判断日志是否干净，容易再次漏掉。
 
 ## 关联笔记
 - [[PIT-003-Telemetry枚举非法与容器名信任及随机端口漂移]]

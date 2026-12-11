@@ -49,8 +49,9 @@ updated: 2026-12-11
 - **插槽接口**：`RuntimeBackend`（`app/runtime/base.py`，不导入 `docker`）暴露 `ensure_running(user_id, role=, spec=)`、`get_endpoint`、`get_ready_endpoint`、`read_tail_logs`、`stop`、`remove`、`list_managed`、`ping`。用户级操作一律按 `user_id` 寻址，Reaper 只认得到容器标签，拿不到 `UserIdentity`。`StateStore` / `InMemoryStateStore` 承载活跃时钟与单用户在途槽位（上限 `32` `[上游锁定值]`）；其中 `try_acquire` / `release` 刻意是同步方法，供第 5 层在 `finally` 里无 `await` 释放。
 - **并发语义**（`DockerBackend`）：每个 docker-py 调用都在 `asyncio.to_thread` 内，受 `DOCKER_CONCURRENCY`（默认 `4` `[规划配置值]`）信号量约束并自带客户端超时；槽位跟随线程而非调用方，等待方被取消也不会提前放出槽位。同一用户同一时刻只有一个启动 / 停止 / 删除在进行；并发的 `ensure_running` 合并为一次启动，且启动任务不随调用方取消而中断。建容阶段经全局闸门串行，`MAX_RUNNING_CONTAINERS` 只统计运行中的容器且判定精确。
 - **生命周期**：无壳 → 建个人卷 `dsh-home-<uid>` → 建容器 → 启动；`created` / `exited` → 直接启动（若镜像或角色已更新、或壳为 `dead`，则删壳重建，卷保留）；`running` → 复用。**每条路径都确认 `GET /favicon.svg` 后才返回**；启动即崩按 `ContainerExitedError`（带退出码）快速失败，不等满 `120` 秒 `[上游锁定值]`。`remove` 拒绝删除运行中的容器，全库没有任何删除卷的代码路径。
-- **受管判定**：容器名必须是 `dsh-user-<uid>`，且同时带 `managed-by=openharness` 与 `openharness.user=<uid>` 标签才会被操作；只带 `managed-by` 的设施容器（网关、Nginx 等）不会进入 `list_managed`。
+- **受管判定**：容器名必须是 `dsh-user-<uid>`，同时带 `managed-by=openharness` 与 `openharness.user=<uid>` 标签，并且接入 `DOCKER_NETWORK`，三者都满足才会被操作；只带 `managed-by` 的设施容器（网关、Nginx 等）和别的网络里的壳都不会进入 `list_managed`（[[PIT-041-在跑着真实栈的机器上拼装回收器会回收别人栈里的壳]]）。
 - **网络与凭据（[[ADR-006-运行时只保留容器网络且容器只拿虚拟Key]]）**：容器不发布宿主机端口，只接入 `DOCKER_NETWORK`（默认 `openharness`），环境里只注入派生虚拟令牌；网关必须同以容器方式接入该网络（本机联调带 `deploy/docker-compose.source.yml`，见 [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]]），按容器名拨号并把容器名写入 `DSH_TRUSTED_HOSTS`（[[PIT-014-容器名不被信任与CIDR]]）。`PUBLIC_ORIGIN` 决定容器内的 `DSH_PUBLIC_URL=<origin>/u/<uid>/` 与 `DSH_TRUSTED_HOSTS`。
+- **重启顺序**：用户重启先渲染并校验下一次启动的预设，再停当前容器。预设读取或校验失败时返回不可用，保留正在运行的工作空间。
 - **第 5 层接手要点**：`Endpoint.authority` 是拨号地址——HTTP 保留浏览器 `Host`，WS 用它握手。启动令牌用 `read_tail_logs()` + `extract_launch_token()` 取最后一条，不得写日志。`ensure_running` 的失败都是 `BackendError` 子类（`CapacityError` 对应 `503`），可直接映射状态码。
 
 ## 第 4 层：运行时调度层（⭐⭐⭐ 较难 · 约 2.5~3 天 `[预估区间]`）
@@ -74,6 +75,7 @@ updated: 2026-12-11
 - **文件**：`gateway/app/main.py`、`gateway/app/config.py`、`deploy/nginx/dsh-portal.conf`、`deploy/docker-compose.dev.yml`、`deploy/.env.dev.example`、`docker/gateway/Dockerfile`、`.dockerignore`、`scripts/gen_self_signed_cert.py`、`gateway/tests/test_layer6_assembly.py`、`gateway/tests/test_layer6_nginx_live.py`。
 - **必配项**：启用内网自签 HTTPS `[规划配置值]`（网关配 `COOKIE_SECURE=true`）、`client_max_body_size 300m`（与网关 `MAX_BODY_MB=300` 对齐）、WS `proxy_read_timeout 3600s` `[规划配置值]`、SSE `proxy_buffering off` 与 `gzip off`、`/login` `30` 次/分限流（`burst=10 -> 429`）`[规划配置值]`、`/register`（第 12 层加的，2026-12-11）与 `/login` 共用同一个限流区，也就是每个地址每分钟合起来 `30` 次——登录页刷爆后注册页同样回 `429` `[实测值]`、透传 `X-Forwarded-Proto` 与 `Host $http_host`，且 `/u/` 的 `proxy_pass http://openharness_gateway;` **严禁**尾斜杠以免破坏 `plugins/??...`。
 - **装配与 DooD 要点**：`create_app()` 在 `runtime=None` 时自动装配 `DockerBackend`（复用 `DockerProbe`）、`HandshakeManager`、`HttpProxy`、`WsProxy` 与全局异常脱敏处理器（`redact_secrets`）；`Settings.host_data_dir` 支持容器化网关通过 `docker-socket-proxy`（`EXEC=0`）向宿主机映射 `DATA_DIR` 下预设与补丁挂载路径；`deploy/docker-compose.dev.yml` 隔离 `edge`、`docker_ctl`（`internal: true`）与 `openharness` 三网。
+- **对外跳转**：Compose 把同一个 `PUBLIC_ORIGIN` 传给网关和 Nginx。Nginx 入口从模板渲染配置，HTTP 跳转保留原路径和查询参数，目标使用配置的 HTTPS 主机和端口。
 - **过关标准**：经 Nginx HTTPS 原生 DSH 全功能无 `403`/`404`；`> 32 MiB`（`35 MiB`）上传通过、`301 MiB` 报 `413`；高速刷屏强关页面内存平稳回落且槽位归零（已在 `test_layer6_nginx_live.py` 实测通过 `[实测值]`）。
 - **真机测试的两个时序坑（2026-12-06 在 `gb/06` 修复）**：Windows 上 SSE 洪峰强断会让 uvicorn 关闭挂死，测试里的假上游还会与连接池复用竞争造成偶发 `502`；修后 15 次运行全部通过 `[实测值]`。写新的真机测试前先看 [[PIT-019-uvicorn关闭挂死]] 与 [[PIT-020-假上游keep-alive竞争]]。
 
@@ -94,7 +96,7 @@ updated: 2026-12-11
 - [[PIT-020-假上游keep-alive竞争]] — 握手后立刻断开的假上游，会让下一个请求偶发 `502`
 - [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] — 仓库目录带「低完整性」标签时，真机测试全部静默跳过，Python 连不上 Docker
 - [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] — 底层模块为了拿一个常量去 import 上层的包，会形成循环导入，换一个入口才报 `ImportError`
-- [[PIT-013-Telemetry枚举非法]] — 镜像默认的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
+- [[PIT-013-Telemetry枚举非法]] — 旧镜像的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 - [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
 - [[PIT-037-httpx流式读取不保留迭代器会悄悄断开连接]] — `httpx` 流式读取不保留迭代器引用，连接会被悄悄关掉，服务端看到的是「客户端断开」
 - [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]] — 不带 `docker-compose.source.yml` 启动时，网关跑的是镜像里的旧代码，改完重启也不生效

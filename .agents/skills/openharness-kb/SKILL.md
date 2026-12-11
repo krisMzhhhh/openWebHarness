@@ -39,7 +39,7 @@ description: OpenWebHarness 仓库知识库唯一操作手册。说明每个文�
   3. 登记表里没有时才退回按名称匹配。
 
   无论来自哪一步，`kb.py` 都会让运行中的 Obsidian 确认该取值的实际落点：不是当前工作树的 `docs/` 就按“CLI 不可用”处理，绝不读写别的分支的仓库。唯一例外是显式 `--vault`，视为有意跨仓库操作，打印 `[WARN]` 后照常执行。
-- **让当前工作树获得完整 CLI 能力**：在 Obsidian 中把当前工作树的 `docs/` 作为本地仓库打开。CLI 只能操作当前打开着的仓库。
+- **启用 CLI**：在 Obsidian v1.12.4 或更新版中把当前工作树的 `docs/` 作为本地仓库打开，到 Settings → General → Advanced 启用 Command line interface，再点 Register CLI。Windows 未加入 PATH 时，`kb.py` 也会尝试定位 `%LOCALAPPDATA%\Programs\obsidian\Obsidian.com`。运行 `python scripts/kb.py status` 验证。
 - **无界面、CI、沙箱自动降级**：官方 Obsidian CLI 依赖运行中的 Obsidian 桌面端。离线或无法定位当前工作树的仓库时，`search`、`read`、`lint`、`append`、`create` 会打印 `[DEGRADED]` 并改为直接读写当前工作树的文件；`backlinks`、`links`、`tags`、`properties`、`prop-set` 与 `move`、`rename` 严格拒绝执行（退出码 1），防止破坏全库 `[[双链]]`。
 - **检索在两种模式下不一样**：Obsidian 在线时 `search` 支持 `path:`、`tag:` 和 `[属性:值]` 过滤。降级模式只做关键词匹配：查询里的 `path:` 和 `[属性:值]` 会被忽略（`--path` 参数仍然有效），多个关键词之间是“或”。要按属性过滤，就在 Obsidian 在线时查，或者直接读开发卡的“动手前必读的坑”。
 - **`docs/raw/` 只读原则**：不修改已有原稿，开局不通读，也不主动把 raw 编译进 `docs/wiki/`；只有用户明确要求时才新增 raw 文件并编译。溯源时按笔记的 `sources` 字段定点回查。
