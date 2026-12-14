@@ -12,7 +12,9 @@ from app.runtime.base import (
     LOG_TAIL_LINES,
     Endpoint,
     ManagedContainer,
+    ManagedVolume,
     RuntimeBackend,
+    VolumeMeasurement,
 )
 
 
@@ -40,6 +42,17 @@ class K8sBackend(RuntimeBackend):
         raise NotImplementedError("K8sBackend is a phase-2 adapter")
 
     async def list_managed(self) -> list[ManagedContainer]:
+        raise NotImplementedError("K8sBackend is a phase-2 adapter")
+
+    async def list_managed_volumes(self) -> list[ManagedVolume]:
+        raise NotImplementedError("K8sBackend is a phase-2 adapter")
+
+    async def measure_volume(
+        self, user_id: str, *, image: str, timeout: float = 30.0
+    ) -> VolumeMeasurement:
+        raise NotImplementedError("K8sBackend is a phase-2 adapter")
+
+    async def delete_volume(self, user_id: str) -> None:
         raise NotImplementedError("K8sBackend is a phase-2 adapter")
 
     async def ping(self) -> None:

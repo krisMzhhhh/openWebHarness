@@ -11,15 +11,18 @@ and ``read_json_object`` reads the request body only — neither touches
 
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import datetime
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.audit import AuditStore
-from app.auth.base import UserIdentity
+from app.auth.base import UserAdminProvider, UserIdentity
 from app.llm_proxy import LlmProxyService
+from app.presets.schemas import ContainerLaunchSpec
 from app.routes.auth import resolve_identity
 
 NO_STORE = {"cache-control": "no-store"}
@@ -36,6 +39,34 @@ def llm_proxy_service(app: FastAPI) -> LlmProxyService | None:
 def audit_store(app: FastAPI) -> AuditStore | None:
     """Return the gateway's audit store if wired."""
     return getattr(app.state, "audit", None)
+
+
+def user_admin_provider(app: FastAPI) -> UserAdminProvider | None:
+    """The auth provider when it can manage accounts. SSO-style providers cannot."""
+    auth = getattr(app.state, "auth", None)
+    return auth if isinstance(auth, UserAdminProvider) else None
+
+
+def iso_or_none(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+async def render_user_spec(
+    app: FastAPI, injector: Any, role: str, user_id: str
+) -> ContainerLaunchSpec:
+    """Render a per-user launch spec off the event loop, keeping test fake compatibility."""
+    companion = getattr(app.state, "companion", None)
+    companion_mcps = (
+        await companion.container_mcp_specs(user_id) if companion is not None else ()
+    )
+    render_for_user = getattr(injector, "render_for_user", None)
+    if callable(render_for_user):
+        if companion_mcps:
+            return await asyncio.to_thread(
+                render_for_user, role, user_id, companion_mcps=companion_mcps
+            )
+        return await asyncio.to_thread(render_for_user, role, user_id)
+    return await asyncio.to_thread(injector.render, role)
 
 
 def json_error(status_code: int, detail: str) -> JSONResponse:

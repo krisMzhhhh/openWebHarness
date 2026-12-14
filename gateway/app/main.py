@@ -42,6 +42,7 @@ from app.redaction import redact_secrets
 from app.proxy.http_proxy import SSE_KEEPALIVE_SECONDS, HttpProxy, effective_proto
 from app.proxy.ws_proxy import WsProxy
 from app.routes import admin as admin_routes
+from app.routes import admin_ops as admin_ops_routes
 from app.routes import admin_presets as admin_presets_routes
 from app.routes import auth as auth_routes
 from app.routes import companion as companion_routes
@@ -55,6 +56,7 @@ from app.runtime.docker_backend import DockerBackend
 from app.runtime.docker_probe import DockerProbe
 from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper
+from app.runtime.volumes import VolumeScanner, VolumeUsageStore
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +204,28 @@ def create_app(
     resolved_reaper = reaper if reaper is not None else Reaper(
         resolved_runtime, tracker, cfg, audit=resolved_audit, duration=resolved_duration
     )
+    resolved_volume_store = VolumeUsageStore(database, clock=tracker.now) if database is not None else None
+
+    def _resolve_probe_image() -> str | None:
+        for candidate in (cfg.registration_default_role, "default"):
+            try:
+                return preset_manager.load(candidate).preset.image
+            except Exception:  # noqa: BLE001
+                continue
+        for role_name in preset_manager.list_roles():
+            try:
+                return preset_manager.load(role_name).preset.image
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    resolved_volume_scanner = VolumeScanner(
+        resolved_runtime,
+        resolved_volume_store,
+        cfg,
+        image_resolver=_resolve_probe_image,
+        clock=tracker.now,
+    )
     if isinstance(resolved_runtime, DockerBackend):
         resolved_runtime.attach_evictor(
             tracker, audit=resolved_audit, duration=resolved_duration
@@ -229,6 +253,9 @@ def create_app(
                 resolved_reaper.attach_duration(app.state.duration)
             if isinstance(resolved_runtime, DockerBackend):
                 resolved_runtime.attach_duration(app.state.duration)
+        if resolved_volume_store is None:
+            app.state.volume_store = VolumeUsageStore(db, clock=tracker.now)
+            resolved_volume_scanner.attach_store(app.state.volume_store)
         if owns_companion and database is None:
             resolved_companion.attach_store(CompanionStore(db))
         if owns_llm_proxy and database is None:
@@ -262,6 +289,8 @@ def create_app(
         )
         if cfg.reaper_enabled:
             resolved_reaper.start()
+        if cfg.volume_scan_enabled:
+            resolved_volume_scanner.start()
         try:
             yield
         finally:
@@ -269,7 +298,8 @@ def create_app(
             await resolved_llm_proxy.aclose()
             if owns_llm_client:
                 await llm_client.aclose()
-            # First, so the reaper cannot begin a stop while the runtime closes.
+            # First, so background loops cannot begin a stop while the runtime closes.
+            await resolved_volume_scanner.aclose()
             await resolved_reaper.aclose()
             for task in list(user_launches.values()):
                 task.cancel()
@@ -303,6 +333,8 @@ def create_app(
     app.state.activity = tracker
     app.state.audit = resolved_audit
     app.state.duration = resolved_duration
+    app.state.volume_store = resolved_volume_store
+    app.state.volume_scanner = resolved_volume_scanner
     app.state.reaper = resolved_reaper
     app.state.companion = resolved_companion
     app.state.llm_proxy = resolved_llm_proxy
@@ -346,6 +378,7 @@ def create_app(
     app.include_router(portal_routes.router)
     app.include_router(proxy_routes.router)
     app.include_router(admin_routes.router)
+    app.include_router(admin_ops_routes.router)
     app.include_router(admin_presets_routes.router)
     app.mount("/static", _RevalidatedStaticFiles(directory=_STATIC_DIR), name="static")
     return app

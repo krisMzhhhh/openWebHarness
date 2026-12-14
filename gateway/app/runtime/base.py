@@ -29,6 +29,10 @@ ROLE_LABEL = "openharness.role"
 CREATED_AT_LABEL = "openharness.created-at"
 PRESET_HASH_LABEL = "openharness.preset_hash"
 SHELL_ID_LABEL = "openharness.shell-id"
+# Helper containers (e.g. read-only volume measurement) carry this label and NEVER
+# ``managed-by=openharness``, so ``list_managed`` and the reaper never adopt them.
+VOLUME_HELPER_LABEL = "openharness.helper"
+VOLUME_HELPER_VALUE = "volume-probe"
 CONTAINER_PORT = 3080  # [上游锁定值] DSH Web listens here and rejects 0.0.0.0.
 LOG_TAIL_LINES = 2000  # [上游默认配置] launch-token scan window.
 DEFAULT_ADMIN_LOG_LINES = 200
@@ -105,6 +109,14 @@ class LaunchTimeoutError(BackendError):
     """DSH did not answer ``GET /favicon.svg`` within the startup timeout."""
 
 
+class ContainerShellExistsError(BackendError):
+    """Refused to delete a volume while a running or stopped container shell exists."""
+
+
+class UnmanagedVolumeError(BackendError):
+    """Refused to inspect or delete a volume not managed by openharness for that user."""
+
+
 @dataclass(frozen=True, slots=True)
 class Endpoint:
     """Where the gateway dials one user's DSH.
@@ -157,6 +169,28 @@ class ContainerNetworkIdentity:
     role: str | None
     shell_id: str | None
     source_type: str = "user"
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedVolume:
+    """One personal volume managed by this backend (``dsh-home-<uid>``)."""
+
+    user_id: str
+    name: str
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VolumeMeasurement:
+    """Size and filesystem capacity reported by the read-only volume probe."""
+
+    user_id: str
+    volume_name: str
+    bytes_used: int
+    file_count: int
+    fs_total_bytes: int | None
+    fs_free_bytes: int | None
+    scan_ms: int
 
 
 class StateStore(ABC):
@@ -349,6 +383,20 @@ class RuntimeBackend(ABC):
     @abstractmethod
     async def list_managed(self) -> list[ManagedContainer]:
         """Every container this backend manages, running or not."""
+
+    async def list_managed_volumes(self) -> list[ManagedVolume]:
+        """Every personal volume ``dsh-home-<uid>`` managed by this backend."""
+        raise NotImplementedError
+
+    async def measure_volume(
+        self, user_id: str, *, image: str, timeout: float = 30.0
+    ) -> VolumeMeasurement:
+        """Measure personal volume byte usage via a read-only throwaway helper."""
+        raise NotImplementedError
+
+    async def delete_volume(self, user_id: str) -> None:
+        """The ONLY controlled method allowed to delete ``dsh-home-<uid>``."""
+        raise NotImplementedError
 
     @abstractmethod
     async def ping(self) -> None:

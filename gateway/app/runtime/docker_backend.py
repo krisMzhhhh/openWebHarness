@@ -19,6 +19,7 @@ carries this backend's labels.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import secrets
@@ -50,20 +51,26 @@ from app.runtime.base import (
     ROLE_LABEL,
     SHELL_ID_LABEL,
     USER_LABEL,
+    VOLUME_HELPER_LABEL,
+    VOLUME_HELPER_VALUE,
     BackendError,
     CapacityError,
     ContainerExitedError,
     ContainerNetworkIdentity,
+    ContainerShellExistsError,
     ContainerStillRunningError,
     DockerUnavailableError,
     Endpoint,
     ImageMissingError,
     LaunchTimeoutError,
     ManagedContainer,
+    ManagedVolume,
     MissingSecretError,
     NotFoundError,
     RuntimeBackend,
     UnmanagedContainerError,
+    UnmanagedVolumeError,
+    VolumeMeasurement,
     container_name,
     is_user_id,
     user_prefix,
@@ -89,6 +96,30 @@ _CAP_DROP = ["ALL"]
 _SECURITY_OPT = ["no-new-privileges:true"]
 # A shell in one of these states only needs ``start``.
 _STARTABLE = frozenset({"created", "exited"})
+# Read-only directory walk + filesystem capacity probe executed inside a throwaway
+# container without EXEC=1 (P2-3 verified).
+_VOLUME_PROBE_JS = (
+    "const fs=require('fs'),path=require('path');"
+    "const root='/home/node/.dsh';const t0=Date.now();"
+    "let bytes=0,files=0;const stack=[root];"
+    "while(stack.length){const dir=stack.pop();"
+    "let entries;try{entries=fs.readdirSync(dir,{withFileTypes:true});}catch{continue;}"
+    "for(const e of entries){const p=path.join(dir,e.name);"
+    "if(e.isDirectory())stack.push(p);"
+    "else if(e.isFile()){try{bytes+=fs.statSync(p).size;files++;}catch{}}}}"
+    "let total_bytes=null,free_bytes=null;"
+    "try{const s=fs.statfsSync(root);total_bytes=s.blocks*s.bsize;free_bytes=s.bavail*s.bsize;}catch{}"
+    "console.log(JSON.stringify({bytes,files,walk_ms:Date.now()-t0,total_bytes,free_bytes}));"
+)
+
+
+def _volume_labels(vol: Any) -> dict[str, str]:
+    attrs = getattr(vol, "attrs", None) or {}
+    labels = attrs.get("Labels")
+    if isinstance(labels, dict):
+        return labels
+    fallback = getattr(vol, "labels", None)
+    return fallback if isinstance(fallback, dict) else {}
 
 
 def connect_docker(timeout: float, base_url: str | None) -> docker.DockerClient:
@@ -475,6 +506,162 @@ class DockerBackend(RuntimeBackend):
             ]
 
         return await self._docker(job)
+
+    async def list_managed_volumes(self) -> list[ManagedVolume]:
+        max_len = self._settings.max_user_len
+
+        def job(client: Any) -> list[ManagedVolume]:
+            volumes = client.volumes.list(
+                filters={"label": f"{MANAGED_BY_LABEL}={MANAGED_BY}"}
+            )
+            found: list[ManagedVolume] = []
+            for vol in volumes:
+                labels = _volume_labels(vol)
+                if labels.get(MANAGED_BY_LABEL) != MANAGED_BY:
+                    continue
+                uid = labels.get(USER_LABEL)
+                if not uid or not is_user_id(uid, max_len=max_len):
+                    continue
+                if vol.name != volume_name(uid):
+                    continue
+                attrs = getattr(vol, "attrs", None) or {}
+                found.append(
+                    ManagedVolume(
+                        user_id=uid,
+                        name=vol.name,
+                        created_at=_docker_time(attrs.get("CreatedAt")),
+                    )
+                )
+            return found
+
+        return await self._docker(job)
+
+    async def measure_volume(
+        self, user_id: str, *, image: str, timeout: float = 30.0
+    ) -> VolumeMeasurement:
+        self._check_user_id(user_id)
+        vol_name = volume_name(user_id)
+        probe_name = f"owh-volprobe-{user_id}-{secrets.token_hex(4)}"
+        client_timeout = max(
+            timeout + self._settings.docker_call_timeout_seconds,
+            self._settings.docker_call_timeout_seconds,
+        )
+
+        def job(client: Any) -> VolumeMeasurement:
+            try:
+                vol = client.volumes.get(vol_name)
+            except NotFound as exc:
+                raise NotFoundError(f"volume for {user_id} not found") from exc
+            labels = _volume_labels(vol)
+            if labels.get(MANAGED_BY_LABEL) != MANAGED_BY or labels.get(USER_LABEL) != user_id:
+                raise UnmanagedVolumeError(
+                    f"volume {vol_name} is not managed by {MANAGED_BY} for {user_id}"
+                )
+            try:
+                client.images.get(image)
+            except ImageNotFound as exc:
+                raise ImageMissingError(f"image not present locally: {image}") from exc
+
+            container = None
+            finished = False
+            started = time.monotonic()
+            try:
+                container = client.containers.create(
+                    image=image,
+                    name=probe_name,
+                    entrypoint=["node", "-e", _VOLUME_PROBE_JS],
+                    # NEVER label helper containers with managed-by=openharness.
+                    labels={VOLUME_HELPER_LABEL: VOLUME_HELPER_VALUE},
+                    volumes={vol_name: {"bind": PERSONAL_VOLUME, "mode": "ro"}},
+                    network_mode="none",
+                    read_only=True,
+                    cap_drop=list(_CAP_DROP),
+                    security_opt=list(_SECURITY_OPT),
+                    mem_limit="256m",
+                    pids_limit=64,
+                )
+                container.start()
+                waited = container.wait(timeout=timeout)
+                finished = True
+                status_code = waited.get("StatusCode") if isinstance(waited, dict) else None
+                raw_logs = container.logs(stdout=True, stderr=True)
+                text = (
+                    raw_logs.decode("utf-8", errors="replace")
+                    if isinstance(raw_logs, bytes)
+                    else str(raw_logs)
+                )
+            finally:
+                if container is not None:
+                    if not finished:
+                        try:
+                            container.stop(timeout=1)
+                        except (NotFound, DockerException):
+                            pass
+                    try:
+                        container.remove(v=False, force=False)
+                    except NotFound:
+                        pass
+                    except DockerException as exc:
+                        logger.warning(
+                            "volume probe cleanup failed name=%s: %s",
+                            probe_name,
+                            type(exc).__name__,
+                        )
+
+            if status_code != 0:
+                raise BackendError(f"volume probe exited with code {status_code} for {user_id}")
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            if not lines:
+                raise BackendError(f"volume probe produced no output for {user_id}")
+            try:
+                payload = json.loads(lines[-1])
+            except ValueError as exc:
+                raise BackendError(f"volume probe output invalid for {user_id}") from exc
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            return VolumeMeasurement(
+                user_id=user_id,
+                volume_name=vol_name,
+                bytes_used=max(0, int(payload.get("bytes", 0))),
+                file_count=max(0, int(payload.get("files", 0))),
+                fs_total_bytes=(
+                    int(payload["total_bytes"]) if payload.get("total_bytes") is not None else None
+                ),
+                fs_free_bytes=(
+                    int(payload["free_bytes"]) if payload.get("free_bytes") is not None else None
+                ),
+                scan_ms=max(0, int(payload.get("walk_ms", elapsed_ms))),
+            )
+
+        return await self._docker(job, timeout=client_timeout)
+
+    async def delete_volume(self, user_id: str) -> None:
+        """The ONLY controlled method allowed to delete ``dsh-home-<uid>``."""
+        self._check_user_id(user_id)
+        if user_id in self._launches:
+            raise ContainerShellExistsError(f"container launch in flight for {user_id}")
+        async with self._lock(user_id):
+            if user_id in self._launches:
+                raise ContainerShellExistsError(f"container launch in flight for {user_id}")
+            name = container_name(user_id)
+            attrs = await self._inspect(name)
+            if attrs is not None:
+                raise ContainerShellExistsError(f"container shell still exists for {user_id}")
+            vol_name = volume_name(user_id)
+
+            def job(client: Any) -> None:
+                try:
+                    vol = client.volumes.get(vol_name)
+                except NotFound as exc:
+                    raise NotFoundError(f"volume for {user_id} not found") from exc
+                labels = _volume_labels(vol)
+                if labels.get(MANAGED_BY_LABEL) != MANAGED_BY or labels.get(USER_LABEL) != user_id:
+                    raise UnmanagedVolumeError(
+                        f"volume {vol_name} is not managed by {MANAGED_BY} for {user_id}"
+                    )
+                vol.remove(force=False)
+
+            await self._docker(job)
+            logger.info("personal volume deleted user=%s volume=%s", user_id, vol_name)
 
     async def ping(self) -> None:
         await self._ping()

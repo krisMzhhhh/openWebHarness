@@ -16,8 +16,8 @@ from app.auth.base import UserIdentity
 from app.audit import record_audit
 from app.config import Settings
 from app.presets.manager import PresetLoadError
-from app.presets.schemas import ContainerLaunchSpec
 from app.routes.auth import resolve_identity
+from app.routes.common import render_user_spec
 from app.routes.pages import render, script_json
 from app.runtime.base import (
     BackendError,
@@ -87,24 +87,6 @@ def map_launch_error(exc: Exception) -> tuple[int, str, str]:
     return (503, "服务暂不可用", "工作空间暂时无法启动，请稍后重试。")
 
 
-async def _render_spec(
-    app: FastAPI, injector: Any, role: str, user_id: str
-) -> ContainerLaunchSpec:
-    """Render a per-user launch spec off the event loop, keeping test fake compatibility."""
-    companion = getattr(app.state, "companion", None)
-    companion_mcps = (
-        await companion.container_mcp_specs(user_id) if companion is not None else ()
-    )
-    render_for_user = getattr(injector, "render_for_user", None)
-    if callable(render_for_user):
-        if companion_mcps:
-            return await asyncio.to_thread(
-                render_for_user, role, user_id, companion_mcps=companion_mcps
-            )
-        return await asyncio.to_thread(render_for_user, role, user_id)
-    return await asyncio.to_thread(injector.render, role)
-
-
 async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint:
     runtime: RuntimeBackend | None = getattr(app.state, "runtime", None)
     if runtime is None:
@@ -134,7 +116,7 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
                     # Stamp the arrival inside the single-flight task so no
                     # await sits between checking ``launches`` and storing it.
                     await store.touch(identity.user_id)
-                spec = await _render_spec(app, injector, identity.role, identity.user_id)
+                spec = await render_user_spec(app, injector, identity.role, identity.user_id)
                 endpoint = await runtime.ensure_running(
                     identity.user_id, role=identity.role, spec=spec
                 )
@@ -265,7 +247,7 @@ async def container_restart(request: Request) -> JSONResponse:
                     pass
         if injector is None:
             raise PresetLoadError("preset injector unavailable")
-        spec = await _render_spec(request.app, injector, identity.role, identity.user_id)
+        spec = await render_user_spec(request.app, injector, identity.role, identity.user_id)
         # The restart is user activity, and it holds no in-flight slot while
         # it stops the container. Stamp the clock first, or the reaper may
         # mistake the about-to-restart container for an idle one.

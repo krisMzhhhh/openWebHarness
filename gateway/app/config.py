@@ -132,6 +132,18 @@ class Settings(BaseSettings):
     reaper_interval_seconds: int = Field(default=60, ge=1)  # [规划配置值]
     audit_retention_days: int = Field(default=30, ge=1)  # [规划配置值]
     container_runs_retention_days: int = Field(default=90, ge=1)  # [规划配置值]
+    # --- Layer 13a ops & storage alerts ---
+    disk_warn_used_percent: int = Field(default=80, ge=1, le=99)  # [规划配置值]
+    disk_crit_used_percent: int = Field(default=90, ge=2, le=100)  # [规划配置值]
+    volume_warn_mb: int = Field(default=2048, ge=1)  # [规划配置值]
+    volume_scan_enabled: bool = Field(default=True)  # [规划配置值]
+    volume_scan_interval_minutes: int = Field(default=60, ge=5)  # [规划配置值]
+    volume_scan_cooldown_seconds: int = Field(default=300, ge=10)  # [规划配置值]
+    volume_probe_timeout_seconds: float = Field(default=30.0, gt=0)  # [规划配置值]
+    volume_probe_image: str | None = Field(
+        default=None,
+        description="Optional image override for the read-only volume probe helper container",
+    )
     # Off = every container keeps running until it is stopped by hand. This is
     # the degrade switch for a DSH whose session/list answer the gateway cannot
     # parse: the reaper then never sleeps anything (Fail-Closed), and turning it
@@ -261,6 +273,7 @@ class Settings(BaseSettings):
         "host_data_dir",
         "gateway_secret",
         "companion_download_url",
+        "volume_probe_image",
         mode="before",
     )
     @classmethod
@@ -295,6 +308,10 @@ class Settings(BaseSettings):
                 "Refusing to start with insecure cookies: set COOKIE_SECURE=true "
                 "(preferred with HTTPS) or explicitly ALLOW_INSECURE_COOKIES=true "
                 "for local HTTP debugging"
+            )
+        if self.disk_crit_used_percent <= self.disk_warn_used_percent:
+            raise ValueError(
+                "DISK_CRIT_USED_PERCENT must be strictly greater than DISK_WARN_USED_PERCENT"
             )
         return self
 

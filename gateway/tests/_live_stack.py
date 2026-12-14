@@ -366,6 +366,25 @@ class OwnShells(DockerBackend):
             shell for shell in await super().list_managed() if shell.user_id.startswith(self._user_prefix)
         ]
 
+    async def list_managed_volumes(self) -> list[Any]:
+        return [
+            vol
+            for vol in await super().list_managed_volumes()
+            if vol.user_id.startswith(self._user_prefix)
+        ]
+
+    async def measure_volume(self, user_id: str, *, image: str, timeout: float = 30.0) -> Any:
+        assert user_id.startswith(self._user_prefix), (
+            f"refusing to probe non-test volume for {user_id}"
+        )
+        return await super().measure_volume(user_id, image=image, timeout=timeout)
+
+    async def delete_volume(self, user_id: str) -> None:
+        assert user_id.startswith(self._user_prefix), (
+            f"refusing to delete non-test volume for {user_id}"
+        )
+        return await super().delete_volume(user_id)
+
 
 class _ThroughRelays(httpx.AsyncBaseTransport):
     def __init__(self, relays: ShellRelays) -> None:

@@ -20,24 +20,32 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from app.auth.base import UserAdminProvider, UserInfo, IdentityNumberTakenError
+from app.auth.base import UserInfo, IdentityNumberTakenError
 from app.audit import AUDIT_ACTION_MAX, AUDIT_PAGE_MAX, AUDIT_TARGET_MAX, record_audit
 from app.presets.manager import PresetManager
 from app.presets.schemas import RolePreset
 from app.routes.auth import resolve_identity
-from app.routes.common import NO_STORE, audit_store, json_error, read_json_object, require_admin
+from app.routes.common import (
+    NO_STORE,
+    audit_store,
+    iso_or_none,
+    json_error,
+    read_json_object,
+    require_admin,
+    user_admin_provider,
+)
 from app.routes.pages import render
 from app.routes.portal import render_error
 from app.runtime.activity import ActivityTracker, verdict_name
 from app.runtime.base import BackendError, RuntimeBackend, is_user_id
 from app.runtime.duration import RunDurationStore, UserDurationStats
 from app.runtime.safe_sleep import SafeSleepOutcome, safe_sleep_container
+from app.runtime.volumes import read_host_disk
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +67,6 @@ _PATCH_FIELDS: dict[str, type] = {
 _PROFILE_FIELDS = ("full_name", "department", "phone")
 
 
-def _user_admin(app: FastAPI) -> UserAdminProvider | None:
-    """The auth provider when it can manage accounts. SSO-style providers cannot."""
-    auth = getattr(app.state, "auth", None)
-    return auth if isinstance(auth, UserAdminProvider) else None
-
-
-def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
-
-
 def _user_payload(info: UserInfo) -> dict[str, object]:
     return {
         "user_id": info.user_id,
@@ -76,8 +74,8 @@ def _user_payload(info: UserInfo) -> dict[str, object]:
         "role": info.role,
         "is_admin": info.is_admin,
         "is_disabled": info.is_disabled,
-        "created_at": _iso(info.created_at),
-        "last_login_at": _iso(info.last_login_at),
+        "created_at": iso_or_none(info.created_at),
+        "last_login_at": iso_or_none(info.last_login_at),
         "full_name": info.full_name,
         "department": info.department,
         "phone": info.phone,
@@ -180,15 +178,15 @@ async def overview(request: Request) -> Response:
                 "container_id": container.container_id[:12],
                 "preset_hash": container.preset_hash,
                 "exit_code": container.exit_code,
-                "created_at": _iso(container.created_at),
-                "finished_at": _iso(container.finished_at),
-                "last_active": _iso(last_active),
+                "created_at": iso_or_none(container.created_at),
+                "finished_at": iso_or_none(container.finished_at),
+                "last_active": iso_or_none(last_active),
                 "idle_seconds": int(idle.total_seconds()) if idle is not None else None,
                 "in_flight": tracker.in_flight(container.user_id),
                 "active_requests": tracker.active_requests(container.user_id),
                 "open_streams": tracker.open_streams(container.user_id),
                 "current_run_started_at": (
-                    _iso(stats.current_run_started_at) if stats is not None else None
+                    iso_or_none(stats.current_run_started_at) if stats is not None else None
                 ),
                 "current_run_seconds": (
                     stats.current_run_seconds if stats is not None else None
@@ -196,7 +194,7 @@ async def overview(request: Request) -> Response:
                 "total_run_seconds": stats.total_run_seconds if stats is not None else 0,
                 "companion_online": companion_online(state, container.user_id),
                 "last_probe": (
-                    {"at": _iso(note.at), "verdict": verdict_name(note.verdict)}
+                    {"at": iso_or_none(note.at), "verdict": verdict_name(note.verdict)}
                     if note is not None
                     else None
                 ),
@@ -204,15 +202,30 @@ async def overview(request: Request) -> Response:
         )
 
     reaper = getattr(state, "reaper", None)
+    disk = await asyncio.to_thread(
+        read_host_disk,
+        state.settings.data_dir,
+        warn_pct=state.settings.disk_warn_used_percent,
+        crit_pct=state.settings.disk_crit_used_percent,
+    )
     return JSONResponse(
         {
             "generated_at": tracker.now().isoformat(),
             "capacity": state.settings.max_running_containers,
+            "container_runs_retention_days": state.settings.container_runs_retention_days,
             "lru_evictions_total": int(getattr(runtime, "lru_evictions_total", 0)),
             "totals": {
                 "running": running,
                 "stopped": stopped,
                 "other": len(containers) - running - stopped,
+            },
+            "disk_alert": {
+                "level": disk.level,
+                "used_percent": disk.used_percent,
+                "free_bytes": disk.free_bytes,
+                "total_bytes": disk.total_bytes,
+                "warn_percent": disk.warn_percent,
+                "crit_percent": disk.crit_percent,
             },
             "containers": items,
             # Policy and counters of the loop; ``None`` when no reaper is wired.
@@ -311,7 +324,7 @@ async def list_users(request: Request) -> Response:
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    admin_api = _user_admin(request.app)
+    admin_api = user_admin_provider(request.app)
     if admin_api is None:
         return json_error(404, _NO_LOCAL_ACCOUNTS)
     users = await admin_api.list_users()
@@ -323,7 +336,7 @@ async def create_user(request: Request) -> Response:
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    admin_api = _user_admin(request.app)
+    admin_api = user_admin_provider(request.app)
     if admin_api is None:
         return json_error(404, _NO_LOCAL_ACCOUNTS)
     payload = await read_json_object(request)
@@ -371,7 +384,7 @@ async def update_user(user_id: str, request: Request) -> Response:
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    admin_api = _user_admin(request.app)
+    admin_api = user_admin_provider(request.app)
     if admin_api is None:
         return json_error(404, _NO_LOCAL_ACCOUNTS)
     payload = await read_json_object(request)
@@ -470,7 +483,7 @@ async def list_roles(request: Request) -> Response:
     if isinstance(admin, Response):
         return admin
     presets = await _assignable_roles(request.app)
-    admin_api = _user_admin(request.app)
+    admin_api = user_admin_provider(request.app)
     counts: Counter[str] = Counter()
     if admin_api is not None:
         counts.update(user.role for user in await admin_api.list_users())
