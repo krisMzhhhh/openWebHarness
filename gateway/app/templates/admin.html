@@ -27,6 +27,7 @@
     <a class="tab" id="tab-containers" href="#containers">容器</a>
     <a class="tab" id="tab-tokens" href="#tokens">Token</a>
     <a class="tab" id="tab-accounts" href="#accounts">账号</a>
+    <a class="tab" id="tab-presets" href="#presets">预设</a>
     <a class="tab" id="tab-audit" href="#audit">审计</a>
   </nav>
 
@@ -243,6 +244,124 @@
       </section>
     </section>
 
+    <section class="view" id="view-presets" hidden>
+      <div class="toolbar">
+        <div class="actions">
+          <label class="field">角色预设
+            <select class="select" id="p-role-select"></select>
+          </label>
+          <span class="badge badge-info" id="p-active-ver"></span>
+        </div>
+        <span class="muted">运行中的容器不受打断；已休眠或重建的容器下次启动自动生效</span>
+      </div>
+      <p class="notice" id="p-notice" hidden></p>
+      <p class="error" id="p-error" hidden></p>
+      <section class="panel" id="p-readonly-panel">
+        <div class="section-head">
+          <h2>服务端只读基线</h2>
+          <span class="muted">容器镜像与协议路由由宿主机 preset.yaml 管控，网页端只读展示</span>
+        </div>
+        <dl class="facts readonly-strip" id="p-readonly"></dl>
+      </section>
+      <form class="panel preset-form" id="p-form">
+        <div class="section-head">
+          <h2>基础信息与模型上游</h2>
+          <div class="actions">
+            <button class="btn" id="p-probe-btn" type="button">⚡ 测试连通并拉取模型</button>
+            <button class="btn" id="p-open-picker" type="button" hidden>勾选上游模型</button>
+            <button class="btn" id="p-add-model" type="button">手动添加模型</button>
+          </div>
+        </div>
+        <div class="preset-grid">
+          <label class="field">显示名称
+            <input class="input" name="display_name" maxlength="64" required autocomplete="off">
+          </label>
+          <label class="field">模型网关显示名
+            <input class="input" name="llm_display_name" maxlength="64" required autocomplete="off">
+          </label>
+          <label class="field">默认模型
+            <select class="select" name="default_model" id="p-default-model" required></select>
+          </label>
+          <label class="field preset-wide">上游模型接口（base_url）
+            <input class="input" name="llm_base_url" type="url" required placeholder="https://api.deepseek.com/v1" autocomplete="off">
+          </label>
+          <label class="field preset-wide">密钥环境变量
+            <select class="select" name="llm_api_key_env" id="p-api-key-env" required></select>
+            <span class="muted">自动读取 deploy/.env 中 OPENHARNESS_LLM_ 或 LLM_API_KEY 开头的变量（仅显示变量名，不传密钥值）</span>
+          </label>
+          <label class="field preset-wide">说明
+            <input class="input" name="description" maxlength="256" autocomplete="off">
+          </label>
+        </div>
+        <p class="banner" id="p-probe-status" hidden></p>
+        <div class="preset-list" id="p-models"></div>
+
+        <details class="preset-details" id="p-plugin-details">
+          <summary>插件源（可选，接入私有插件源时填写；留空则不挂载插件市场）</summary>
+          <div class="preset-grid">
+            <label class="field">插件仓库地址（plugin_registry）
+              <input class="input" name="plugin_registry" type="url" placeholder="例如 http://verdaccio:4873/" autocomplete="off">
+            </label>
+            <label class="field">插件索引地址（plugin_index_url）
+              <input class="input" name="plugin_index_url" type="url" placeholder="例如 http://verdaccio:4873/index.json" autocomplete="off">
+            </label>
+          </div>
+        </details>
+
+        <div class="section-head">
+          <h2>局域网 HTTP MCP</h2>
+          <button class="btn" id="p-add-mcp" type="button">添加 MCP</button>
+        </div>
+        <p class="muted">固定使用 streamable-http；容器内自动添加 platform- 前缀（名称仅限小写字母、数字和连字符）。</p>
+        <div class="preset-list" id="p-mcps"></div>
+
+        <div class="section-head">
+          <h2>角色技能（SKILL.md）</h2>
+          <div class="actions">
+            <input class="input" id="p-new-skill-name" placeholder="新技能标识（如 coding）" maxlength="64" autocomplete="off">
+            <button class="btn" id="p-new-skill" type="button">新建技能</button>
+            <label class="btn" for="p-skill-upload">上传 .md</label>
+            <input id="p-skill-upload" type="file" accept=".md,text/markdown" hidden>
+            <button class="btn btn-danger" id="p-del-skill" type="button">删除当前技能</button>
+          </div>
+        </div>
+        <p class="muted">每个技能的 SKILL.md 必须以 --- 开头，文件头里的 name 只能是小写字母、数字和单个连字符，并含 description（PIT-036）。目录里的参考资料、脚本等附带文件会在发版时自动带进新版本。</p>
+        <div class="skill-tabs" id="p-skill-list"></div>
+        <div class="section-head">
+          <span id="p-skill-current">未选择技能</span>
+          <div class="skill-mode-tabs" role="group" aria-label="技能视图切换">
+            <button class="btn btn-small btn-primary" id="p-skill-mode-edit" type="button">编辑</button>
+            <button class="btn btn-small" id="p-skill-mode-preview" type="button">预览</button>
+          </div>
+        </div>
+        <textarea class="input code-area" id="p-skill-content" rows="12" spellcheck="false"></textarea>
+        <div class="md-preview" id="p-skill-preview" hidden></div>
+
+        <div class="toolbar">
+          <label class="field preset-note">发版说明（可选）
+            <input class="input" id="p-note" maxlength="200" placeholder="如：新增知识库 MCP 或更新技能说明" autocomplete="off">
+          </label>
+          <button class="btn btn-primary" id="p-save" type="submit">保存并发布新版本</button>
+        </div>
+      </form>
+      <section class="panel" id="p-releases-panel">
+        <div class="section-head">
+          <h2>版本快照与回滚</h2>
+          <span class="muted">每次保存自动留存不可变快照；首次修改会自动备份原版本为 v1</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>版本</th><th>状态</th><th>发布时间</th><th>操作者</th><th>说明</th><th>内容</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="p-releases"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
     <section class="view" id="view-audit" hidden>
       <form class="filters" id="au-filters" method="post" action="/api/admin/audit">
         <label class="field">动作
@@ -352,6 +471,22 @@
       <dl class="facts" id="user-detail-facts"></dl>
       <div class="dialog-actions">
         <button class="btn" type="button" id="user-detail-edit">编辑</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="model-picker-dialog" class="model-picker-dialog" aria-labelledby="mp-title">
+    <div class="dialog-body">
+      <div class="section-head">
+        <h2 id="mp-title">从上游勾选模型</h2>
+        <span class="muted" id="mp-count"></span>
+      </div>
+      <p class="muted">勾选的模型会加入列表（默认窗口 65536 / 最大输出 8192，已有模型的自定义参数保持不变）；未在上游列表里的手动模型不受影响。</p>
+      <input class="input" id="mp-search" type="search" placeholder="按模型 ID 或名称搜索" autocomplete="off">
+      <div class="model-picker-list" id="mp-list"></div>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="mp-cancel">取消</button>
+        <button class="btn btn-primary" type="button" id="mp-apply">应用到模型列表</button>
       </div>
     </div>
   </dialog>

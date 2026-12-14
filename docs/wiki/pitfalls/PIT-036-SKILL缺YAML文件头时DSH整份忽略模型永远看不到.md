@@ -11,8 +11,10 @@ tags: [pitfall, troubleshooting, skills, dsh, presets, companion]
 code_paths:
   - data/presets/default/skills/companion/SKILL.md
   - gateway/app/presets/injector.py
+  - gateway/app/presets/store.py
   - gateway/tests/test_presets.py
-updated: 2026-12-08
+  - gateway/tests/test_layer12b_presets.py
+updated: 2026-12-14
 ---
 
 # PIT-036：`SKILL.md` 开头没有 YAML 文件头时，DSH 把整份技能忽略，模型永远看不到
@@ -24,11 +26,12 @@ updated: 2026-12-08
 - 复现条件：`SKILL.md` 第一行不是 `---`，或文件头里没有 `name` / `description`。2026-12-08 之前仓库自带的 `default` 角色 2 份技能（`companion`、`example`；本地忽略目录 `data/presets/admin/` 另有 2 份同形副本）都是这样 `[实测值]`。
 
 ## 根因定位
-- `@deepseek-ai/dsh-skill-filesystem` 解析每个 `SKILL.md` 时要求：第一行恰为 `---`，有对应的结束 `---`，文件头是合法 YAML 且含字符串 `name` 与 `description`；`name` 还要匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`。任何一条不满足就记一条 `skill file <路径> ignored: …` 并整份跳过 `[上游锁定值]`（镜像 `dsh-v0.2.2-rc.5` 内 `dsh-skill-filesystem/lib/index.js`）。
+- `@deepseek-ai/dsh-skill-filesystem` 解析每个 `SKILL.md` 时要求：第一行恰为 `---`（前后无空格），有对应的结束 `---`，文件头是合法 YAML 且含字符串 `name` 与 `description`；`name` 还要匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`（不允许下划线、大写、连续连字符）；开关字段只认 `disable-model-invocation` 与 `user-invocable`（旧写法 `disableModelInvocation` / `modelInvocable` / `userInvocable` 直接拒），且值须为布尔值或 `true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`。任何一条不满足就记一条 `skill file <路径> ignored: …` 并整份跳过 `[上游锁定值]`（镜像 `dsh-v0.2.2-rc.5` 内 `dsh-skill-filesystem/lib/index.js` 与 `dsh-skill`，2026-12-14 复核）。
 - 这条告警在容器的标准输出里看不到，所以文件明明被忽略了，启动日志却是干净的。
 
 ## 修复与防复发
 - 已修（2026-12-08）：仓库自带的 `default` 角色 2 份技能（及本地 `admin` 副本）均已补上文件头（`name`、`description`，伴侣技能另加 `whenToUse`）；用镜像里同一个 `yaml` 解析库和同样的规则复核，两套都能读出 `[实测值]`。
+- 已守（2026-12-14）：12b 预设编辑器（`gateway/app/presets/store.py` 与 `admin_presets.js`）保存与新建技能时按上述全部规则校验，不合规则直接拒绝保存。
 - 写法：
 
   ```markdown

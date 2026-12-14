@@ -19,19 +19,14 @@ from app.config import LLM_INTERNAL_PATH
 from app.llm_proxy import (
     VALID_QUOTA_SCOPES,
     VALID_SORT_FIELDS,
-    LlmProxyService,
 )
 from app.routes.auth import resolve_identity
-from app.routes.common import NO_STORE, json_error, read_json_object, require_admin
+from app.routes.common import NO_STORE, json_error, llm_proxy_service, read_json_object, require_admin
 from app.runtime.base import RuntimeBackend
 
 router = APIRouter(tags=["llm-proxy"])
 
 _SCOPE_KEY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
-
-
-def _llm_proxy(request: Request) -> LlmProxyService | None:
-    return getattr(request.app.state, "llm_proxy", None)
 
 
 def _parse_iso_datetime(raw: str | None) -> datetime | None:
@@ -48,7 +43,7 @@ def _parse_iso_datetime(raw: str | None) -> datetime | None:
 
 @router.api_route(f"{LLM_INTERNAL_PATH}/{{subpath:path}}", methods=["GET", "POST"])
 async def internal_llm_proxy(request: Request, subpath: str) -> Response:
-    proxy = _llm_proxy(request)
+    proxy = llm_proxy_service(request.app)
     if proxy is None:
         return JSONResponse(
             {
@@ -71,7 +66,7 @@ async def my_llm_quota(request: Request) -> JSONResponse:
     identity = await resolve_identity(request)
     if identity is None:
         return json_error(401, "unauthenticated")
-    proxy = _llm_proxy(request)
+    proxy = llm_proxy_service(request.app)
     if proxy is None or proxy.store is None:
         return json_error(503, "llm metering unavailable")
     status = await proxy.get_user_quota_status(identity.user_id, identity.role)
@@ -83,7 +78,7 @@ async def list_quotas(request: Request) -> Response:
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    proxy = _llm_proxy(request)
+    proxy = llm_proxy_service(request.app)
     if proxy is None or proxy.store is None:
         return json_error(503, "llm metering unavailable")
     policies = await proxy.store.list_quotas()
@@ -110,7 +105,7 @@ async def upsert_quota(scope_type: str, scope_key: str, request: Request) -> Res
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    proxy = _llm_proxy(request)
+    proxy = llm_proxy_service(request.app)
     if proxy is None or proxy.store is None:
         return json_error(503, "llm metering unavailable")
     if scope_type not in VALID_QUOTA_SCOPES or not _SCOPE_KEY_RE.fullmatch(scope_key):
@@ -172,7 +167,7 @@ async def delete_quota(scope_type: str, scope_key: str, request: Request) -> Res
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    proxy = _llm_proxy(request)
+    proxy = llm_proxy_service(request.app)
     if proxy is None or proxy.store is None:
         return json_error(503, "llm metering unavailable")
     if scope_type not in VALID_QUOTA_SCOPES or not _SCOPE_KEY_RE.fullmatch(scope_key):
@@ -205,7 +200,7 @@ async def admin_llm_usage(
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    proxy = _llm_proxy(request)
+    proxy = llm_proxy_service(request.app)
     if proxy is None or proxy.store is None:
         return json_error(503, "llm metering unavailable")
     if source_type is not None and source_type not in VALID_SOURCE_TYPES:

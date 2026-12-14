@@ -1,5 +1,6 @@
-// The admin console: containers, tokens, accounts and the audit trail on one page.
+// The admin console: containers, tokens, accounts, presets and the audit trail on one page.
 // Nothing here polls: each view loads when it is opened and when "刷新" is pressed.
+import { hasUnsavedPresetChanges, loadPresets } from "./admin_presets.js";
 import {
   $,
   el,
@@ -19,14 +20,20 @@ import {
 
 const errorEl = $("error");
 const metaEl = $("meta");
-const VIEWS = ["containers", "tokens", "accounts", "audit"];
+const VIEWS = ["containers", "tokens", "accounts", "presets", "audit"];
 // The functions are declared below; this table only has to exist by the first refresh().
 const LOADERS = {
   containers: () => loadContainers(),
   tokens: () => loadTokens(),
   accounts: () => loadAccounts(),
+  presets: async () => {
+    await ensureAccounts();
+    await loadPresets(nameOf);
+  },
   audit: () => loadAudit(),
 };
+
+let activeView = currentView();
 
 function currentView() {
   const name = location.hash.replace(/^#/, "");
@@ -34,6 +41,7 @@ function currentView() {
 }
 
 function showView(name) {
+  activeView = name;
   for (const key of VIEWS) {
     $("view-" + key).hidden = key !== name;
     $("tab-" + key).classList.toggle("active", key === name);
@@ -52,11 +60,27 @@ async function refresh() {
   }
 }
 
+function leavePresetsAllowed() {
+  return (
+    activeView !== "presets" ||
+    !hasUnsavedPresetChanges() ||
+    window.confirm("当前预设还有未发布的修改，继续将丢失这些修改，确定吗？")
+  );
+}
+
 window.addEventListener("hashchange", () => {
-  showView(currentView());
+  const next = currentView();
+  if (next !== activeView && !leavePresetsAllowed()) {
+    history.replaceState(null, "", "#" + activeView);
+    return;
+  }
+  showView(next);
   refresh();
 });
-$("refresh").addEventListener("click", refresh);
+$("refresh").addEventListener("click", () => {
+  if (!leavePresetsAllowed()) return;
+  refresh();
+});
 
 // --- accounts, as every other view names them ---------------------------------------
 //

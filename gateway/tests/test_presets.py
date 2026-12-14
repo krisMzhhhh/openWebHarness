@@ -117,8 +117,7 @@ def test_shipped_default_preset_matches_the_locked_patch() -> None:
         "model": "deepseek-v3",
     }
     assert "mcp-manager" not in by_id
-    assert by_id["plugin-manager"]["config"]["registry"] == "http://verdaccio:4873/"
-    assert by_id["plugin-manager"]["config"]["fallbackRegistries"] == []
+    assert "plugin-manager" not in by_id
     assert by_id["sandbox-policy"]["config"]["mode"] == "workspace-write"
     assert by_id["approval"]["config"]["policy"] == "ask"
     permission = by_id["permission"]["config"]
@@ -140,23 +139,36 @@ def test_shipped_default_preset_matches_the_locked_patch() -> None:
     assert "container-guarded" not in patch
 
     insert = next(item["insert"] for item in docs if "insert" in item)
-    assert [entry["id"] for entry in insert] == [
-        "mcp-platform-lan-kb",
-        "plugin-market",
-        "ui-plugin-market",
-    ]
+    assert [entry["id"] for entry in insert] == ["mcp-platform-lan-kb"]
     mcp_entry = insert[0]
     assert mcp_entry["name"] == "@deepseek-ai/dsh-mcp-client"
     assert mcp_entry["config"]["serverName"] == "platform-lan-kb"
     assert mcp_entry["config"]["transport"] == "streamable-http"
     assert mcp_entry["config"]["startupTimeoutMs"] == 4000
     assert mcp_entry["config"]["headers"]["X-OpenHarness-Role"] == "default"
-    assert insert[1]["name"] == "@deepseek-ai/dsh-plugin-market"
-    assert insert[1]["disabled"] == "!ctx.get('profileContext')"
-    assert "!!js" in patch
     assert PERSONAL_VOLUME not in patch
     assert not re.search(r"\bnpx\b", patch, re.I)
     assert "\r" not in patch
+
+
+def test_optional_plugin_fields_render_when_configured(tmp_path: Path) -> None:
+    presets = tmp_path / "presets"
+    _write_preset(presets, "default")
+    loaded = PresetManager(presets).load("default")
+    patch = render_cordis_patch(loaded.preset, llm_base_url=PROXY_URL)
+    docs = _parse(patch)
+    by_id = {item["id"]: item for item in docs if "id" in item}
+    assert by_id["plugin-manager"]["config"]["registry"] == "http://verdaccio:4873/"
+    assert by_id["plugin-manager"]["config"]["fallbackRegistries"] == []
+    insert = next(item["insert"] for item in docs if "insert" in item)
+    assert [entry["id"] for entry in insert] == [
+        "mcp-platform-lan-kb",
+        "plugin-market",
+        "ui-plugin-market",
+    ]
+    assert insert[1]["name"] == "@deepseek-ai/dsh-plugin-market"
+    assert insert[1]["disabled"] == "!ctx.get('profileContext')"
+    assert "!!js" in patch
 
 
 def test_two_roles_render_different_patches_and_only_read_only_mounts(tmp_path: Path) -> None:

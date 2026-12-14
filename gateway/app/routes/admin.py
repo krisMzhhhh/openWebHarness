@@ -27,11 +27,11 @@ from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from app.auth.base import UserAdminProvider, UserInfo, IdentityNumberTakenError
-from app.audit import AUDIT_ACTION_MAX, AUDIT_PAGE_MAX, AUDIT_TARGET_MAX, AuditStore, record_audit
+from app.audit import AUDIT_ACTION_MAX, AUDIT_PAGE_MAX, AUDIT_TARGET_MAX, record_audit
 from app.presets.manager import PresetManager
 from app.presets.schemas import RolePreset
 from app.routes.auth import resolve_identity
-from app.routes.common import NO_STORE, json_error, read_json_object, require_admin
+from app.routes.common import NO_STORE, audit_store, json_error, read_json_object, require_admin
 from app.routes.pages import render
 from app.routes.portal import render_error
 from app.runtime.activity import ActivityTracker, verdict_name
@@ -62,10 +62,6 @@ def _user_admin(app: FastAPI) -> UserAdminProvider | None:
     """The auth provider when it can manage accounts. SSO-style providers cannot."""
     auth = getattr(app.state, "auth", None)
     return auth if isinstance(auth, UserAdminProvider) else None
-
-
-def _audit_store(app: FastAPI) -> AuditStore | None:
-    return getattr(app.state, "audit", None)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -266,7 +262,7 @@ async def search_audit(request: Request) -> Response:
 async def _audit_page(
     app: FastAPI, *, limit: int, offset: int, action: str | None, target: str | None
 ) -> Response:
-    audit = _audit_store(app)
+    audit = audit_store(app)
     if audit is None:
         return json_error(503, "audit unavailable")
     entries = await audit.recent(limit=limit, offset=offset, action=action, target=target)
@@ -298,7 +294,7 @@ async def audit_actions(request: Request) -> Response:
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    audit = _audit_store(request.app)
+    audit = audit_store(request.app)
     if audit is None:
         return json_error(503, "audit unavailable")
     return JSONResponse({"actions": await audit.actions()}, headers=NO_STORE)
@@ -358,7 +354,7 @@ async def create_user(request: Request) -> Response:
     except ValueError as exc:
         return json_error(400, str(exc))
     await record_audit(
-        _audit_store(request.app),
+        audit_store(request.app),
         actor=admin.user_id,
         action="admin.user_create",
         target=identity.user_id,
@@ -411,7 +407,7 @@ async def update_user(user_id: str, request: Request) -> Response:
         return json_error(404, "unknown user")
     # Field names only: a value here may be a password.
     await record_audit(
-        _audit_store(request.app),
+        audit_store(request.app),
         actor=admin.user_id,
         action="admin.user_update",
         target=info.user_id,
@@ -464,7 +460,7 @@ async def _sleep_after_role_change(app: FastAPI, user_id: str, actor: str) -> st
         stopped_at=tracker.now(),
     )
     await record_audit(
-        _audit_store(app),
+        audit_store(app),
         actor=actor,
         action="container.stop",
         target=user_id,

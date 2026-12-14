@@ -103,7 +103,13 @@ def test_every_page_loads_only_static_files_that_exist() -> None:
 
 def test_the_scripts_import_each_other_and_never_parse_text_as_html() -> None:
     scripts = sorted(STATIC_DIR.glob("*.js"))
-    assert [script.name for script in scripts] == ["admin.js", "portal.js", "shared.js"]
+    assert [script.name for script in scripts] == [
+        "admin.js",
+        "admin_presets.js",
+        "markdown.js",
+        "portal.js",
+        "shared.js",
+    ]
     for script in scripts:
         text = script.read_text(encoding="utf-8")
         for target in re.findall(r'from\s+"(\./[^"]+)"', text):

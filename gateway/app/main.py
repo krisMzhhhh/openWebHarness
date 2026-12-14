@@ -37,10 +37,12 @@ from app.db.database import Database, create_database, init_db
 from app.llm_proxy import LlmProxyService, LlmUsageStore
 from app.presets.injector import PresetInjector
 from app.presets.manager import PresetManager
+from app.presets.store import PresetStore
 from app.proxy.handshake import HandshakeManager
 from app.proxy.http_proxy import SSE_KEEPALIVE_SECONDS, HttpProxy, effective_proto
 from app.proxy.ws_proxy import WsProxy
 from app.routes import admin as admin_routes
+from app.routes import admin_presets as admin_presets_routes
 from app.routes import auth as auth_routes
 from app.routes import companion as companion_routes
 from app.routes import health
@@ -313,6 +315,8 @@ def create_app(
     app.state.runtime = resolved_runtime
     app.state.state_store = store
     app.state.preset_injector = injector
+    llm_base_url = getattr(injector, "llm_base_url", None) or cfg.llm_internal_base_url
+    app.state.preset_store = PresetStore(preset_manager, llm_base_url=llm_base_url)
     app.state.user_launches = user_launches
     app.state.handshake = handshake
     app.state.session_probe = probe
@@ -362,5 +366,6 @@ def create_app(
     app.include_router(portal_routes.router)
     app.include_router(proxy_routes.router)
     app.include_router(admin_routes.router)
+    app.include_router(admin_presets_routes.router)
     app.mount("/static", _RevalidatedStaticFiles(directory=_STATIC_DIR), name="static")
     return app

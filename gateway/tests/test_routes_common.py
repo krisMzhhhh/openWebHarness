@@ -45,6 +45,14 @@ async def test_a_json_object_up_to_the_limit_is_parsed() -> None:
     assert MAX_JSON_BODY == 8192
 
 
+async def test_a_caller_can_raise_the_limit_without_widening_the_default() -> None:
+    padding = "x" * 16384
+    body = f'{{"skill": "{padding}"}}'.encode()
+    assert await _status(body) == 400
+    result = await read_json_object(_request(body), max_bytes=32768)
+    assert result == {"skill": padding}
+
+
 async def test_oversized_malformed_and_non_object_bodies_are_refused() -> None:
     assert await _status(b'{"password": "' + b"x" * (MAX_JSON_BODY + 1) + b'"}') == 400
     assert await _status(b"not json") == 400

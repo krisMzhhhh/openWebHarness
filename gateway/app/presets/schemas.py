@@ -25,6 +25,39 @@ PLATFORM_MCP_PREFIX = "platform-"
 COMPANION_MCP_PREFIX = "companion-"
 _NPX = re.compile(r"\bnpx\b", re.IGNORECASE)
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_BLOCKED_LLM_HOSTS = frozenset({"docker-socket-proxy", "gateway"})
+_BLOCKED_LLM_PORTS = frozenset({2375, 2376})
+
+
+def is_allowed_llm_api_key_env(value: str) -> bool:
+    """Only accept dedicated LLM secret env names, never control-plane credentials."""
+    if not _ENV_NAME.fullmatch(value):
+        return False
+    return (
+        value.startswith("OPENHARNESS_LLM_")
+        or value == "LLM_API_KEY"
+        or value.startswith("LLM_API_KEY_")
+    )
+
+
+def validate_llm_base_url(
+    value: str,
+    *,
+    extra_blocked_hosts: set[str] | frozenset[str] | None = None,
+    extra_blocked_netlocs: set[tuple[str, int]] | frozenset[tuple[str, int]] | None = None,
+) -> str:
+    """Require an http(s) URL that does not target Docker control sockets or the gateway itself."""
+    cleaned = _require_http_url(value)
+    parts = urlsplit(cleaned)
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    effective_port = port if port is not None else (443 if parts.scheme == "https" else 80)
+    blocked_hosts = _BLOCKED_LLM_HOSTS | (extra_blocked_hosts or frozenset())
+    if host in blocked_hosts or port in _BLOCKED_LLM_PORTS:
+        raise ValueError("base_url cannot target control-plane hosts or Docker ports")
+    if extra_blocked_netlocs and (host, effective_port) in extra_blocked_netlocs:
+        raise ValueError("base_url cannot target the internal gateway endpoint")
+    return cleaned
 
 
 def prefixed_mcp_name(prefix: str, name: str) -> str:
@@ -70,13 +103,13 @@ class LlmProviderSpec(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _http_url(cls, value: str) -> str:
-        return _require_http_url(value)
+        return validate_llm_base_url(value)
 
     @field_validator("api_key_env")
     @classmethod
     def _env_name(cls, value: str) -> str:
-        if not _ENV_NAME.fullmatch(value):
-            raise ValueError("api_key_env must be an environment variable name, not a key")
+        if not is_allowed_llm_api_key_env(value):
+            raise ValueError("api_key_env must start with OPENHARNESS_LLM_ or LLM_API_KEY")
         return value
 
 
@@ -125,8 +158,8 @@ class RolePreset(BaseModel):
     default_provider: str
     default_model: str
     mcp_servers: list[McpServerSpec] = Field(default_factory=list)
-    plugin_registry: str
-    plugin_index_url: str
+    plugin_registry: str | None = None
+    plugin_index_url: str | None = None
 
     @field_validator("image")
     @classmethod
@@ -144,10 +177,17 @@ class RolePreset(BaseModel):
             raise ValueError("skills_dir must stay inside the preset directory")
         return value
 
-    @field_validator("plugin_registry", "plugin_index_url")
+    @field_validator("plugin_registry", "plugin_index_url", mode="before")
     @classmethod
-    def _http_url(cls, value: str) -> str:
-        return _require_http_url(value)
+    def _optional_http_url(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            return _require_http_url(stripped)
+        raise ValueError("must be an http(s) URL")
 
     @model_validator(mode="after")
     def _consistent_and_safe(self) -> Self:

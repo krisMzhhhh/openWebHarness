@@ -16,7 +16,7 @@ code_paths:
   - docker/dsh/entrypoint.sh
   - docker/gateway/Dockerfile
   - scripts/verify_v2_contracts.py
-updated: 2026-12-11
+updated: 2026-12-14
 ---
 
 # ADR-004：网关内置 LLM 流式计量代理与纯文本预设快照
@@ -24,25 +24,25 @@ updated: 2026-12-11
 ## 决策 1：在网关内置轻量 LLM 计量转发（密钥派生的虚拟子 Token + 旁路只读记账）
 - **背景痛点**：一期员工容器直连局域网模型服务，控制面无法采集每轮对话的输入/输出 Token 明细，无法按角色或个人实施日/月配额封顶，且真实模型子 Key 注入容器环境变量后对容器内代码客观可见。
 - **决策**：规划在网关新增 `gateway/app/llm_proxy/`（路由 `/internal/llm/v1/...`），统一承接所有员工容器与 `/t/<role>/` 模板容器的 `openai-completions` 流量：
-  1. **每容器虚拟子 Token，网关重启后仍可校验**：令牌经环境变量进容器，而环境变量在建壳时就固定了——同一个壳休眠再唤醒、网关重启之后，容器里仍是建壳时那一个值 `[实测值]`（`gateway/app/runtime/docker_backend.py` 的 `_container_env` 只在 `containers.create` 之前调用）。所以令牌不能是只存在于网关内存的随机数：规划由网关密钥对 `(user_id, role, source_type, 建壳标识)` 做 HMAC 派生，热路径鉴权零 SQLite 查询，网关重启、容器休眠唤醒都不用换壳，删壳或轮换密钥后旧值自然失效；真实上游模型 Key 仅驻留网关进程内存，永不写入容器环境；
+  1. **每容器虚拟子 Token，网关重启后仍可校验**：令牌经环境变量进容器，而环境变量在建壳时就固定了——同一个壳休眠再唤醒、网关重启之后，容器里仍是建壳时那一个值 `[实测值]`（`gateway/app/runtime/docker_backend.py` 的 `_container_env` 只在 `containers.create` 之前调用）。所以令牌不能是只存在于网关内存的随机数：由网关密钥对 `(user_id, role, source_type, 建壳标识)` 做 HMAC 派生，热路径鉴权零 SQLite 查询，网关重启、容器休眠唤醒都不用换壳，删壳或轮换密钥后旧值自然失效；真实上游模型 Key 仅驻留网关进程内存，永不写入容器环境；
   2. **切换时强制轮换一期旧子 Key**：一期曾将真实受限子 Key 注入容器环境，老用户个人卷可能留存记录；上线二期计量前必须在模型网关侧吊销轮换旧 Key，防止直连绕过配额；
   3. **透传模型响应并旁路读用量**：P2-5 的 DSH 请求自带 `stream_options.include_usage: true` `[实测值]`。网关也支持非流式响应，流式请求未开启 `include_usage` 时只补这一字段。计量字节从上游原始响应读取。P2-5 中上游 `prompt_tokens: 1234` 含 `cached_tokens: 100`，DSH 分列为 `1134` 和 `100`，两边总数均为 `1290` `[实测值]`（[[phase2_precheck_contracts]]）。会话标题请求同样计量，取不到用量时按 [[11-内置LLM计量与配额治理层]] §2 记账。
   4. **性能与重启排水**：单 Worker Python 3.12 + `uvloop` 的吞吐见 [[ADR-001-技术栈选Python与Nginx必选]]（`11,900~13,400` 帧/秒 `[实测值]`）。uvicorn 先等待请求结束，再取消超期请求并进入 lifespan 停机。镜像的 `15` 秒排水、应用的 `3` 秒 LLM 落账预算和 Compose 的 `20` 秒停止宽限见 [[11-内置LLM计量与配额治理层]] §2。2026-12-09 Windows / Docker Desktop 真机退出耗时 `15.97s`，写入 `2` 行完成用量和 `1` 行未计量记录 `[实测值]`。
   5. **配额超限的响应形状**：网关返回 `429` JSON，`type` 与 `code` 都写 `insufficient_quota`。DSH 只认英文 quota 措辞：纯中文的 `429` 会被当成限流自动重试 `5` 次、约 `16` 秒后才以 `RATE_LIMIT` 失败，并把上游原文显示给用户；归为 `QUOTA` 时前端显示固定文案「当前请求的额度已用尽」`[实测值]`（见 [[PIT-021-普通429被当限流重试五次]]）。
 
-## 决策 2：剥离在线插件装包，采用几十 KB 纯文本角色快照 + 网关侧按用户合成 MCP 条目
+## 决策 2：剥离在线插件装包，采用文件快照 + 网关侧按用户合成 MCP 条目
 - **背景痛点**：DSH 插件安装在个人卷 `/home/node/.dsh/profiles/web/`（独立 pnpm 工程，首包即膨胀至 `67 MiB` `[实测值]`），启动期同步 `pnpm` 装包耗时长且回滚需双向对账卸载。
 - **决策**：
   1. **Verdaccio 与内网在线装插件后移至三期**（见 [[99-三期选装模块路由]]）；二期角色预设仅托管**模型列表、局域网 `streamable-http` MCP 与只读 `skills/`**；
-  2. **纯文本快照秒级发版/回滚**：每次发版在 `data/presets/<role>/releases/v<N>/` 仅保存 `preset.yaml`、`cordis.patch.yml` 与 `skills/`（单版约 `10~200 KB` `[预估区间]`），严禁 `docker commit` 脏容器；容器打上 `openharness.preset_hash` 标签，唤醒旧壳时自动删壳重建保个人卷；
+  2. **按角色保存文件快照**，避免 `docker commit` 把个人状态带入角色版本。原先单版约 `10~200 KB` 的 `[预估区间]` 未计技能附件，不能作为大小上限。容器标签 `openharness.preset_hash` 用于唤醒时判断是否需要保卷重建。版本内容与验收边界见 [[12-门户焕新与统一管理后台层]] §3、§5。
   3. **平台与员工自建配置共存（2026-12-06 按 P2-1 / P2-6 实测定案，数据见 [[phase2_precheck_contracts]]）**：个人 Skills 与只读 `/etc/openharness/skills` 天然目录隔离 `[实测值]`。MCP 条目分三层落位 `[实测值]`：
      - **员工自建的个人 MCP** 留在个人卷的 `profiles/web/cordis.patch.yml`（`mcp-manager` 条目），由 DSH 的 `settings/update` 写入，即时生效、重启保留；
      - **平台公共 MCP 与每用户的伴侣 MCP** 由网关用现成渲染器（`gateway/app/presets/injector.py` 的 `_Dumper`）按用户各渲染一份只读补丁，写成 `insert` 静态 `dsh-mcp-client` 行（`serverName` / `transport: streamable-http` / `url` / `headers`），每行带 `startupTimeoutMs`（规划 `4000` `[规划配置值]`）；令牌不落字面量，写成 `Authorization: !!js "'Bearer ' + process.env.OPENHARNESS_COMPANION_TOKEN"` 从容器环境变量取；
      - **`mcp-manager` 不写进平台补丁**：补丁一独占它的 `config`，个人条目就全部失效、写入被拒，与补丁等值的写入还会把个人行覆盖掉（[[PIT-028-补丁独占条目时设置写入覆盖个人行]]）；静态行与个人层互不干扰，工具照样到达模型。
      
-     所以不在 `entrypoint.sh` 里合并 YAML：平台补丁的 `plugin-market` 段带 `!!js` 标签（`disabled: !!js "!ctx.get('profileContext')"`），网关渲染已验证它原样保留 `[实测值]`，而容器内的两个 YAML 库一个静默丢标签、一个直接报错（[[PIT-027-容器内YAML往返丢js标签]]）。三条约束：静态行必须写 `startupTimeoutMs`，否则启动被慢端点拖住（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）；`serverName` 全局唯一，平台条目与员工个人条目重名时平台胜出；这个版本的原生界面没有添加 MCP 的入口（[[PIT-029-原生界面没有MCP配置入口]]）。
+     所以不在 `entrypoint.sh` 里合并 YAML：启用市场时，平台补丁的 `plugin-market` 段带 `!!js` 标签（`disabled: !!js "!ctx.get('profileContext')"`），网关渲染已验证它原样保留 `[实测值]`，而容器内的两个 YAML 库一个静默丢标签、一个直接报错（[[PIT-027-容器内YAML往返丢js标签]]）。三条约束：静态行必须写 `startupTimeoutMs`，否则启动被慢端点拖住（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）；`serverName` 全局唯一，平台条目与员工个人条目重名时平台胜出；这个版本的原生界面没有添加 MCP 的入口（[[PIT-029-原生界面没有MCP配置入口]]）。
      - **已拍板（2026-12-06，用户确认）**：① 上述落位定案；② 平台静态行的 `serverName` 与行 `id` 统一加前缀——平台公共 MCP 用 `platform-`、伴侣用 `companion-`（如 `serverName: platform-corp-kb`、`id: mcp-platform-corp-kb`），与员工个人条目天然不重名；③ 每条静态行强制写 `startupTimeoutMs`，由渲染器保证而不是靠人工记得；④ 二期不做员工自建个人 MCP 的门户页面，只保留底层能力（`mcp-manager` 留在个人层，随时可接）；开放自助 URL 还要额外审 SSRF 与凭据边界，等有明确刚需再评估。
-  4. **预设里的插件源字段改为可选**：现行 `RolePreset` 强制要求 `plugin_registry` 与 `plugin_index_url` `[实测值]`（`gateway/app/presets/schemas.py`），每份补丁都会写入 `plugin-manager` 并插入 `plugin-market`。Verdaccio 已后移，二期角色只能带模型、HTTP MCP 与 Skills，继续强制等于让每个角色指向一个不存在的源。规划在第 12 层把这两项改为可选，不配时不生成这两段——上游默认的 `web` 配置档本来就不加载插件市场（见 [[PIT-010-插件市场未挂载]]）。
+  4. **插件源可选**。未部署 Verdaccio 的角色无需指向不存在的地址。两个字段独立控制补丁段，见 [[01-03-底座认证与预设注入层]] 和 [[PIT-010-插件市场未挂载]]。
 
 ## 关联笔记
 - [[ADR-001-技术栈选Python与Nginx必选]]

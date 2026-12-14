@@ -10,15 +10,14 @@ plus ``DSH_BUNDLED_SKILL_DIR``. Nothing here mounts or writes ``/home/node/.dsh`
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 import yaml
 
 from app.config import DEFAULT_INTERNAL_GATEWAY_URL, LLM_INTERNAL_PATH, LLM_TOKEN_ENV
+from app.presets.fs import ensure_readable_dir, write_atomic
 from app.presets.manager import PresetManager
 from app.presets.schemas import (
     COMPANION_MCP_PREFIX,
@@ -145,6 +144,27 @@ def render_cordis_patch(
     """
     effective_base_url = _require_http_url(llm_base_url)
     static_mcp_rows = _build_static_mcp_rows(preset, companion_mcps, mcp_startup_timeout_ms)
+    insert_rows: list[dict[str, object]] = list(static_mcp_rows)
+    if preset.plugin_index_url is not None:
+        insert_rows.extend(
+            [
+                {
+                    "id": "plugin-market",
+                    "name": "@deepseek-ai/dsh-plugin-market",
+                    "disabled": JsExpr("!ctx.get('profileContext')"),
+                    "config": {
+                        "indexes": [preset.plugin_index_url],
+                        "fetchTimeoutMs": _MARKET_FETCH_TIMEOUT_MS,
+                        "detailGitTimeoutMs": _MARKET_GIT_TIMEOUT_MS,
+                    },
+                },
+                {
+                    "id": "ui-plugin-market",
+                    "name": "@deepseek-ai/dsh-client-ui-plugin-market",
+                },
+            ]
+        )
+
     document: list[object] = [
         {
             "id": "llm-pi-ai",
@@ -172,64 +192,54 @@ def render_cordis_patch(
             "id": "agent-default-model",
             "config": {"provider": preset.default_provider, "model": preset.default_model},
         },
-        {
-            "id": "plugin-manager",
-            "config": {
-                "registry": preset.plugin_registry,
-                "fallbackRegistries": [],
-                "githubConnectionTimeoutMs": _PLUGIN_TIMEOUT_MS,
-                "gitTransportTimeoutMs": _PLUGIN_TIMEOUT_MS,
-                "detailFetchTimeoutMs": _PLUGIN_TIMEOUT_MS,
-            },
-        },
-        # DSH's own sandbox confines commands (bubblewrap, else Landlock). ``ask`` only
-        # prompts on an escalation out of a confining mode, so a preset that turns the
-        # sandbox off would never ask: the default must stay a confining one.
-        {"id": "sandbox-policy", "config": {"mode": "workspace-write"}},
-        {"id": "approval", "config": {"policy": "ask"}},
-        {
-            "id": "permission",
-            "config": {
-                "presets": {
-                    "read-only": {
-                        "sandbox": "read-only",
-                        "approval": "ask",
-                        "name": "read-only",
-                    },
-                    "workspace-write": {
-                        "sandbox": "workspace-write",
-                        "approval": "ask",
-                        "name": "workspace-write",
-                    },
-                    "danger-full-access": {
-                        "sandbox": "danger-full-access",
-                        "approval": "never",
-                        "name": "danger-full-access",
-                    },
-                },
-                "defaultPreset": "workspace-write",
-            },
-        },
-        {
-            "insert": [
-                *static_mcp_rows,
-                {
-                    "id": "plugin-market",
-                    "name": "@deepseek-ai/dsh-plugin-market",
-                    "disabled": JsExpr("!ctx.get('profileContext')"),
-                    "config": {
-                        "indexes": [preset.plugin_index_url],
-                        "fetchTimeoutMs": _MARKET_FETCH_TIMEOUT_MS,
-                        "detailGitTimeoutMs": _MARKET_GIT_TIMEOUT_MS,
-                    },
-                },
-                {
-                    "id": "ui-plugin-market",
-                    "name": "@deepseek-ai/dsh-client-ui-plugin-market",
-                },
-            ]
-        },
     ]
+    if preset.plugin_registry is not None:
+        document.append(
+            {
+                "id": "plugin-manager",
+                "config": {
+                    "registry": preset.plugin_registry,
+                    "fallbackRegistries": [],
+                    "githubConnectionTimeoutMs": _PLUGIN_TIMEOUT_MS,
+                    "gitTransportTimeoutMs": _PLUGIN_TIMEOUT_MS,
+                    "detailFetchTimeoutMs": _PLUGIN_TIMEOUT_MS,
+                },
+            }
+        )
+    document.extend(
+        [
+            # DSH's own sandbox confines commands (bubblewrap, else Landlock). ``ask`` only
+            # prompts on an escalation out of a confining mode, so a preset that turns the
+            # sandbox off would never ask: the default must stay a confining one.
+            {"id": "sandbox-policy", "config": {"mode": "workspace-write"}},
+            {"id": "approval", "config": {"policy": "ask"}},
+            {
+                "id": "permission",
+                "config": {
+                    "presets": {
+                        "read-only": {
+                            "sandbox": "read-only",
+                            "approval": "ask",
+                            "name": "read-only",
+                        },
+                        "workspace-write": {
+                            "sandbox": "workspace-write",
+                            "approval": "ask",
+                            "name": "workspace-write",
+                        },
+                        "danger-full-access": {
+                            "sandbox": "danger-full-access",
+                            "approval": "never",
+                            "name": "danger-full-access",
+                        },
+                    },
+                    "defaultPreset": "workspace-write",
+                },
+            },
+        ]
+    )
+    if insert_rows:
+        document.append({"insert": insert_rows})
     text = yaml.dump(
         document,
         Dumper=_Dumper,
@@ -284,16 +294,9 @@ class PresetInjector:
                 raise ValueError("user patch path escapes output_dir")
         else:
             destination = (self.output_dir / loaded.preset.name).resolve()
-        destination.mkdir(parents=True, exist_ok=True)
-        # DSH reads these directories and the file as its own unprivileged user,
-        # through a read-only bind mount, on hosts where the mode bits are real.
-        # ``mkdir`` answers to the gateway's umask, so every level of the path is set.
-        for directory in (destination, *destination.parents):
-            if not directory.is_relative_to(self.output_dir):
-                break
-            directory.chmod(0o755)
+        ensure_readable_dir(destination, stop_at=self.output_dir)
         patch_path = destination / "cordis.patch.yml"
-        _write_atomic(patch_path, patch)
+        write_atomic(patch_path, patch, prefix=".cordis-")
         preset_hash = compute_preset_hash(patch, loaded.skills_dir)
         return ContainerLaunchSpec(
             image=loaded.preset.image,
@@ -325,28 +328,3 @@ class PresetInjector:
             companion_mcps=companion_mcps,
             mcp_startup_timeout_ms=mcp_startup_timeout_ms,
         )
-
-
-def _write_atomic(path: Path, text: str) -> None:
-    """Write ``text`` via a same-directory temp file so readers never see a partial patch.
-
-    ``mkstemp`` answers 0600 for the gateway's own user. DSH reads the patch as
-    ``node`` from another container, and a containerised gateway is root on a
-    host mount, so there the mode is what DSH gets: unreadable, and the shell
-    exits at boot with ``EACCES``. Windows mounts carry no mode bits, which is
-    why this only shows with the gateway in a container.
-    """
-    temporary: Path | None = None
-    try:
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cordis-", suffix=".tmp")
-        temporary = Path(name)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)

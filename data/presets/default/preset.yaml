@@ -22,5 +22,3 @@ mcp_servers:
     url: http://mcp-kb.internal:8080/mcp
     headers:
       X-OpenHarness-Role: default
-plugin_registry: http://verdaccio:4873/
-plugin_index_url: http://verdaccio:4873/index.json
