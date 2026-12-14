@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -39,6 +38,7 @@ from app.presets.injector import PresetInjector
 from app.presets.manager import PresetManager
 from app.presets.store import PresetStore
 from app.proxy.handshake import HandshakeManager
+from app.redaction import redact_secrets
 from app.proxy.http_proxy import SSE_KEEPALIVE_SECONDS, HttpProxy, effective_proto
 from app.proxy.ws_proxy import WsProxy
 from app.routes import admin as admin_routes
@@ -73,26 +73,6 @@ class _RevalidatedStaticFiles(StaticFiles):
         response = super().file_response(*args, **kwargs)
         response.headers["cache-control"] = "no-cache"
         return response
-
-
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(token|password|secret|api_key)=([^\s&;,\"']+)"), r"\1=[REDACTED]"),
-    (re.compile(r"(?i)(dsh-auth-[a-z0-9_-]*)=([^\s;,\"']+)"), r"\1=[REDACTED]"),
-    (re.compile(r"(?i)((?:__Host-)?openharness_session)=([^\s;,\"']+)"), r"\1=[REDACTED]"),
-    (re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)"), r"\1[REDACTED]"),
-    (re.compile(r"\b(owhc_[A-Za-z0-9._~+/-]+)\b"), "[REDACTED]"),
-    (re.compile(r"\b(owht_[A-Za-z0-9]+)\b"), "[REDACTED]"),
-    (re.compile(r"\b(owhl_[A-Za-z0-9._~+/-]+)\b"), "[REDACTED]"),
-    (re.compile(r"\b(sk-[A-Za-z0-9_-]{6,})\b"), "[REDACTED]"),
-)
-
-
-def redact_secrets(text: str) -> str:
-    """Scrub tokens, session cookies, and API keys before emitting log lines."""
-    masked = text
-    for pattern, repl in _SECRET_PATTERNS:
-        masked = pattern.sub(repl, masked)
-    return masked
 
 
 def create_app(

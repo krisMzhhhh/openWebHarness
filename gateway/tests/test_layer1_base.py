@@ -366,7 +366,7 @@ async def test_database_creates_control_plane_tables_and_wal(tmp_path: Path) -> 
         mode = (await session.execute(text("PRAGMA journal_mode"))).scalar()
         assert str(mode).lower() == "wal"
 
-        # All 7 Phase-1 + Phase-2 control-plane tables created by migrations.
+        # All 8 Phase-1 + Phase-2 control-plane tables created by migrations.
         tables = (
             await session.execute(
                 text(
@@ -383,6 +383,7 @@ async def test_database_creates_control_plane_tables_and_wal(tmp_path: Path) -> 
             "roles",
             "token_quotas",
             "users",
+            "volume_usage_cache",
         ]
 
     await database.dispose()

@@ -131,6 +131,7 @@ class Settings(BaseSettings):
     stopped_remove_hours: int = Field(default=24, ge=1)  # [规划配置值]
     reaper_interval_seconds: int = Field(default=60, ge=1)  # [规划配置值]
     audit_retention_days: int = Field(default=30, ge=1)  # [规划配置值]
+    container_runs_retention_days: int = Field(default=90, ge=1)  # [规划配置值]
     # Off = every container keeps running until it is stopped by hand. This is
     # the degrade switch for a DSH whose session/list answer the gateway cannot
     # parse: the reaper then never sleeps anything (Fail-Closed), and turning it

@@ -29,7 +29,6 @@ _OUTERMOST = {"routes", "proxy"}
 # extracted into one home; a new entry means something was copied, not shared.
 _KNOWN_DUPLICATES: dict[str, set[str]] = {
     "_extract_bearer": {"app.llm_proxy.service", "app.routes.companion"},
-    "_to_naive_utc": {"app.llm_proxy.store", "app.runtime.duration"},
 }
 
 

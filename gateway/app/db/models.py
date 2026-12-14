@@ -187,3 +187,19 @@ class CompanionDevice(Base):
         nullable=False,
     )
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VolumeUsageCache(Base):
+    """Cached personal volume size measurement from the read-only probe container."""
+
+    __tablename__ = "volume_usage_cache"
+
+    user_id: Mapped[str] = mapped_column(String(59), primary_key=True)
+    volume_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    bytes_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fs_total_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fs_free_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scan_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scanned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

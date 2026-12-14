@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import delete, select
 
-from app.db.database import Database, as_utc
+from app.db.database import Database, as_utc, to_naive_utc
 from app.db.models import AuditLog
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,9 @@ AUDIT_PAGE_MAX = 200
 # Column widths: a longer ``action`` or ``target`` is cut, and the admin API refuses to filter on one.
 AUDIT_ACTION_MAX = 64
 AUDIT_TARGET_MAX = 255
+# High-risk actions that survive periodic retention pruning permanently.
+# Add future permanent actions here by exact action string.
+HIGH_RISK_AUDIT_ACTIONS: frozenset[str] = frozenset({"volume.delete"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,12 +75,17 @@ class AuditStore:
             await session.commit()
 
     async def prune(self, *, before: datetime) -> int:
-        """Delete every row created before ``before``. Returns how many went."""
+        """Delete non-high-risk audit rows created before ``before``. Returns how many went."""
         # The column holds naive UTC text on SQLite (see ``as_utc``), so the
         # cutoff is bound the same way rather than with its zone dropped silently.
-        cutoff = before.astimezone(timezone.utc).replace(tzinfo=None)
+        cutoff = to_naive_utc(before)
         async with self._db.session_factory() as session:
-            result = await session.execute(delete(AuditLog).where(AuditLog.created_at < cutoff))
+            result = await session.execute(
+                delete(AuditLog).where(
+                    AuditLog.created_at < cutoff,
+                    AuditLog.action.not_in(HIGH_RISK_AUDIT_ACTIONS),
+                )
+            )
             await session.commit()
         return int(result.rowcount or 0)
 

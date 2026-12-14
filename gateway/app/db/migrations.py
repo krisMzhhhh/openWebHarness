@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.db.models import Base
 
-LATEST_SCHEMA_VERSION = 4
+LATEST_SCHEMA_VERSION = 5
 
 
 class SchemaVersionError(RuntimeError):
@@ -218,11 +218,33 @@ def _migrate_v4(conn: Connection) -> None:
     Base.metadata.tables["users"].create(conn)
 
 
+def _migrate_v5(conn: Connection) -> None:
+    """Create ``volume_usage_cache`` for Layer 13a personal volume size caching."""
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS volume_usage_cache (
+                user_id VARCHAR(59) PRIMARY KEY NOT NULL,
+                volume_name VARCHAR(128) NOT NULL,
+                bytes_used INTEGER NULL,
+                file_count INTEGER NULL,
+                fs_total_bytes INTEGER NULL,
+                fs_free_bytes INTEGER NULL,
+                scan_ms INTEGER NULL,
+                error TEXT NULL,
+                scanned_at DATETIME NOT NULL
+            )
+            """
+        )
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[Connection], None]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
     (4, _migrate_v4),
+    (5, _migrate_v5),
 )
 
 

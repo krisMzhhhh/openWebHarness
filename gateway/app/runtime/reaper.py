@@ -36,8 +36,8 @@ from app.runtime.docker_probe import retrieve_exception
 from app.runtime.duration import (
     RunDurationStore,
     safe_reconcile_durations,
-    safe_record_stop,
 )
+from app.runtime.safe_sleep import SafeSleepOutcome, safe_sleep_container
 
 logger = logging.getLogger(__name__)
 
@@ -92,12 +92,14 @@ class Reaper:
         self._idle_after = timedelta(minutes=settings.idle_stop_minutes)
         self._remove_after = timedelta(hours=settings.stopped_remove_hours)
         self._retention = timedelta(days=settings.audit_retention_days)
+        self._duration_retention = timedelta(days=settings.container_runs_retention_days)
         # Shown by the ops view next to the live numbers.
         self._policy: dict[str, object] = {
             "interval_seconds": self._interval,
             "idle_stop_minutes": settings.idle_stop_minutes,
             "stopped_remove_hours": settings.stopped_remove_hours,
             "audit_retention_days": settings.audit_retention_days,
+            "container_runs_retention_days": settings.container_runs_retention_days,
         }
         self._task: asyncio.Task[None] | None = None
         self._last_sweep: SweepReport | None = None
@@ -146,12 +148,14 @@ class Reaper:
         try:
             await self._guarded(self.reconcile, "reconcile")
             await self.prune_audit()
+            await self.prune_durations()
             next_prune = self._tracker.now() + _AUDIT_PRUNE_EVERY
             while True:
                 await self._guarded(self.sweep, "sweep")
                 await asyncio.sleep(self._interval)
                 if self._tracker.now() >= next_prune:
                     await self.prune_audit()
+                    await self.prune_durations()
                     next_prune = self._tracker.now() + _AUDIT_PRUNE_EVERY
         except asyncio.CancelledError:
             pass  # shutdown: ``aclose`` cancelled this task
@@ -241,6 +245,19 @@ class Reaper:
             logger.info("reaper pruned %d audit row(s) past retention", count)
         return count
 
+    async def prune_durations(self) -> int:
+        """Delete closed ``container_runs`` rows older than ``CONTAINER_RUNS_RETENTION_DAYS``."""
+        if self._duration is None:
+            return 0
+        try:
+            count = await self._duration.prune(before=self._tracker.now() - self._duration_retention)
+        except Exception as exc:  # noqa: BLE001 — retention is housekeeping, never fatal
+            logger.warning("reaper could not prune container runs: %s", type(exc).__name__)
+            return 0
+        if count:
+            logger.info("reaper pruned %d closed container_runs row(s) past retention", count)
+        return count
+
     def status(self) -> dict[str, object]:
         """JSON-ready state for the ops view."""
         last = self._last_sweep
@@ -285,41 +302,30 @@ class Reaper:
             await self._tracker.adopt(user_id)
             report.adopted.append(user_id)
             return
-        if idle < self._idle_after or self._tracker.active_requests(user_id) > 0:
-            return
-        endpoint = await self._runtime.get_endpoint(user_id)
-        if endpoint is None:
-            return  # it stopped on its own between listing and now
-        idle = await self._tracker.idle_for(user_id)
-        if idle is None or idle < self._idle_after or self._tracker.active_requests(user_id) > 0:
-            return
-        verdict = await self._tracker.confirm_idle(user_id, endpoint)
-        if not verdict.idle:
+        result = await safe_sleep_container(
+            self._runtime,
+            self._tracker,
+            user_id,
+            reason="idle",
+            audit=self._audit,
+            duration=self._duration,
+            min_idle=self._idle_after,
+        )
+        if result.outcome is SafeSleepOutcome.STOPPED:
+            report.stopped.append(user_id)
+            self._stopped_total += 1
+            minutes = (result.idle_for or timedelta(0)) // timedelta(minutes=1)
+            logger.info("reaper put container to sleep user=%s idle_minutes=%d", user_id, minutes)
+        elif result.verdict is not None and not result.verdict.idle:
             report.skipped += 1
             # Busy is the feature working. Inconclusive means the gateway can
             # no longer read DSH's answer, which an operator should hear about.
             logger.log(
-                logging.WARNING if verdict is IdleVerdict.UNKNOWN else logging.INFO,
+                logging.WARNING if result.verdict is IdleVerdict.UNKNOWN else logging.INFO,
                 "reaper kept container user=%s: %s",
                 user_id,
-                _KEPT_BECAUSE[verdict],
+                _KEPT_BECAUSE[result.verdict],
             )
-            return
-        idle = await self._tracker.idle_for(user_id)
-        if idle is None or idle < self._idle_after or self._tracker.active_requests(user_id) > 0:
-            return
-        await self._runtime.stop(user_id)
-        await self._tracker.stopped(user_id)
-        await safe_record_stop(
-            self._duration, user_id, reason="idle", stopped_at=self._tracker.now()
-        )
-        report.stopped.append(user_id)
-        self._stopped_total += 1
-        minutes = idle // timedelta(minutes=1)
-        logger.info("reaper put container to sleep user=%s idle_minutes=%d", user_id, minutes)
-        await self._record(
-            action="container.stop", target=user_id, detail=f"reason=idle idle_minutes={minutes}"
-        )
 
     async def _remove_if_stale(self, container: ManagedContainer, report: SweepReport) -> None:
         user_id = container.user_id

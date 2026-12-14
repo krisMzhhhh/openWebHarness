@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import case, delete, func, select
 
-from app.db.database import Database, as_utc
+from app.db.database import Database, as_utc, to_naive_utc
 from app.db.models import LlmUsageEvent, TokenQuota
 
 logger = logging.getLogger(__name__)
@@ -147,12 +147,6 @@ class UsageQueryResult:
     items: list[UsageEventRow]
 
 
-def _to_naive_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt
-    return dt.astimezone(timezone.utc).replace(tzinfo=None)
-
-
 def _validate_limit(value: int | None, field: str) -> int | None:
     if value is None:
         return None
@@ -206,7 +200,7 @@ class LlmUsageStore:
     def _pending_day(self, record: UsageRecord) -> date | None:
         if record.source_type != "user" or record.total_tokens <= 0 or record.created_at is None:
             return None
-        return (_to_naive_utc(record.created_at) + self._utc_offset).date()
+        return (to_naive_utc(record.created_at) + self._utc_offset).date()
 
     def _add_pending(self, record: UsageRecord) -> None:
         day = self._pending_day(record)
@@ -226,7 +220,7 @@ class LlmUsageStore:
                 self._pending_by_user.pop(record.user_id, None)
 
     def _to_orm(self, record: UsageRecord) -> LlmUsageEvent:
-        created = _to_naive_utc(record.created_at) if record.created_at else _to_naive_utc(self._now_utc())
+        created = to_naive_utc(record.created_at) if record.created_at else to_naive_utc(self._now_utc())
         return LlmUsageEvent(
             user_id=record.user_id,
             role=record.role,
@@ -416,8 +410,8 @@ class LlmUsageStore:
     ) -> tuple[int, int]:
         """Return ``(daily_used_tokens, monthly_used_tokens)`` including pending unflushed tokens."""
         day_start, month_start = self.quota_window_starts(now)
-        day_start_naive = _to_naive_utc(day_start)
-        month_start_naive = _to_naive_utc(month_start)
+        day_start_naive = to_naive_utc(day_start)
+        month_start_naive = to_naive_utc(month_start)
         quota_day = (day_start_naive + self._utc_offset).date()
         quota_month = (month_start_naive + self._utc_offset).date()
         # Read the ledger and pending totals together so a committing batch
@@ -535,7 +529,7 @@ class LlmUsageStore:
             raise ValueError("scope_key must be 1..64 characters")
         daily = _validate_limit(daily_limit_tokens, "daily_limit_tokens")
         monthly = _validate_limit(monthly_limit_tokens, "monthly_limit_tokens")
-        now_naive = _to_naive_utc(self._now_utc())
+        now_naive = to_naive_utc(self._now_utc())
 
         async with self._db.session_factory() as session:
             existing = (
@@ -607,9 +601,9 @@ class LlmUsageStore:
         if source_type:
             conditions.append(LlmUsageEvent.source_type == source_type)
         if start is not None:
-            conditions.append(LlmUsageEvent.created_at >= _to_naive_utc(start))
+            conditions.append(LlmUsageEvent.created_at >= to_naive_utc(start))
         if end is not None:
-            conditions.append(LlmUsageEvent.created_at <= _to_naive_utc(end))
+            conditions.append(LlmUsageEvent.created_at <= to_naive_utc(end))
 
         sort_col = getattr(LlmUsageEvent, sort_by)
 

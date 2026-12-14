@@ -15,10 +15,11 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, delete, func, select
 
-from app.db.database import Database, as_utc
+from app.db.database import Database, as_utc, to_naive_utc
 from app.db.models import ContainerRun
 from app.runtime.base import ManagedContainer
 
@@ -29,16 +30,20 @@ _CONTAINER_NAME_MAX = 128
 _ROLE_MAX = 64
 
 
-def _to_naive_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
 def _to_aware_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _parse_sqlite_dt(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return as_utc(datetime.fromisoformat(value))
+    if isinstance(value, datetime):
+        return as_utc(value)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,23 +65,17 @@ class ReconcileDurationReport:
     closed: int = 0
 
 
-def _aggregate_rows(
-    user_id: str, rows: Sequence[ContainerRun], now_utc: datetime
+def _build_duration_stats(
+    user_id: str,
+    total_seconds_raw: float | None,
+    run_count: int,
+    current_started_raw: Any,
+    now_utc: datetime,
 ) -> UserDurationStats:
-    total_seconds = 0
-    current_started: datetime | None = None
-    for row in rows:
-        started = as_utc(row.started_at)
-        if started is None:
-            continue
-        if row.stopped_at is None:
-            ended = now_utc
-            if current_started is None or started > current_started:
-                current_started = started
-        else:
-            ended = as_utc(row.stopped_at) or started
-        total_seconds += max(0, int((ended - started).total_seconds()))
-
+    # Adding 1e-3s absorbs SQLite julianday() ~0.05ms IEEE-754 ULP drift without
+    # rounding true sub-second durations upward.
+    total_seconds = max(0, int((total_seconds_raw or 0.0) + 1e-3))
+    current_started = _parse_sqlite_dt(current_started_raw)
     current_seconds = (
         max(0, int((now_utc - current_started).total_seconds()))
         if current_started is not None
@@ -87,7 +86,26 @@ def _aggregate_rows(
         current_run_started_at=current_started,
         current_run_seconds=current_seconds,
         total_run_seconds=total_seconds,
-        run_count=len(rows),
+        run_count=int(run_count or 0),
+    )
+
+
+def _duration_summary_select(now_utc: datetime):
+    now_str = to_naive_utc(now_utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    end_expr = func.coalesce(ContainerRun.stopped_at, now_str)
+    row_seconds = func.max(
+        0.0,
+        (func.julianday(end_expr) - func.julianday(ContainerRun.started_at)) * 86400.0,
+    )
+    open_started = case(
+        (ContainerRun.stopped_at.is_(None), ContainerRun.started_at),
+        else_=None,
+    )
+    return select(
+        ContainerRun.user_id,
+        func.coalesce(func.sum(row_seconds), 0.0),
+        func.count(ContainerRun.id),
+        func.max(open_started),
     )
 
 
@@ -121,7 +139,7 @@ class RunDurationStore:
         already exists (unless ``force_new=True``). Returns ``True`` if a new row
         was inserted.
         """
-        ts = _to_naive_utc(self._now_utc(started_at))
+        ts = to_naive_utc(self._now_utc(started_at))
         clipped_name = container_name[:_CONTAINER_NAME_MAX]
         clipped_role = role[:_ROLE_MAX] if role is not None else None
         async with self._db.session_factory() as session:
@@ -141,9 +159,9 @@ class RunDurationStore:
             ):
                 # The newest row is the one kept; an older duplicate (two
                 # writers raced) ends where that begins instead of beside it.
-                kept_from = _to_naive_utc(as_utc(open_rows[0].started_at) or _to_aware_utc(ts))
+                kept_from = to_naive_utc(as_utc(open_rows[0].started_at) or _to_aware_utc(ts))
                 for dup in open_rows[1:]:
-                    dup_start = _to_naive_utc(as_utc(dup.started_at) or _to_aware_utc(ts))
+                    dup_start = to_naive_utc(as_utc(dup.started_at) or _to_aware_utc(ts))
                     dup.stopped_at = max(dup_start, kept_from)
                     dup.stop_reason = "reconcile"
                 if len(open_rows) > 1:
@@ -151,7 +169,7 @@ class RunDurationStore:
                 return False
 
             for row in open_rows:
-                row_start = _to_naive_utc(as_utc(row.started_at) or _to_aware_utc(ts))
+                row_start = to_naive_utc(as_utc(row.started_at) or _to_aware_utc(ts))
                 row.stopped_at = max(ts, row_start)
                 row.stop_reason = "reconcile"
 
@@ -174,7 +192,7 @@ class RunDurationStore:
         stopped_at: datetime | None = None,
     ) -> int:
         """Close every open run interval for ``user_id``. Returns rows closed."""
-        ts = _to_naive_utc(self._now_utc(stopped_at))
+        ts = to_naive_utc(self._now_utc(stopped_at))
         clipped_reason = reason[:_REASON_MAX]
         async with self._db.session_factory() as session:
             open_rows = (
@@ -187,7 +205,7 @@ class RunDurationStore:
             if not open_rows:
                 return 0
             for row in open_rows:
-                row_start = _to_naive_utc(as_utc(row.started_at) or _to_aware_utc(ts))
+                row_start = to_naive_utc(as_utc(row.started_at) or _to_aware_utc(ts))
                 row.stopped_at = max(ts, row_start)
                 row.stop_reason = clipped_reason
             await session.commit()
@@ -201,7 +219,7 @@ class RunDurationStore:
     ) -> ReconcileDurationReport:
         """Align open ``container_runs`` intervals with the engine's live container list."""
         now_aware = self._now_utc(now)
-        ts = _to_naive_utc(now_aware)
+        ts = to_naive_utc(now_aware)
         running_by_user = {c.user_id: c for c in containers if c.running}
         all_by_user = {c.user_id: c for c in containers}
         # A paused container is still alive: its interval stays open, so that
@@ -226,28 +244,28 @@ class RunDurationStore:
                 if uid not in alive:
                     container = all_by_user.get(uid)
                     cand_stop = (
-                        _to_naive_utc(_to_aware_utc(container.finished_at))
+                        to_naive_utc(_to_aware_utc(container.finished_at))
                         if container is not None and container.finished_at is not None
                         else ts
                     )
                     for row in rows:
-                        row_start = _to_naive_utc(as_utc(row.started_at) or now_aware)
+                        row_start = to_naive_utc(as_utc(row.started_at) or now_aware)
                         row.stopped_at = max(cand_stop, row_start)
                         row.stop_reason = "reconcile"
                         closed += 1
                 else:
                     # A launch and a pass can race and each open one row. The
                     # newest is kept; an older one ends where that begins.
-                    kept_from = _to_naive_utc(as_utc(rows[0].started_at) or now_aware)
+                    kept_from = to_naive_utc(as_utc(rows[0].started_at) or now_aware)
                     for dup in rows[1:]:
-                        dup_start = _to_naive_utc(as_utc(dup.started_at) or now_aware)
+                        dup_start = to_naive_utc(as_utc(dup.started_at) or now_aware)
                         dup.stopped_at = max(dup_start, kept_from)
                         dup.stop_reason = "reconcile"
                         closed += 1
 
             for uid, container in running_by_user.items():
                 if uid not in grouped:
-                    start_dt = _to_naive_utc(
+                    start_dt = to_naive_utc(
                         _to_aware_utc(container.started_at or container.created_at or now_aware)
                     )
                     session.add(
@@ -269,27 +287,47 @@ class RunDurationStore:
         self, user_id: str, *, now: datetime | None = None
     ) -> UserDurationStats:
         now_utc = self._now_utc(now)
+        stmt = (
+            _duration_summary_select(now_utc)
+            .where(ContainerRun.user_id == user_id)
+            .group_by(ContainerRun.user_id)
+        )
         async with self._db.session_factory() as session:
-            rows = (
-                await session.scalars(
-                    select(ContainerRun).where(ContainerRun.user_id == user_id)
-                )
-            ).all()
-        return _aggregate_rows(user_id, rows, now_utc)
+            row = (await session.execute(stmt)).first()
+        if row is None:
+            return UserDurationStats(
+                user_id=user_id,
+                current_run_started_at=None,
+                current_run_seconds=None,
+                total_run_seconds=0,
+                run_count=0,
+            )
+        return _build_duration_stats(row[0], row[1], row[2], row[3], now_utc)
 
     async def summary_all(
         self, *, now: datetime | None = None
     ) -> dict[str, UserDurationStats]:
         now_utc = self._now_utc(now)
+        stmt = _duration_summary_select(now_utc).group_by(ContainerRun.user_id)
         async with self._db.session_factory() as session:
-            rows = (await session.scalars(select(ContainerRun))).all()
-        grouped: dict[str, list[ContainerRun]] = defaultdict(list)
-        for row in rows:
-            grouped[row.user_id].append(row)
+            rows = (await session.execute(stmt)).all()
         return {
-            uid: _aggregate_rows(uid, user_rows, now_utc)
-            for uid, user_rows in grouped.items()
+            row[0]: _build_duration_stats(row[0], row[1], row[2], row[3], now_utc)
+            for row in rows
         }
+
+    async def prune(self, *, before: datetime) -> int:
+        """Delete closed ``container_runs`` rows whose ``stopped_at`` is before ``before``."""
+        cutoff = to_naive_utc(before)
+        async with self._db.session_factory() as session:
+            result = await session.execute(
+                delete(ContainerRun).where(
+                    ContainerRun.stopped_at.is_not(None),
+                    ContainerRun.stopped_at < cutoff,
+                )
+            )
+            await session.commit()
+        return int(result.rowcount or 0)
 
 
 async def safe_record_start(

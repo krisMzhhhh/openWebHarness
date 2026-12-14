@@ -38,7 +38,8 @@ from app.auth.llm_tokens import derive_llm_token
 from app.auth.tokens import derive_container_token
 from app.config import Settings
 from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
-from app.runtime.activity import ActivityTracker, IdleVerdict
+from app.runtime.activity import ActivityTracker
+from app.runtime.safe_sleep import SafeSleepOutcome, check_safe_to_sleep
 from app.runtime.base import (
     CONTAINER_PORT,
     CREATED_AT_LABEL,
@@ -758,25 +759,21 @@ class DockerBackend(RuntimeBackend):
             ):
                 continue
 
-            before = await tracker.last_active(uid)
-            endpoint = await self.get_endpoint(uid)
-            if endpoint is None:
-                saw_disappeared = True
-                running_count -= 1
+            check = await check_safe_to_sleep(self, tracker, uid)
+            if not check.safe:
+                if check.outcome is SafeSleepOutcome.NOT_RUNNING:
+                    saw_disappeared = True
+                    running_count -= 1
+                elif check.outcome in (SafeSleepOutcome.BUSY, SafeSleepOutcome.UNKNOWN):
+                    logger.log(
+                        logging.WARNING if check.outcome is SafeSleepOutcome.UNKNOWN else logging.INFO,
+                        "lru skipped container user=%s: %s",
+                        uid,
+                        check.outcome.value,
+                    )
                 continue
 
-            verdict = await tracker.confirm_idle(uid, endpoint)
-            if not verdict.idle:
-                logger.log(
-                    logging.WARNING if verdict is IdleVerdict.UNKNOWN else logging.INFO,
-                    "lru skipped container user=%s: %s",
-                    uid,
-                    verdict.value,
-                )
-                continue
-
-            if await tracker.last_active(uid) != before or tracker.active_requests(uid) > 0:
-                continue
+            before = check.last_active_before
 
             # Deadlock-free non-blocking per-user lock acquisition: no awaits
             # sit between the lock check and ``lock.acquire()``.

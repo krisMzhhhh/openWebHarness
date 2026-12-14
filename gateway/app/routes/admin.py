@@ -36,7 +36,8 @@ from app.routes.pages import render
 from app.routes.portal import render_error
 from app.runtime.activity import ActivityTracker, verdict_name
 from app.runtime.base import BackendError, RuntimeBackend, is_user_id
-from app.runtime.duration import RunDurationStore, UserDurationStats, safe_record_stop
+from app.runtime.duration import RunDurationStore, UserDurationStats
+from app.runtime.safe_sleep import SafeSleepOutcome, safe_sleep_container
 
 logger = logging.getLogger(__name__)
 
@@ -443,30 +444,24 @@ async def _sleep_after_role_change(app: FastAPI, user_id: str, actor: str) -> st
     if runtime is None or tracker is None:
         return "none"
     try:
-        endpoint = await runtime.get_ready_endpoint(user_id)
-        if endpoint is None:
-            return "none"
-        if not (await tracker.confirm_idle(user_id, endpoint)).idle:
-            return "kept"
-        await runtime.stop(user_id)
+        result = await safe_sleep_container(
+            runtime,
+            tracker,
+            user_id,
+            reason="role_changed",
+            actor=actor,
+            audit=audit_store(app),
+            duration=getattr(app.state, "duration", None),
+            handshake=getattr(app.state, "handshake", None),
+        )
     except BackendError as exc:
         logger.warning("role change could not sleep container user=%s: %s", user_id, exc)
         return "kept"
-    await tracker.stopped(user_id)
-    await safe_record_stop(
-        getattr(app.state, "duration", None),
-        user_id,
-        reason="role_changed",
-        stopped_at=tracker.now(),
-    )
-    await record_audit(
-        audit_store(app),
-        actor=actor,
-        action="container.stop",
-        target=user_id,
-        detail="reason=role_changed",
-    )
-    return "stopped"
+    if result.outcome is SafeSleepOutcome.STOPPED:
+        return "stopped"
+    if result.outcome is SafeSleepOutcome.NOT_RUNNING:
+        return "none"
+    return "kept"
 
 
 @router.get("/api/admin/roles")

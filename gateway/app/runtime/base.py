@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.presets.schemas import ContainerLaunchSpec
+from app.redaction import redact_secrets
 
 MANAGED_BY = "openharness"
 MANAGED_BY_LABEL = "managed-by"
@@ -30,6 +31,9 @@ PRESET_HASH_LABEL = "openharness.preset_hash"
 SHELL_ID_LABEL = "openharness.shell-id"
 CONTAINER_PORT = 3080  # [上游锁定值] DSH Web listens here and rejects 0.0.0.0.
 LOG_TAIL_LINES = 2000  # [上游默认配置] launch-token scan window.
+DEFAULT_ADMIN_LOG_LINES = 200
+MAX_ADMIN_LOG_LINES = 1000
+MAX_ADMIN_LOG_BYTES = 128 * 1024
 MAX_IN_FLIGHT_PER_USER = 32  # [上游默认上限]
 _USER_ID = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 
@@ -307,6 +311,32 @@ class RuntimeBackend(ABC):
         The text contains the launch token: callers pass it to
         ``token_extractor`` and must not log it.
         """
+
+    async def read_redacted_tail_logs(
+        self,
+        user_id: str,
+        lines: int = DEFAULT_ADMIN_LOG_LINES,
+        *,
+        max_bytes: int = MAX_ADMIN_LOG_BYTES,
+    ) -> tuple[str, bool]:
+        """Read tail logs, scrub secrets, and enforce a UTF-8 byte cap.
+
+        Returns ``(clean_text, truncated)``. Routes call this instead of
+        ``read_tail_logs`` so raw launch tokens and cookies never reach them.
+        """
+        bounded_lines = max(1, min(lines, MAX_ADMIN_LOG_LINES, LOG_TAIL_LINES))
+        raw = await self.read_tail_logs(user_id, lines=bounded_lines)
+        cleaned = redact_secrets(raw)
+        encoded = cleaned.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return cleaned, False
+        tail_bytes = encoded[-max_bytes:]
+        # Avoid breaking a multi-byte UTF-8 sequence at the cut boundary and
+        # drop any partial leading line so output starts at a clean line boundary.
+        decoded = tail_bytes.decode("utf-8", errors="ignore")
+        if "\n" in decoded:
+            decoded = decoded.split("\n", 1)[1]
+        return decoded, True
 
     @abstractmethod
     async def stop(self, user_id: str) -> None:

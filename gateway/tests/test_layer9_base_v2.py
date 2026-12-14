@@ -407,6 +407,7 @@ async def test_fresh_database_migrates_to_the_latest_version_with_all_tables_and
                 "roles",
                 "token_quotas",
                 "users",
+                "volume_usage_cache",
             ]
             indexes = (
                 await session.execute(
@@ -533,7 +534,11 @@ async def test_a_failed_migration_step_is_rolled_back_whole(
         assert "container_runs" not in tables
 
         # The next start picks up at the failed step, not from the top.
-        monkeypatch.setattr(migrations, "_MIGRATIONS", (v1, (2, whole_of_v2), v3, (4, migrations._migrate_v4)))
+        monkeypatch.setattr(
+            migrations,
+            "_MIGRATIONS",
+            (v1, (2, whole_of_v2), v3, (4, migrations._migrate_v4), (5, migrations._migrate_v5)),
+        )
         assert await db.migrate() == LATEST_SCHEMA_VERSION
         assert steps_run == [2, 2]
     finally:

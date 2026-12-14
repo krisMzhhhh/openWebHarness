@@ -61,6 +61,13 @@ def as_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(timezone.utc)
 
 
+def to_naive_utc(value: datetime) -> datetime:
+    """Normalize a datetime to naive UTC wall-clock for SQLite storage/queries."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def create_database(database_url: str, *, echo: bool = False) -> Database:
     """Build engine + sessionmaker; attach WAL pragmas for SQLite URLs."""
     connect_args: dict = {}
