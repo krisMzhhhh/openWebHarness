@@ -24,7 +24,7 @@
   </header>
 
   <nav class="tabs">
-    <a class="tab" id="tab-containers" href="#containers">容器</a>
+    <a class="tab" id="tab-containers" href="#containers">容器与运维</a>
     <a class="tab" id="tab-tokens" href="#tokens">Token</a>
     <a class="tab" id="tab-accounts" href="#accounts">账号</a>
     <a class="tab" id="tab-presets" href="#presets">预设</a>
@@ -32,6 +32,7 @@
   </nav>
 
   <main class="page">
+    <p class="banner banner-warn" id="disk-alert" hidden></p>
     <div class="toolbar">
       <p class="muted" id="meta"></p>
       <div class="actions">
@@ -67,22 +68,51 @@
       </div>
       <section class="panel">
         <div class="section-head">
-          <h2>容器</h2>
-          <span class="muted">只读视图：这里不提供休眠或重启</span>
+          <h2>容器与受控运维</h2>
+          <div class="actions">
+            <select class="select" id="c-role-select" aria-label="选择角色"></select>
+            <button class="btn" id="c-role-sleep" type="button">休眠该角色空闲容器</button>
+          </div>
         </div>
+        <p class="notice" id="c-ops-notice" hidden></p>
+        <p class="banner banner-bad" id="c-ops-error" hidden></p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>用户</th><th>角色</th><th>状态</th><th title="本次连续运行的时长">本次运行</th>
-                <th title="历史累计运行时长">累计运行</th>
+                <th id="c-total-run-th" title="近 90 天累计运行时长">累计运行</th>
                 <th>最近活跃</th><th>空闲</th>
                 <th title="正在处理的请求数；括号里是保持中的网页长连接数，例如对话通道">并发/长连接</th>
                 <th title="回收器最近一次向 DSH 探测的结果">探测</th><th title="该用户的本地伴侣是否在线">伴侣</th>
-                <th title="当前生效的预设版本">预设版本</th><th>创建时间</th><th>停机时间</th>
+                <th title="当前生效的预设版本">预设版本</th><th>创建时间</th><th>停机时间</th><th>操作</th>
               </tr>
             </thead>
             <tbody id="containers"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel" id="storage-panel">
+        <div class="section-head">
+          <h2>磁盘与个人卷</h2>
+          <div class="actions">
+            <span class="muted" id="s-scan-note"></span>
+            <button class="btn" id="s-scan" type="button">扫描卷体积</button>
+          </div>
+        </div>
+        <div class="storage-grid">
+          <dl class="facts" id="s-host-disk"></dl>
+          <p class="muted" id="s-vol-fs-ref"></p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>用户</th><th>账号 ID</th><th>卷名</th><th>容器状态</th>
+                <th class="num">已用空间</th><th class="num">文件数</th><th>最近扫描</th><th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="s-volumes"></tbody>
           </table>
         </div>
       </section>
@@ -254,7 +284,10 @@
         </div>
         <span class="muted">运行中的容器不受打断；已休眠或重建的容器下次启动自动生效</span>
       </div>
-      <p class="notice" id="p-notice" hidden></p>
+      <div class="notice preset-notice-bar" id="p-notice" hidden>
+        <span id="p-notice-text"></span>
+        <button class="btn btn-small" id="p-notice-sleep" type="button" hidden>休眠当前角色空闲容器</button>
+      </div>
       <p class="error" id="p-error" hidden></p>
       <section class="panel" id="p-readonly-panel">
         <div class="section-head">
@@ -489,6 +522,46 @@
         <button class="btn btn-primary" type="button" id="mp-apply">应用到模型列表</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="log-dialog" class="log-dialog" aria-labelledby="log-title">
+    <div class="dialog-body">
+      <div class="section-head">
+        <h2 id="log-title">容器尾部日志（已脱敏）</h2>
+        <div class="actions">
+          <select class="select" id="log-lines" aria-label="日志行数">
+            <option value="100">100 行</option>
+            <option value="200" selected>200 行</option>
+            <option value="500">500 行</option>
+            <option value="1000">1000 行</option>
+          </select>
+          <button class="btn btn-small" type="button" id="log-refresh">刷新</button>
+          <button class="btn btn-small" type="button" id="log-close">关闭</button>
+        </div>
+      </div>
+      <p class="muted" id="log-meta"></p>
+      <p class="error" id="log-error" hidden></p>
+      <pre class="log-view" id="log-content"></pre>
+    </div>
+  </dialog>
+
+  <dialog id="delete-volume-dialog" aria-labelledby="dv-title">
+    <form class="dialog-body" id="dv-form">
+      <h2 id="dv-title">高危操作：清理个人卷</h2>
+      <p class="banner banner-bad">此操作将永久删除员工工作区、对话历史与已装个人插件且不可恢复。</p>
+      <dl class="facts" id="dv-facts"></dl>
+      <label class="field">请输入目标账号 ID 确认（<span id="dv-expected-id"></span>）
+        <input class="input" name="confirm_user_id" required autocomplete="off">
+      </label>
+      <label class="field">清理事由（必填，写入永久审计）
+        <input class="input" name="reason" maxlength="200" required placeholder="如：员工离职清理 / 个人卷损坏重建" autocomplete="off">
+      </label>
+      <p class="error" id="dv-error" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="dv-cancel">取消</button>
+        <button class="btn btn-danger" type="submit">确认永久清理个人卷</button>
+      </div>
+    </form>
   </dialog>
 
   <script type="module" src="/static/admin.js"></script>

@@ -6,6 +6,7 @@ import {
   el,
   emptyRow,
   fill,
+  fmtBytes,
   fmtCompact,
   fmtDuration,
   fmtInt,
@@ -130,7 +131,7 @@ function subjectOf(value) {
   return user ? { text: displayTitle(user), title: value } : { text: value || "—", title: undefined };
 }
 
-// --- containers (read-only) ----------------------------------------------------
+// --- containers & controlled ops --------------------------------------------------
 
 const STATE = {
   running: ["运行中", "badge-ok"],
@@ -142,13 +143,174 @@ const STATE = {
   removing: ["移除中", "badge-warn"],
 };
 const PROBE = { idle: "无运行任务", busy: "任务运行中", unknown: "无法确认" };
+const CONTAINER_STATE_LABEL = {
+  running: "运行中",
+  stopped: "已停机（有容器壳）",
+  other: "存在容器壳",
+  none: "无容器壳",
+};
+
+const diskAlertEl = $("disk-alert");
+const opsNoticeEl = $("c-ops-notice");
+const opsErrorEl = $("c-ops-error");
+const roleBatchSelect = $("c-role-select");
+const roleBatchBtn = $("c-role-sleep");
+
+function clearOpsBanners() {
+  opsNoticeEl.hidden = true;
+  opsErrorEl.hidden = true;
+}
+
+function showOpsNotice(text) {
+  opsErrorEl.hidden = true;
+  opsNoticeEl.textContent = text;
+  opsNoticeEl.hidden = false;
+}
+
+function showOpsError(err) {
+  opsNoticeEl.hidden = true;
+  opsErrorEl.textContent = `操作未执行：${err && err.message ? err.message : String(err)}`;
+  opsErrorEl.hidden = false;
+}
+
+function renderDiskAlert(disk) {
+  if (!disk || disk.level === "ok") {
+    diskAlertEl.hidden = true;
+    return;
+  }
+  diskAlertEl.className = disk.level === "crit" ? "banner banner-bad" : "banner banner-warn";
+  const label = disk.level === "crit" ? "严重告警" : "空间预警";
+  diskAlertEl.textContent =
+    `控制面宿主机磁盘 ${label}：已用 ${disk.used_percent}%（剩余 ${fmtBytes(disk.free_bytes)} / 总量 ${fmtBytes(disk.total_bytes)}），请及时清理或扩容。`;
+  diskAlertEl.hidden = false;
+}
+
+function renderStoragePanel(storage) {
+  const hostEl = $("s-host-disk");
+  const refEl = $("s-vol-fs-ref");
+  const scanBtn = $("s-scan");
+  const scanNote = $("s-scan-note");
+  const tbody = $("s-volumes");
+  if (!storage) {
+    hostEl.replaceChildren();
+    refEl.textContent = "";
+    tbody.replaceChildren(emptyRow("存储信息暂不可用"));
+    return;
+  }
+  const hd = storage.host_disk;
+  const levelLabel = hd.level === "crit" ? "严重告警" : hd.level === "warn" ? "高水位预警" : "正常";
+  const levelClass = hd.level === "crit" ? "badge badge-bad" : hd.level === "warn" ? "badge badge-warn" : "badge badge-ok";
+  hostEl.replaceChildren(
+    el("dt", { text: "控制面目录（唯一告警源）" }),
+    el("dd", { text: hd.path }),
+    el("dt", { text: "磁盘占用" }),
+    el(
+      "dd",
+      null,
+      `${fmtBytes(hd.used_bytes)} / ${fmtBytes(hd.total_bytes)}（剩余 ${fmtBytes(hd.free_bytes)} · ${hd.used_percent}%） `,
+      el("span", { class: levelClass, text: levelLabel })
+    )
+  );
+
+  const fsSample = (storage.volumes || []).find((v) => v.fs_total_bytes !== null && v.fs_free_bytes !== null);
+  refEl.textContent = fsSample
+    ? `卷所在文件系统参考读数：总 ${fmtBytes(fsSample.fs_total_bytes)}，剩余 ${fmtBytes(fsSample.fs_free_bytes)}（Docker Desktop 上为虚拟盘容量，仅作参考，不参与告警判定）`
+    : "卷所在文件系统参考读数：待扫描后显示（仅作参考，不参与告警判定）";
+
+  const sc = storage.scanner;
+  if (!sc) {
+    scanBtn.disabled = true;
+    scanNote.textContent = "扫描器未启用";
+  } else if (sc.scanning) {
+    scanBtn.disabled = true;
+    scanNote.textContent = "正在后台扫描个人卷…稍后点击右上角刷新";
+  } else if (sc.cooldown_remaining_seconds > 0) {
+    scanBtn.disabled = false;
+    scanNote.textContent = sc.last_scan_at
+      ? `上次扫描：${fmtShort(sc.last_scan_at)}（冷却剩余 ${sc.cooldown_remaining_seconds} 秒）`
+      : `冷却剩余 ${sc.cooldown_remaining_seconds} 秒`;
+  } else {
+    scanBtn.disabled = false;
+    scanNote.textContent = sc.last_scan_at ? `上次扫描：${fmtShort(sc.last_scan_at)}` : "尚未扫描";
+  }
+
+  const vols = storage.volumes || [];
+  tbody.replaceChildren(
+    ...vols.map((v) => {
+      const delBtn = el("button", {
+        class: "btn btn-small btn-danger",
+        type: "button",
+        text: "清理个人卷",
+        disabled: !v.can_delete,
+        title: v.can_delete ? "永久删除该个人卷（不可恢复）" : "请先停机并删除容器壳后再清理",
+        onclick: () => openDeleteVolumeDialog(v),
+      });
+      const sizeText = v.error
+        ? `扫描失败（${v.error}）`
+        : v.bytes_used === null
+          ? "待扫描"
+          : fmtBytes(v.bytes_used);
+      const sizeCell = el("td", { class: "num" });
+      sizeCell.append(document.createTextNode(sizeText));
+      if (v.high_usage) {
+        sizeCell.append(document.createTextNode(" "), el("span", { class: "badge badge-warn", text: "偏大" }));
+      }
+      return el(
+        "tr",
+        null,
+        el("td", { text: nameOf(v.user_id), title: v.user_id }),
+        el("td", { text: v.user_id }),
+        el("td", { text: v.volume_name }),
+        el("td", { text: CONTAINER_STATE_LABEL[v.container_state] || v.container_state }),
+        sizeCell,
+        el("td", { class: "num", text: v.file_count === null ? "—" : fmtInt(v.file_count) }),
+        el("td", { text: v.scanned_at ? fmtShort(v.scanned_at) : "—", title: v.scanned_at ? fmtTime(v.scanned_at) : undefined }),
+        el("td", null, delBtn)
+      );
+    })
+  );
+  if (!vols.length) tbody.append(emptyRow("还没有个人卷"));
+}
+
+async function runContainerAction(url, body, okMessage) {
+  clearOpsBanners();
+  try {
+    const res = await sendJson(url, "POST", body);
+    if (res === null) return;
+    showOpsNotice(okMessage);
+    await refresh();
+  } catch (err) {
+    showOpsError(err);
+  }
+}
 
 async function loadContainers() {
-  const [data] = await Promise.all([getJson("/api/admin/overview"), ensureAccounts()]);
+  clearOpsBanners();
+  const [data, storage] = await Promise.all([
+    getJson("/api/admin/overview"),
+    getJson("/api/admin/storage").catch(() => null),
+    ensureAccounts(),
+    ensureRoles(),
+  ]);
   if (data === null) return;
+  renderDiskAlert(data.disk_alert);
+
+  const retentionDays = data.container_runs_retention_days || 90;
+  $("c-total-run-th").title = `近 ${retentionDays} 天累计运行时长`;
   $("c-running").textContent = `${data.totals.running} / ${data.capacity}`;
   $("c-stopped").textContent = String(data.totals.stopped);
   $("c-evictions").textContent = fmtInt(data.lru_evictions_total);
+
+  const roleSet = new Set(roles.map((r) => r.name));
+  for (const item of data.containers) {
+    if (item.role) roleSet.add(item.role);
+  }
+  const prevRole = roleBatchSelect.value;
+  roleBatchSelect.replaceChildren(
+    ...[...roleSet].sort().map((r) => el("option", { value: r, text: r }))
+  );
+  if (prevRole && roleSet.has(prevRole)) roleBatchSelect.value = prevRole;
+  roleBatchBtn.disabled = !roleBatchSelect.value;
 
   const reaper = data.reaper;
   const activity = reaper && reaper.activity;
@@ -184,15 +346,93 @@ async function loadContainers() {
         item.open_streams > 0
           ? `${item.active_requests ?? 0}（长连接 ${item.open_streams}）`
           : String(item.active_requests ?? item.in_flight);
+      const display = nameOf(item.user_id);
+      const ops = el("div", { class: "ops-btns" });
+      if (item.state === "running") {
+        ops.append(
+          el("button", {
+            class: "btn btn-small",
+            type: "button",
+            text: "安全休眠",
+            onclick: () =>
+              runContainerAction(
+                `/api/admin/containers/${encodeURIComponent(item.user_id)}/sleep`,
+                undefined,
+                `已安全休眠 ${display} 的容器。`
+              ),
+          }),
+          el("button", {
+            class: "btn btn-small",
+            type: "button",
+            text: "安全重启",
+            onclick: () =>
+              runContainerAction(
+                `/api/admin/containers/${encodeURIComponent(item.user_id)}/restart`,
+                undefined,
+                `已安全重启 ${display} 的容器并应用最新预设。`
+              ),
+          }),
+          el("button", {
+            class: "btn btn-small btn-danger",
+            type: "button",
+            text: "强停",
+            onclick: () => {
+              if (
+                !window.confirm(
+                  `确定强制停止 ${display}（${item.user_id}）的容器？正在运行的对话会被立即中断，个人卷会保留。`
+                )
+              ) {
+                return;
+              }
+              runContainerAction(
+                `/api/admin/containers/${encodeURIComponent(item.user_id)}/force-stop`,
+                { confirm: true, reason: "admin_console_force_stop" },
+                `已强制停止 ${display} 的容器。`
+              );
+            },
+          })
+        );
+      } else {
+        ops.append(
+          el("button", {
+            class: "btn btn-small btn-danger",
+            type: "button",
+            text: "删壳",
+            onclick: () => {
+              if (
+                !window.confirm(
+                  `确定删除 ${display}（${item.user_id}）的已停止容器壳？个人卷数据完整保留，下次访问或清理卷前需要此操作。`
+                )
+              ) {
+                return;
+              }
+              runContainerAction(
+                `/api/admin/containers/${encodeURIComponent(item.user_id)}/remove-shell`,
+                { confirm: true },
+                `已删除 ${display} 的容器壳（个人卷已保留）。`
+              );
+            },
+          })
+        );
+      }
+      ops.append(
+        el("button", {
+          class: "btn btn-small",
+          type: "button",
+          text: "日志",
+          onclick: () => openLogDialog(item.user_id),
+        })
+      );
+
       return el(
         "tr",
         null,
-        el("td", { text: nameOf(item.user_id), title: item.user_id }),
+        el("td", { text: display, title: item.user_id }),
         el("td", { text: item.role || "—" }),
         el("td", null, el("span", { class: "badge " + tone, text: label })),
         el("td", { text: fmtDuration(item.current_run_seconds) }),
         el("td", { text: fmtDuration(item.total_run_seconds) }),
-        // Thirteen columns: times are short here, with the full timestamp on hover.
+        // Wide table: timestamps stay short, full precision on hover.
         el("td", { text: fmtShort(item.last_active), title: fmtTime(item.last_active) }),
         el("td", { text: fmtDuration(item.idle_seconds) }),
         el("td", { text: inFlight }),
@@ -214,12 +454,154 @@ async function loadContainers() {
         ),
         el("td", { text: item.preset_hash ? item.preset_hash.slice(0, 12) : "—", title: item.preset_hash || undefined }),
         el("td", { text: fmtShort(item.created_at), title: fmtTime(item.created_at) }),
-        el("td", { text: fmtShort(item.finished_at), title: fmtTime(item.finished_at) })
+        el("td", { text: fmtShort(item.finished_at), title: fmtTime(item.finished_at) }),
+        el("td", null, ops)
       );
     })
   );
   if (!data.containers.length) body.append(emptyRow("还没有容器"));
+  renderStoragePanel(storage);
 }
+
+roleBatchBtn.addEventListener("click", async () => {
+  const role = roleBatchSelect.value;
+  if (!role) return;
+  if (!window.confirm(`确定安全休眠角色「${role}」的所有空闲容器？运行中的任务不会被中断。`)) {
+    return;
+  }
+  clearOpsBanners();
+  roleBatchBtn.disabled = true;
+  try {
+    const res = await sendJson(`/api/admin/roles/${encodeURIComponent(role)}/sleep-idle`, "POST");
+    if (res === null) return;
+    showOpsNotice(
+      `角色「${role}」已休眠 ${(res.stopped || []).length} 个空闲容器，跳过 ${(res.skipped || []).length} 个，失败 ${(res.failed || []).length} 个。`
+    );
+    await refresh();
+  } catch (err) {
+    showOpsError(err);
+  } finally {
+    roleBatchBtn.disabled = false;
+  }
+});
+
+$("s-scan").addEventListener("click", async () => {
+  clearOpsBanners();
+  try {
+    const res = await sendJson("/api/admin/storage/scan", "POST");
+    if (res === null) return;
+    showOpsNotice("已启动后台个人卷体积扫描，请稍后点击右上角「刷新」查看最新排行。");
+    await refresh();
+  } catch (err) {
+    showOpsError(err);
+  }
+});
+
+// --- redacted container logs modal ------------------------------------------------
+
+const logDialog = $("log-dialog");
+let activeLogUserId = "";
+
+async function fetchLogs() {
+  if (!activeLogUserId) return;
+  const lines = Number($("log-lines").value) || 200;
+  $("log-error").hidden = true;
+  $("log-meta").textContent = "读取中…";
+  try {
+    const data = await getJson(
+      `/api/admin/containers/${encodeURIComponent(activeLogUserId)}/logs${qs({ lines })}`
+    );
+    if (data === null) return;
+    $("log-content").textContent = data.logs || "（暂无日志输出）";
+    $("log-meta").textContent = data.truncated
+      ? `显示末尾（因体积限制已截断，最多 ${data.lines} 行 · 令牌与 Cookie 已脱敏）`
+      : `最近 ${data.lines} 行（令牌与 Cookie 已脱敏）`;
+  } catch (err) {
+    showError($("log-error"), err);
+    $("log-meta").textContent = "";
+  }
+}
+
+function openLogDialog(userId) {
+  activeLogUserId = userId;
+  $("log-title").textContent = `容器尾部日志（已脱敏） · ${nameOf(userId)}`;
+  $("log-content").textContent = "";
+  logDialog.showModal();
+  fetchLogs();
+}
+
+$("log-lines").addEventListener("change", () => fetchLogs());
+$("log-refresh").addEventListener("click", () => fetchLogs());
+$("log-close").addEventListener("click", () => logDialog.close());
+
+// --- high-risk personal volume cleanup modal --------------------------------------
+
+const deleteVolumeDialog = $("delete-volume-dialog");
+const deleteVolumeForm = $("dv-form");
+let pendingDeleteVolume = null;
+
+function openDeleteVolumeDialog(vol) {
+  pendingDeleteVolume = vol;
+  const user = accounts && accounts.find((item) => item.user_id === vol.user_id);
+  let accountBadge;
+  if (!user) {
+    accountBadge = el("span", { class: "badge", text: "无本地账号" });
+  } else if (user.is_disabled) {
+    accountBadge = el("span", { class: "badge", text: "已停用" });
+  } else {
+    accountBadge = el("span", { class: "badge badge-warn", text: "启用中（注意：仍在职账号）" });
+  }
+  $("dv-facts").replaceChildren(
+    el("dt", { text: "目标用户" }),
+    el("dd", { text: nameOf(vol.user_id) }),
+    el("dt", { text: "账号 ID" }),
+    el("dd", { text: vol.user_id }),
+    el("dt", { text: "账号状态" }),
+    el("dd", null, accountBadge),
+    el("dt", { text: "卷名" }),
+    el("dd", { text: vol.volume_name }),
+    el("dt", { text: "最近扫描体积" }),
+    el("dd", { text: vol.bytes_used === null ? "待扫描" : fmtBytes(vol.bytes_used) })
+  );
+  $("dv-expected-id").textContent = vol.user_id;
+  deleteVolumeForm.reset();
+  $("dv-error").hidden = true;
+  deleteVolumeDialog.showModal();
+}
+
+$("dv-cancel").addEventListener("click", () => deleteVolumeDialog.close());
+
+deleteVolumeForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!pendingDeleteVolume) return;
+  const form = deleteVolumeForm.elements;
+  const confirmUserId = form.confirm_user_id.value.trim();
+  const reason = form.reason.value.trim();
+  if (confirmUserId !== pendingDeleteVolume.user_id) {
+    $("dv-error").textContent = "输入的账号 ID 与目标不一致。";
+    $("dv-error").hidden = false;
+    return;
+  }
+  if (!reason) {
+    $("dv-error").textContent = "请填写清理事由。";
+    $("dv-error").hidden = false;
+    return;
+  }
+  try {
+    const res = await sendJson(
+      `/api/admin/volumes/${encodeURIComponent(pendingDeleteVolume.user_id)}/delete`,
+      "POST",
+      { confirm_user_id: confirmUserId, reason }
+    );
+    if (res === null) return;
+    deleteVolumeDialog.close();
+    showOpsNotice(`已永久清理 ${nameOf(pendingDeleteVolume.user_id)} 的个人卷（${pendingDeleteVolume.volume_name}）。`);
+    pendingDeleteVolume = null;
+    await refresh();
+  } catch (err) {
+    showError($("dv-error"), err);
+  }
+});
 
 // --- tokens ---------------------------------------------------------------------
 
@@ -741,3 +1123,10 @@ $("au-next").addEventListener("click", () => {
 
 showView(currentView());
 refresh();
+if (currentView() !== "containers") {
+  getJson("/api/admin/overview")
+    .then((data) => {
+      if (data) renderDiskAlert(data.disk_alert);
+    })
+    .catch(() => {});
+}

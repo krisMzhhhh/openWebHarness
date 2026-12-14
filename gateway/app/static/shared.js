@@ -121,6 +121,19 @@ export function fmtDuration(seconds) {
   return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
 }
 
+export function fmtBytes(bytes) {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[idx]}`;
+}
+
 // <input type="datetime-local"> speaks local wall-clock time without a zone; the API speaks UTC.
 export function localToIso(value) {
   const ms = Date.parse(value);

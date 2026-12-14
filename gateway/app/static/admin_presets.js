@@ -23,6 +23,8 @@ const formEl = $("p-form");
 const readonlyPanel = $("p-readonly-panel");
 const releasesPanel = $("p-releases-panel");
 const noticeEl = $("p-notice");
+const noticeTextEl = $("p-notice-text");
+const noticeSleepBtn = $("p-notice-sleep");
 const errorEl = $("p-error");
 const modelsContainer = $("p-models");
 const mcpsContainer = $("p-mcps");
@@ -60,12 +62,14 @@ function setEditorVisible(visible) {
 
 function clearBanners() {
   noticeEl.hidden = true;
+  if (noticeSleepBtn) noticeSleepBtn.hidden = true;
   errorEl.hidden = true;
 }
 
-function showNotice(text) {
+function showNotice(text, { allowRoleSleep = false } = {}) {
   errorEl.hidden = true;
-  noticeEl.textContent = text;
+  noticeTextEl.textContent = text;
+  if (noticeSleepBtn) noticeSleepBtn.hidden = !allowRoleSleep;
   noticeEl.hidden = false;
 }
 
@@ -501,7 +505,7 @@ async function rollbackTo(version) {
     );
     if (res === null) return;
     renderDetail(res.preset);
-    showNotice(`已回滚到 ${version}。`);
+    showNotice(`已回滚到 ${version}。`, { allowRoleSleep: true });
   } catch (err) {
     showError(errorEl, err);
   }
@@ -782,11 +786,42 @@ function wireEvents() {
       if (res === null) return;
       $("p-note").value = "";
       renderDetail(res.preset);
-      showNotice(`已发布新版本 ${res.published.version}。`);
+      showNotice(`已发布新版本 ${res.published.version}。`, { allowRoleSleep: true });
     } catch (err) {
       showError(errorEl, err);
     }
   });
+
+  if (noticeSleepBtn) {
+    noticeSleepBtn.addEventListener("click", async () => {
+      if (!currentRole) return;
+      if (
+        !window.confirm(
+          `确定安全休眠角色「${currentRole}」的所有空闲容器？运行中的任务不会被中断。`
+        )
+      ) {
+        return;
+      }
+      noticeSleepBtn.disabled = true;
+      try {
+        const res = await sendJson(
+          `/api/admin/roles/${encodeURIComponent(currentRole)}/sleep-idle`,
+          "POST"
+        );
+        if (res === null) return;
+        const stopped = (res.stopped || []).length;
+        const skipped = (res.skipped || []).length;
+        const failed = (res.failed || []).length;
+        showNotice(
+          `角色「${currentRole}」已休眠 ${stopped} 个空闲容器，跳过 ${skipped} 个，失败 ${failed} 个。`
+        );
+      } catch (err) {
+        showError(errorEl, err);
+      } finally {
+        noticeSleepBtn.disabled = false;
+      }
+    });
+  }
 }
 
 export async function loadPresets(nameOf) {

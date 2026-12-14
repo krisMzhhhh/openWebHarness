@@ -7,6 +7,7 @@ and the ``l13live-`` user prefix so any real deployment on the same engine is un
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -22,7 +23,9 @@ from docker.errors import NotFound
 
 from app.audit import AuditStore
 from app.config import Settings
-from app.db.database import create_database
+from app.db.database import create_database, to_naive_utc
+from app.db.models import AuditLog
+from app.main import create_app
 from app.presets.injector import PresetInjector
 from app.presets.manager import PresetManager
 from app.proxy.handshake import HandshakeManager
@@ -40,6 +43,7 @@ from app.runtime.base import (
 )
 from app.runtime.duration import RunDurationStore
 from app.runtime.safe_sleep import SafeSleepOutcome, safe_sleep_container
+from tests._identity_fixtures import id_number_for
 from tests._live_stack import DSH_IMAGE as IMAGE
 from tests._live_stack import (
     GATEWAY_IMAGE,
@@ -366,3 +370,139 @@ async def test_live_safe_sleep_skips_busy_dsh_turn(
             door.remove(force=True, v=True)
         stub.stop()
         await gw.aclose()
+
+
+async def test_live_admin_api_end_to_end_ops_flow(
+    live: LiveRig, tmp_path: Path
+) -> None:
+    presets = tmp_path / "presets"
+    shutil.copytree(live.presets / "default", presets / "default")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        data_dir=data_dir,
+        presets_dir=presets,
+        docker_network=NETWORK,
+        allow_insecure_cookies=True,
+        reaper_enabled=False,
+        volume_scan_enabled=False,
+        container_start_timeout_seconds=120,
+        bootstrap_admin_id_number=id_number_for("admin"),
+        bootstrap_admin_password="admin-password-123",
+        _env_file=None,
+    )
+    db = create_database(f"sqlite+aiosqlite:///{(tmp_path / 'e2e.db').as_posix()}")
+    await db.migrate()
+    handshake_http = live.relays.client(follow_redirects=False)
+    backend = OwnShells(
+        cfg,
+        user_prefix=f"{PREFIX}-",
+        readiness=readiness_in_network(live.client, NETWORK, LABELS),
+        secrets=lambda _name: SUBKEY,
+        gateway_secret=GATEWAY_SECRET,
+    )
+    injector = PresetInjector(
+        PresetManager(presets),
+        data_dir / "rendered",
+        llm_base_url=cfg.llm_internal_base_url,
+    )
+    probe = SessionProbe(
+        HandshakeManager(backend, handshake_http),
+        client=handshake_http,
+        timeout=cfg.session_probe_timeout_seconds,
+    )
+    app = create_app(
+        cfg,
+        database=db,
+        runtime=backend,
+        preset_injector=injector,
+        proxy_http_client=handshake_http,
+        session_probe=probe,
+        docker_ping=backend.ping,
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            spec = injector.render_for_user("default", ALICE)
+            await backend.ensure_running(ALICE, role="default", spec=spec)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"origin": "http://test"},
+            ) as client:
+                login_resp = await client.post(
+                    "/login",
+                    json={
+                        "id_number": id_number_for("admin"),
+                        "password": "admin-password-123",
+                    },
+                    headers={"accept": "application/json"},
+                )
+                assert login_resp.status_code == 200
+
+                page = await client.get("/admin", headers={"accept": "text/html"})
+                assert page.status_code == 200
+                for marker in ("容器与运维", "storage-panel", "log-dialog", "delete-volume-dialog"):
+                    assert marker in page.text
+
+                logs_resp = await client.get(f"/api/admin/containers/{ALICE}/logs?lines=200")
+                assert logs_resp.status_code == 200
+                assert "token=[REDACTED]" in logs_resp.json()["logs"]
+
+                restart_resp = await client.post(f"/api/admin/containers/{ALICE}/restart")
+                assert restart_resp.status_code == 200, restart_resp.text
+
+                batch_resp = await client.post("/api/admin/roles/default/sleep-idle")
+                assert batch_resp.status_code == 200, batch_resp.text
+                assert ALICE in batch_resp.json()["stopped"]
+
+                blocked_del = await client.post(
+                    f"/api/admin/volumes/{ALICE}/delete",
+                    json={"confirm_user_id": ALICE, "reason": "live e2e"},
+                )
+                assert blocked_del.status_code == 409
+
+                rm_resp = await client.post(
+                    f"/api/admin/containers/{ALICE}/remove-shell",
+                    json={"confirm": True},
+                )
+                assert rm_resp.status_code == 200
+
+                scanned = await app.state.volume_scanner.scan_once()
+                assert scanned >= 1
+                st_resp = await client.get("/api/admin/storage")
+                assert st_resp.status_code == 200
+                st_data = st_resp.json()
+                assert st_data["host_disk"]["level"] in {"ok", "warn", "crit"}
+                alice_vol = next(v for v in st_data["volumes"] if v["user_id"] == ALICE)
+                assert alice_vol["can_delete"] is True
+                assert alice_vol["bytes_used"] is not None and alice_vol["bytes_used"] >= 0
+
+                ok_del = await client.post(
+                    f"/api/admin/volumes/{ALICE}/delete",
+                    json={"confirm_user_id": ALICE, "reason": "live e2e"},
+                )
+                assert ok_del.status_code == 200
+                assert volume_name(ALICE) not in {
+                    v.name for v in await backend.list_managed_volumes()
+                }
+
+                # Verify volume.delete audit row survives retention prune.
+                from sqlalchemy import select
+
+                async with db.session_factory() as session:
+                    rows = (await session.scalars(select(AuditLog))).all()
+                    for row in rows:
+                        row.created_at = to_naive_utc(
+                            datetime.now(timezone.utc) - timedelta(days=90)
+                        )
+                    await session.commit()
+                await app.state.audit.prune(before=datetime.now(timezone.utc) - timedelta(days=30))
+                remaining = await app.state.audit.recent(limit=20)
+                assert any(
+                    r.action == "volume.delete" and r.target == ALICE and r.detail == "reason=live e2e"
+                    for r in remaining
+                )
+    finally:
+        await handshake_http.aclose()
+        await db.dispose()

@@ -802,5 +802,28 @@ async def test_admin_ops_storage_and_high_risk_volume_delete_and_audit_survival(
                 assert [(r.action, r.target, r.detail) for r in remaining] == [
                     ("volume.delete", "u-orphan", "reason=离职清理")
                 ]
+
+                # Admin console HTML exposes Layer 13a controls without HTML sinks or polling.
+                page = await client.get("/admin", headers={"accept": "text/html"})
+                assert page.status_code == 200
+                for marker in (
+                    "容器与运维",
+                    'id="disk-alert"',
+                    'id="storage-panel"',
+                    'id="log-dialog"',
+                    'id="delete-volume-dialog"',
+                    'id="p-notice-sleep"',
+                    'id="c-role-sleep"',
+                ):
+                    assert marker in page.text
     finally:
         await probe_client.aclose()
+
+
+def test_static_js_remains_free_of_html_sinks_and_polling() -> None:
+    static_dir = GATEWAY_DIR / "app" / "static"
+    for path in static_dir.glob("*.js"):
+        source = path.read_text(encoding="utf-8")
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write", "eval("):
+            assert sink not in source, f"{path.name} contains forbidden {sink}"
+    assert "setInterval" not in (static_dir / "admin.js").read_text(encoding="utf-8")

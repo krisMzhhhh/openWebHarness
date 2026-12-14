@@ -379,3 +379,9 @@ updated: 2026-12-08
 - 精简 [[12-门户焕新与统一管理后台层]]，统一插件源、后台刷新方式、13a 前置工作与 13b 推后口径，更新 [[分层与解耦契约]] 基线。保留历史记录和真机待验项。
 - Windows 本地初检 Obsidian 无断链、无孤页、结构 0 错 0 警。伴侣离线测试 12 项通过，网关静态脚本语法检查通过 `[实测值]`。
 - 复检 `[实测值]`（Windows，2026-12-14）通过。知识库同步无差异，70 篇笔记无断链、无孤页，结构 0 错 0 警，冷启动 3853/5000 字符。网关离线全量 445 通过、26 跳过，另有 2 条依赖弃用警告。
+
+
+## 2026-12-14 — 完成第 13a 层：受控运维面板、卷空间巡检与三重闸门清卷
+- **前置重构与底座**：`to_naive_utc` 统一回迁 `gateway/app/db/database.py`（从 `test_structure.py::_KNOWN_DUPLICATES` 消账）；`RunDurationStore` 改用 SQLite `julianday` 聚合并新增 `CONTAINER_RUNS_RETENTION_DAYS=90` 由 `Reaper` 每小时裁剪已闭合行；`AuditStore.prune()` 按精确名单 `HIGH_RISK_AUDIT_ACTIONS`（含 `volume.delete`）永久豁免高危审计；`redact_secrets` 下沉至 `gateway/app/redaction.py` 并提供 `RuntimeBackend.read_redacted_tail_logs()`；新增 `gateway/app/runtime/safe_sleep.py` 合并回收器、LRU 腾位、改角色与 13a 安全休眠判定；SQLite 迁移至 `v5`（`volume_usage_cache`）。
+- **核心运维与界面整合**：`DockerBackend` 实现受管卷列表、只读辅助容器量卷（独立标签 `openharness.helper=volume-probe`、绝不带 `managed-by=openharness`、清理不用 `force=True`）与唯一受控删卷 `delete_volume`（无运行实例、无停止壳、无在途启动强校验）；`VolumeScanner` 启动缓存未过期时跳过首轮全量扫卷，宿主机高水位告警只盯 `DATA_DIR`；新增 `gateway/app/routes/admin_ops.py` 全部受控接口（强停与删壳显式清就绪与握手缓存）；升级 `admin.html` / `admin.js` / `admin_presets.js` / `shared.js` / `owh.css`（顶部告警横幅、「容器与运维」页签、脱敏日志与清卷弹窗、预设发版/回滚联动按角色休眠），保持零 `innerHTML`、零 `setInterval`。
+- **实测与体检** `[实测值]`（2026-12-14，Windows / Docker Desktop）：`kb.py sync` 与 `kb.py lint` 0 错 0 警；`code_xray.py` 报 `62` 模块、`12,949` 行、引用环 `0`；`OPENHARNESS_LIVE_DOCKER=1` 运行 `test_layer13_live.py` `3` 例全过（`35.28s`，含脱敏日志、辅助容器量卷、忙对话跳过休眠与 FastAPI `/api/admin/*` 端到端全链路）；改动于 `gb/06` 分支分三次提交。
