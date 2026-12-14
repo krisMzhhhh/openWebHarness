@@ -160,6 +160,32 @@ def test_a_misspelled_cookie_setting_does_not_enable_login(monkeypatch: pytest.M
         Settings()
 
 
+def test_the_brand_name_is_one_trimmed_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What the pages call the deployment. ``BRAND_NAME=`` means "not set": the built-in name stays."""
+
+    def brand(value: object) -> str:
+        return Settings(data_dir=tmp_path, allow_insecure_cookies=True, brand_name=value).brand_name
+
+    assert brand("  Acme Studio  ") == "Acme Studio"
+    assert brand("") == brand("   ") == "OpenWebHarness"
+    assert brand("A" * 64) == "A" * 64
+    # A name two lines long would break up a title; 64 characters fill a top bar.
+    for refused, message in (
+        ("A" * 65, "at most 64 characters"),
+        ("Acme\nStudio", "BRAND_NAME"),
+        ("Acme\tStudio", "BRAND_NAME"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            brand(refused)
+
+    # The name as a deployer writes it into deploy/.env.
+    for name in SETTING_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("COOKIE_SECURE", "true")
+    monkeypatch.setenv("BRAND_NAME", "Acme Studio")
+    assert Settings(data_dir=tmp_path, _env_file=None).brand_name == "Acme Studio"
+
+
 def test_env_example_states_the_code_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

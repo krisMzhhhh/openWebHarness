@@ -7,6 +7,7 @@ is plain script and is not executed here; the tests pin what it depends on.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import subprocess
@@ -92,6 +93,8 @@ def test_every_page_loads_only_static_files_that_exist() -> None:
         assert assets, f"{page.name} loads nothing from /static"
         for asset in assets:
             assert (APP_DIR / asset.lstrip("/")).is_file(), f"{page.name} -> {asset}"
+        # Every page names its tab: the browser only asks for the icon because of this link.
+        assert "/static/favicon.svg" in assets, page.name
         # Nothing from another host: the pages have to work with the network cut off.
         assert not re.search(r'(?:href|src)="(?:https?:)?//', text), page.name
         for sink in HTML_SINKS:
@@ -205,7 +208,107 @@ async def test_the_launching_page_tells_its_script_where_to_get_the_companion(
         page = await client.get("/", follow_redirects=False)
         assert page.status_code == 200
         boot = json.loads(page.text.split('id="boot">')[1].split("</script>")[0])
-        assert boot == {"targetUrl": "/u/admin/", "companionDownloadUrl": expected}
+        assert boot == {
+            "targetUrl": "/u/admin/",
+            "companionDownloadUrl": expected,
+            "brandName": "OpenWebHarness",
+        }
+        # The script names the page after the deployment; it takes the name from nowhere else.
+        assert "boot.brandName" in (STATIC_DIR / "portal.js").read_text(encoding="utf-8")
+        assert "OpenWebHarness" not in (STATIC_DIR / "portal.js").read_text(encoding="utf-8")
+
+
+# A deployment's name with everything HTML could read into it.
+BRAND = 'Acme <Studio> & "Co"'
+SHOWN = html.escape(BRAND, quote=True)
+
+
+def _shows_the_name_everywhere(pages: dict[str, httpx.Response], wanted: dict[str, int]) -> None:
+    """Each page answered as meant, and carries the name whole: in its tab title, escaped, with
+    no placeholder left behind."""
+    assert {name: page.status_code for name, page in pages.items()} == wanted
+    for name, page in pages.items():
+        title = page.text.split("<title>", 1)[1].split("</title>", 1)[0]
+        assert SHOWN in title, name
+        assert SHOWN in page.text and "<Studio>" not in page.text, name
+        assert "<!--" not in page.text, name
+
+
+async def test_every_page_shows_the_deployments_name(
+    apps: Apps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``BRAND_NAME`` reaches every page a visitor or an administrator can be shown.
+
+    Each page is built in its own module, so the test walks all of them, the refused
+    and the failed ones included: a page left out would show a placeholder or the
+    built-in name instead of the deployment's.
+    """
+    pages: dict[str, httpx.Response] = {}
+    h = apps(brand_name=BRAND)
+    async with running(h.app) as client:
+        pages["sign-in"] = await client.get("/login")
+        pages["sign-in refused"] = await client.post(
+            "/login", data={"id_number": "11010519491231002X", "password": "wrong"}, headers=ORIGIN
+        )
+        pages["sign-up"] = await client.get("/register")
+        pages["sign-up refused"] = await client.post(
+            "/register",
+            data={
+                "id_number": "11010519491231002X",
+                "full_name": "张三",
+                "department": "财务",
+                "phone": "13800138000",
+                "password": "employee-password-1",
+                "password_confirm": "different",
+            },
+            headers=ORIGIN,
+        )
+        await login(client, "admin", ADMIN_PASSWORD)
+        pages["console"] = await client.get("/admin", headers={"accept": "text/html"})
+        pages["launching"] = await client.get("/", follow_redirects=False)
+        pages["no such workspace"] = await client.get("/u/bad_name", headers={"accept": "text/html"})
+        assert (await create(client, "bob", password=BOB_PASSWORD)).status_code == 201
+        await client.post("/logout", headers=ORIGIN)
+        await login(client, "bob", BOB_PASSWORD)
+        pages["console refused"] = await client.get("/admin", headers={"accept": "text/html"})
+
+        async def explode(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("a request that fails on its own")
+
+        # The page for an unhandled error. This client takes the 500 the app answers;
+        # the one from ``running`` would raise the error instead.
+        monkeypatch.setattr(h.runtime, "get_ready_endpoint", explode)
+        async with AsyncClient(
+            transport=ASGITransport(app=h.app, raise_app_exceptions=False), base_url="http://testserver"
+        ) as crashing:
+            await login(crashing, "admin", ADMIN_PASSWORD)
+            pages["server error"] = await crashing.get("/", headers={"accept": "text/html"})
+        # The API docs page is titled after the deployment too.
+        assert h.app.title == f"{BRAND} Gateway"
+
+    _shows_the_name_everywhere(
+        pages,
+        {
+            "sign-in": 200,
+            "sign-in refused": 401,
+            "sign-up": 200,
+            "sign-up refused": 400,
+            "console": 200,
+            "launching": 200,
+            "no such workspace": 404,
+            "console refused": 403,
+            "server error": 500,
+        },
+    )
+    boot = json.loads(pages["launching"].text.split('id="boot">')[1].split("</script>")[0])
+    assert boot["brandName"] == BRAND
+
+
+async def test_the_closed_sign_up_page_shows_the_deployments_name(apps: Apps) -> None:
+    pages = {}
+    async with running(apps(brand_name=BRAND, registration_enabled=False).app) as client:
+        pages["sign-up closed"] = await client.get("/register")
+    _shows_the_name_everywhere(pages, {"sign-up closed": 403})
 
 
 def test_the_launching_page_waits_for_a_click_before_it_starts_anything() -> None:
@@ -255,6 +358,8 @@ async def test_the_console_page_is_one_entry_and_the_old_address_leads_to_it(app
         # An account is listed by its name, and the name opens the detail card.
         assert "<th>姓名</th>" in page.text and 'id="user-detail"' in page.text
         assert "user-detail-facts" in script and "openUserDetail" in script
+        # A badge sits inside its cell. On the cell itself it turned the whole cell into a pill.
+        assert re.search(r'"td",\s*null,\s*el\("span",\s*\{\s*class: item\.companion_online', script)
 
 
 # --- the feeds ------------------------------------------------------------------------

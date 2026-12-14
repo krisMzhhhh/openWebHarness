@@ -114,9 +114,12 @@ async def admin_console(request: Request) -> Response:
     identity = await resolve_identity(request)
     if identity is None:
         return RedirectResponse(url="/login", status_code=303, headers=NO_STORE)
+    settings: Settings = request.app.state.settings
     if not identity.is_admin:
-        return render_error(403, "无权访问", "仅管理员可查看管理后台。")
-    return HTMLResponse(render("admin.html", username=identity.display_name), headers=NO_STORE)
+        return render_error(settings, 403, "无权访问", "仅管理员可查看管理后台。")
+    return HTMLResponse(
+        render(settings, "admin.html", username=identity.display_name), headers=NO_STORE
+    )
 
 
 @router.get("/admin/containers", include_in_schema=False)

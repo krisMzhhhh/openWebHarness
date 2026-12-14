@@ -5,6 +5,8 @@ import { $, fmtTime, getJson, sendJson } from "./shared.js";
 
 const boot = JSON.parse($("boot").textContent);
 const targetUrl = boot.targetUrl || "/";
+// The deployment's name, as the gateway shows it on every page.
+const brandName = boot.brandName || "";
 
 const enterBtn = $("enter-btn");
 const statusEl = $("status-text");
@@ -65,7 +67,7 @@ async function launch() {
   entered = false;
   retryBtn.hidden = true;
   enterBtn.hidden = true;
-  document.title = "正在启动 · OpenWebHarness";
+  document.title = brandName ? `正在启动 · ${brandName}` : "正在启动";
   $("spinner").hidden = false;
   $("track").hidden = false;
   $("stages").hidden = false;

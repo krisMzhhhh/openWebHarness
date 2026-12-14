@@ -303,7 +303,7 @@ def create_app(
                 await db.dispose()
 
     app = FastAPI(
-        title="OpenWebHarness Gateway",
+        title=f"{cfg.brand_name} Gateway",
         version="0.1.0",
         lifespan=lifespan,
     )
@@ -347,7 +347,7 @@ def create_app(
             type(exc).__name__,
         )
         if portal_routes.wants_html(request):
-            return portal_routes.render_error(500, "服务内部错误", "请求处理失败，请稍后重试。")
+            return portal_routes.render_error(cfg, 500, "服务内部错误", "请求处理失败，请稍后重试。")
         return JSONResponse(
             {"detail": "internal server error"},
             status_code=500,

@@ -178,10 +178,16 @@ async function loadContainers() {
             : "—",
           title: item.last_probe ? fmtTime(item.last_probe.at) : undefined,
         }),
-        el("td", {
-          class: item.companion_online ? "badge badge-ok" : "badge",
-          text: item.companion_online === null ? "—" : item.companion_online ? "在线" : "离线",
-        }),
+        // The badge sits inside the cell, as the state's does: on the cell itself it
+        // would turn the whole cell into a pill.
+        el(
+          "td",
+          null,
+          el("span", {
+            class: item.companion_online ? "badge badge-ok" : "badge",
+            text: item.companion_online === null ? "—" : item.companion_online ? "在线" : "离线",
+          })
+        ),
         el("td", { text: item.preset_hash ? item.preset_hash.slice(0, 12) : "—", title: item.preset_hash || undefined }),
         el("td", { text: fmtShort(item.created_at), title: fmtTime(item.created_at) }),
         el("td", { text: fmtShort(item.finished_at), title: fmtTime(item.finished_at) })

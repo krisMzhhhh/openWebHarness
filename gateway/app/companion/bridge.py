@@ -17,7 +17,7 @@ from app.companion.store import SUPPORTED_PLATFORMS
 logger = logging.getLogger(__name__)
 
 COMPANION_OFFLINE_GUIDANCE = (
-    "Error: 本地伴侣未连接：请先在您的电脑上启动 OpenWebHarness 伴侣并完成配对，然后重试。"
+    "Error: 本地伴侣未连接：请先在您的电脑上启动本地伴侣并完成配对，然后重试。"
 )
 COMPANION_PANIC_GUIDANCE = (
     "Error: 本地伴侣已触发紧急停止（Panic Stop），当前操作已中止。"

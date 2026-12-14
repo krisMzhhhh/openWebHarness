@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>注册 · OpenWebHarness</title>
+  <meta name="color-scheme" content="light dark">
+  <title>注册 · <!--brand--></title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/owh.css">
 </head>
 <body class="center">
@@ -13,7 +15,7 @@
     <p class="muted center-text">注册后用身份证号登录</p>
     <!--error-->
     <form class="fields" method="post" action="/register"<!--form-hidden-->>
-      <label class="field">身份证号
+      <label class="field wide">身份证号
         <input name="id_number" autocomplete="off" inputmode="text" maxlength="18" pattern="[0-9]{17}[0-9Xx]" required autofocus>
       </label>
       <label class="field">姓名
@@ -22,7 +24,7 @@
       <label class="field">部门
         <input name="department" value="<!--department-->" autocomplete="organization" maxlength="64" required>
       </label>
-      <label class="field">手机号
+      <label class="field wide">手机号
         <input name="phone" value="<!--phone-->" type="tel" inputmode="numeric" autocomplete="tel" maxlength="11" pattern="1[0-9]{10}" required>
       </label>
       <label class="field">密码（至少 8 位）

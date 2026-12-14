@@ -34,7 +34,7 @@ _NO_STORE = {"cache-control": "no-store"}
 
 def _error_or_json(request: Request, status_code: int, title: str, detail: str) -> Response:
     if wants_html(request):
-        return render_error(status_code, title, detail)
+        return render_error(request.app.state.settings, status_code, title, detail)
     return JSONResponse({"detail": detail}, status_code=status_code, headers=_NO_STORE)
 
 

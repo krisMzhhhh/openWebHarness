@@ -28,7 +28,7 @@ from app.auth.base import (
 )
 from app.auth.session import attach_session_cookie, clear_session_cookie
 from app.config import Settings
-from app.routes.pages import template
+from app.routes.pages import render
 
 logger = logging.getLogger(__name__)
 
@@ -57,18 +57,25 @@ _SIGNUP_FIELDS = ("id_number", "full_name", "department", "phone", "password")
 _ECHOED_FIELDS = ("full_name", "department", "phone")
 
 
-def _page(*, failed: bool, register: str = "", notice: str = "") -> str:
+def _page(settings: Settings, *, failed: bool, register: str = "", notice: str = "") -> str:
     # The snippets are constants. The submitted ID number is never interpolated.
-    return (
-        template("login.html")
-        .replace("<!--error-->", _ERROR_HTML if failed else "")
-        .replace("<!--register-->", register)
-        .replace("<!--notice-->", notice)
+    return render(
+        settings,
+        "login.html",
+        raw={
+            "error": _ERROR_HTML if failed else "",
+            "register": register,
+            "notice": notice,
+        },
     )
 
 
 def _register_page(
-    error: str = "", *, closed: bool = False, typed: dict[str, str] | None = None
+    settings: Settings,
+    error: str = "",
+    *,
+    closed: bool = False,
+    typed: dict[str, str] | None = None,
 ) -> str:
     """The sign-up page.
 
@@ -77,14 +84,13 @@ def _register_page(
     refusal does not empty the form. A closed sign-up shows no form.
     """
     snippet = f'<p class="error">{html.escape(error)}</p>' if error else ""
-    body = (
-        template("register.html")
-        .replace("<!--error-->", snippet)
-        .replace("<!--form-hidden-->", " hidden" if closed else "")
+    echoed = {name: (typed or {}).get(name, "") for name in _ECHOED_FIELDS}
+    return render(
+        settings,
+        "register.html",
+        raw={"error": snippet, "form-hidden": " hidden" if closed else ""},
+        **echoed,
     )
-    for name in _ECHOED_FIELDS:
-        body = body.replace(f"<!--{name}-->", html.escape((typed or {}).get(name, ""), quote=True))
-    return body
 
 
 def _wants_json(request: Request) -> bool:
@@ -92,10 +98,11 @@ def _wants_json(request: Request) -> bool:
     return "application/json" in content_type.lower()
 
 
-def _unauthorized(*, as_json: bool) -> Response:
+def _unauthorized(request: Request, *, as_json: bool) -> Response:
     if as_json:
         return JSONResponse(_INVALID, status_code=401, headers=_NO_STORE)
-    return HTMLResponse(_page(failed=True), status_code=401, headers=_NO_STORE)
+    settings: Settings = request.app.state.settings
+    return HTMLResponse(_page(settings, failed=True), status_code=401, headers=_NO_STORE)
 
 
 async def _signup(request: Request) -> SelfRegistrationProvider | None:
@@ -154,7 +161,7 @@ async def _read_credentials(request: Request) -> tuple[str, str] | Response:
     id_number = payload.get("id_number", "")
     password = payload.get("password", "")
     if not isinstance(id_number, str) or not isinstance(password, str):
-        return _unauthorized(as_json=as_json)
+        return _unauthorized(request, as_json=as_json)
     return id_number, password
 
 
@@ -162,6 +169,7 @@ async def _read_credentials(request: Request) -> tuple[str, str] | Response:
 async def login_page(request: Request) -> HTMLResponse:
     registered = _REGISTERED.get(request.query_params.get("registered", ""))
     body = _page(
+        request.app.state.settings,
         failed=False,
         register=_REGISTER_LINK if (await _signup(request)) is not None else "",
         notice=f'<p class="notice">{registered}</p>' if registered else "",
@@ -177,10 +185,10 @@ async def login(request: Request) -> Response:
     id_number, password = parsed
     as_json = _wants_json(request)
     if len(id_number) > 64 or len(password) > 1024:
-        return _unauthorized(as_json=as_json)
+        return _unauthorized(request, as_json=as_json)
     identity = await request.app.state.auth.authenticate(id_number, password)
     if identity is None:
-        return _unauthorized(as_json=as_json)
+        return _unauthorized(request, as_json=as_json)
     settings: Settings = request.app.state.settings
     # A new login replaces any session the browser still holds.
     request.app.state.sessions.revoke(request.cookies.get(settings.effective_cookie_name))
@@ -207,6 +215,7 @@ async def logout(request: Request) -> Response:
 
 
 def _signup_refused(
+    request: Request,
     message: str,
     *,
     as_json: bool,
@@ -217,15 +226,17 @@ def _signup_refused(
     if as_json:
         return JSONResponse({"detail": message}, status_code=status, headers=_NO_STORE)
     return HTMLResponse(
-        _register_page(message, closed=closed, typed=typed), status_code=status, headers=_NO_STORE
+        _register_page(request.app.state.settings, message, closed=closed, typed=typed),
+        status_code=status,
+        headers=_NO_STORE,
     )
 
 
 @router.get("/register")
 async def register_page(request: Request) -> Response:
     if await _signup(request) is None:
-        return _signup_refused(_REGISTER_CLOSED, as_json=False, status=403, closed=True)
-    return HTMLResponse(_register_page(), headers=_NO_STORE)
+        return _signup_refused(request, _REGISTER_CLOSED, as_json=False, status=403, closed=True)
+    return HTMLResponse(_register_page(request.app.state.settings), headers=_NO_STORE)
 
 
 @router.post("/register")
@@ -233,24 +244,28 @@ async def register(request: Request) -> Response:
     signup = await _signup(request)
     if signup is None:
         return _signup_refused(
-            _REGISTER_CLOSED, as_json=_wants_json(request), status=403, closed=True
+            request, _REGISTER_CLOSED, as_json=_wants_json(request), status=403, closed=True
         )
     payload, as_json = await _read_payload(request)
     # Every field has to be a string; nothing a visitor sent is coerced.
     values = [payload.get(name) for name in _SIGNUP_FIELDS] if payload is not None else []
     if len(values) != len(_SIGNUP_FIELDS) or not all(isinstance(value, str) for value in values):
-        return _signup_refused(_REGISTER_INVALID, as_json=as_json)
+        return _signup_refused(request, _REGISTER_INVALID, as_json=as_json)
     fields = dict(zip(_SIGNUP_FIELDS, values, strict=True))
     # The form asks for the password twice; a JSON caller sends it once.
     with_confirm = not as_json or "password_confirm" in payload
     if with_confirm and payload.get("password_confirm") != fields["password"]:
-        return _signup_refused(_REGISTER_PASSWORD_MISMATCH, as_json=as_json, typed=fields)
+        return _signup_refused(
+            request, _REGISTER_PASSWORD_MISMATCH, as_json=as_json, typed=fields
+        )
 
     settings: Settings = request.app.state.settings
     role = settings.registration_default_role
     if not await _role_loads(request.app, role):
         logger.error("sign-up refused: REGISTRATION_DEFAULT_ROLE=%s names no loadable preset", role)
-        return _signup_refused(_REGISTER_UNAVAILABLE, as_json=as_json, status=503, typed=fields)
+        return _signup_refused(
+            request, _REGISTER_UNAVAILABLE, as_json=as_json, status=503, typed=fields
+        )
     try:
         identity = await signup.register(
             id_number=fields["id_number"],
@@ -262,9 +277,11 @@ async def register(request: Request) -> Response:
             is_disabled=settings.registration_requires_approval,
         )
     except IdentityNumberTakenError:
-        return _signup_refused(_REGISTER_TAKEN, as_json=as_json, status=409, typed=fields)
+        return _signup_refused(
+            request, _REGISTER_TAKEN, as_json=as_json, status=409, typed=fields
+        )
     except ValueError as exc:
-        return _signup_refused(str(exc), as_json=as_json, typed=fields)
+        return _signup_refused(request, str(exc), as_json=as_json, typed=fields)
 
     pending = settings.registration_requires_approval
     if as_json:

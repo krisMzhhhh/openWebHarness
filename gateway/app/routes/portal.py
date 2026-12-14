@@ -7,7 +7,6 @@ Strictly decoupled: talks only to ``AuthProvider`` (via ``resolve_identity``),
 from __future__ import annotations
 
 import asyncio
-import html
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
@@ -15,10 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from app.auth.base import UserIdentity
 from app.audit import record_audit
+from app.config import Settings
 from app.presets.manager import PresetLoadError
 from app.presets.schemas import ContainerLaunchSpec
 from app.routes.auth import resolve_identity
-from app.routes.pages import render, script_json, template
+from app.routes.pages import render, script_json
 from app.runtime.base import (
     BackendError,
     CapacityError,
@@ -41,25 +41,30 @@ _NO_STORE = {"cache-control": "no-store"}
 
 
 def render_launching(
-    username: str, target_url: str, *, companion_download_url: str | None = None
+    settings: Settings,
+    username: str,
+    target_url: str,
 ) -> HTMLResponse:
     """The waiting page.
 
-    It carries the username, where to go once the workspace answers and where
-    to get the companion; its script asks the APIs for everything else.
+    It carries the username, where to go once the workspace answers, where to get the
+    companion and the deployment's name for its script; the script asks the APIs for
+    everything else.
     """
-    boot = script_json({"targetUrl": target_url, "companionDownloadUrl": companion_download_url})
-    body = (
-        template("launching.html")
-        .replace("<!--username-->", html.escape(username, quote=True))
-        .replace("<!--boot-->", boot)
+    boot = script_json(
+        {
+            "targetUrl": target_url,
+            "companionDownloadUrl": settings.companion_download_url,
+            "brandName": settings.brand_name,
+        }
     )
+    body = render(settings, "launching.html", username=username, raw={"boot": boot})
     return HTMLResponse(body, headers=_NO_STORE)
 
 
-def render_error(status_code: int, title: str, message: str) -> HTMLResponse:
+def render_error(settings: Settings, status_code: int, title: str, message: str) -> HTMLResponse:
     return HTMLResponse(
-        render("error.html", status=str(status_code), title=title, message=message),
+        render(settings, "error.html", status=str(status_code), title=title, message=message),
         status_code=status_code,
         headers=_NO_STORE,
     )
@@ -163,21 +168,22 @@ async def portal_home(request: Request) -> Response:
     identity = await resolve_identity(request)
     if identity is None:
         return RedirectResponse(url="/login", status_code=303, headers=_NO_STORE)
+    settings: Settings = request.app.state.settings
     runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
     if runtime is None:
-        return render_error(503, "服务暂不可用", "运行时后端未就绪，请稍后重试。")
+        return render_error(settings, 503, "服务暂不可用", "运行时后端未就绪，请稍后重试。")
     try:
         endpoint = await runtime.get_ready_endpoint(identity.user_id)
     except BackendError as exc:
         status_code, title, message = map_launch_error(exc)
-        return render_error(status_code, title, message)
+        return render_error(settings, status_code, title, message)
     target_url = user_prefix(identity.user_id)
     if endpoint is not None:
         return RedirectResponse(url=target_url, status_code=303, headers=_NO_STORE)
     return render_launching(
+        settings,
         identity.display_name,
         target_url,
-        companion_download_url=request.app.state.settings.companion_download_url,
     )
 
 

@@ -107,6 +107,13 @@ class Settings(BaseSettings):
     )
 
     # --- HTTP / cookies ---
+    brand_name: str = Field(
+        default="OpenWebHarness",
+        max_length=64,
+        description=(
+            "The deployment's name on the sign-in, sign-up, waiting, error and console pages"
+        ),
+    )
     max_body_mb: int = Field(default=300, ge=1)  # [规划配置值] align Nginx + DSH
     cookie_secure: bool = Field(default=False)
     allow_insecure_cookies: bool = Field(default=False)
@@ -289,6 +296,16 @@ class Settings(BaseSettings):
                 "for local HTTP debugging"
             )
         return self
+
+    @field_validator("brand_name", mode="before")
+    @classmethod
+    def _brand_name_is_one_trimmed_line(cls, value: object) -> object:
+        # ``BRAND_NAME=`` means "not set", so the default applies.
+        if not isinstance(value, str):
+            return value
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("BRAND_NAME must be one line without control characters")
+        return value.strip() or cls.model_fields["brand_name"].default
 
     @field_validator("docker_network", "internal_gateway_url", mode="before")
     @classmethod
