@@ -70,8 +70,8 @@
         <div class="section-head">
           <h2>容器与受控运维</h2>
           <div class="actions">
-            <select class="select" id="c-role-select" aria-label="选择角色"></select>
-            <button class="btn" id="c-role-sleep" type="button">休眠该角色空闲容器</button>
+            <select class="select" id="c-role-select" aria-label="按角色筛选容器"></select>
+            <button class="btn" id="c-role-sleep" type="button" disabled>休眠该角色空闲容器</button>
           </div>
         </div>
         <p class="notice" id="c-ops-notice" hidden></p>
@@ -85,7 +85,7 @@
                 <th>最近活跃</th><th>空闲</th>
                 <th title="正在处理的请求数；括号里是保持中的网页长连接数，例如对话通道">并发/长连接</th>
                 <th title="回收器最近一次向 DSH 探测的结果">探测</th><th title="该用户的本地伴侣是否在线">伴侣</th>
-                <th title="当前生效的预设版本">预设版本</th><th>创建时间</th><th>停机时间</th><th>操作</th>
+                <th title="当前生效的预设版本">预设版本</th><th>创建时间</th><th>停机时间</th><th class="ops-cell">操作</th>
               </tr>
             </thead>
             <tbody id="containers"></tbody>

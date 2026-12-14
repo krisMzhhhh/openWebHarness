@@ -2,7 +2,7 @@
 
 Rows come from the admin routes (account changes), the launch path and the
 reaper (container sleep, shell removal). The reaper prunes them once they are
-older than ``AUDIT_RETENTION_DAYS``.
+older than ``AUDIT_RETENTION_DAYS``, except permanent high-risk entries.
 
 This is a slot beside ``AuthProvider`` and ``PresetInjector``: the composition
 root builds it on the database and hands it to routes as ``app.state.audit``,
@@ -33,7 +33,9 @@ AUDIT_ACTION_MAX = 64
 AUDIT_TARGET_MAX = 255
 # High-risk actions that survive periodic retention pruning permanently.
 # Add future permanent actions here by exact action string.
-HIGH_RISK_AUDIT_ACTIONS: frozenset[str] = frozenset({"volume.delete"})
+HIGH_RISK_AUDIT_ACTIONS: frozenset[str] = frozenset({
+    "volume.delete.requested", "volume.delete", "volume.delete.failed",
+})
 
 
 @dataclass(frozen=True, slots=True)

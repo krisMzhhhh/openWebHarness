@@ -222,9 +222,9 @@ class VolumeScanner:
         self._interval = timedelta(minutes=settings.volume_scan_interval_minutes)
         self._cooldown = timedelta(seconds=settings.volume_scan_cooldown_seconds)
         self._loop_task: asyncio.Task[None] | None = None
+        self._trigger_lock = asyncio.Lock()
         self._manual_task: asyncio.Task[None] | None = None
         self._scan_lock = asyncio.Lock()
-        self._scanning = False
         self._last_scan_at: datetime | None = None
         self._last_error: str | None = None
 
@@ -237,7 +237,7 @@ class VolumeScanner:
 
     @property
     def scanning(self) -> bool:
-        return self._scanning or self._scan_lock.locked()
+        return self._scan_lock.locked()
 
     def start(self) -> None:
         if self.running:
@@ -304,13 +304,9 @@ class VolumeScanner:
         if self._store is None:
             return 0
         async with self._scan_lock:
-            self._scanning = True
             self._last_error = None
             try:
                 volumes = await self._runtime.list_managed_volumes()
-            except NotImplementedError:
-                return 0
-            try:
                 await self._store.prune_missing({v.user_id for v in volumes})
                 if not volumes:
                     self._last_scan_at = self._clock()
@@ -335,13 +331,6 @@ class VolumeScanner:
                             )
                             await self._store.upsert(measurement, scanned_at=self._clock())
                             scanned += 1
-                        except BackendError as exc:
-                            await self._store.record_error(
-                                vol.user_id,
-                                vol.name,
-                                type(exc).__name__,
-                                scanned_at=self._clock(),
-                            )
                         except Exception as exc:  # noqa: BLE001
                             await self._store.record_error(
                                 vol.user_id,
@@ -359,8 +348,6 @@ class VolumeScanner:
                 self._last_error = type(exc).__name__
                 logger.warning("volume scan could not list volumes: %s", exc)
                 return 0
-            finally:
-                self._scanning = False
 
     async def cooldown_remaining_seconds(self) -> int:
         ref = self._last_scan_at
@@ -379,16 +366,19 @@ class VolumeScanner:
 
     async def trigger_manual_scan(self) -> tuple[bool, str, int]:
         """Start an asynchronous scan unless one is running or cooling down."""
-        if self.scanning or (self._manual_task is not None and not self._manual_task.done()):
-            return False, "already_running", 0
-        remaining = await self.cooldown_remaining_seconds()
-        if remaining > 0:
-            return False, "cooldown", remaining
-        self._last_scan_at = self._clock()
-        task = asyncio.create_task(self._guarded_scan(), name="openharness-manual-volume-scan")
-        task.add_done_callback(retrieve_exception)
-        self._manual_task = task
-        return True, "started", 0
+        async with self._trigger_lock:
+            if self.scanning or (self._manual_task is not None and not self._manual_task.done()):
+                return False, "already_running", 0
+            remaining = await self.cooldown_remaining_seconds()
+            if self.scanning:
+                return False, "already_running", 0
+            if remaining > 0:
+                return False, "cooldown", remaining
+            self._last_scan_at = self._clock()
+            task = asyncio.create_task(self._guarded_scan(), name="openharness-manual-volume-scan")
+            task.add_done_callback(retrieve_exception)
+            self._manual_task = task
+            return True, "started", 0
 
     async def status(self) -> dict[str, object]:
         last_at = self._last_scan_at

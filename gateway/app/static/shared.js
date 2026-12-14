@@ -52,7 +52,9 @@ async function request(url, options) {
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({}));
     const detail = typeof body.detail === "string" ? body.detail : "";
-    throw new Error(detail ? `${resp.status} ${detail}` : `HTTP ${resp.status}`);
+    const error = new Error(detail ? `${resp.status} ${detail}` : `HTTP ${resp.status}`);
+    error.body = body;
+    throw error;
   }
   return resp;
 }
@@ -71,6 +73,16 @@ export async function sendJson(url, method, payload) {
   });
   if (!resp) return null;
   return resp.status === 204 ? {} : resp.json();
+}
+
+export async function sleepIdleRole(role) {
+  if (!role || !window.confirm(`确定安全休眠角色「${role}」的所有空闲容器？忙碌或状态未知的容器会跳过。`)) {
+    return null;
+  }
+  const result = await sendJson(`/api/admin/roles/${encodeURIComponent(role)}/sleep-idle`, "POST");
+  if (!result) return null;
+  const { stopped = [], skipped = [], failed = [] } = result;
+  return `角色「${role}」已休眠 ${stopped.length} 个空闲容器，跳过 ${skipped.length} 个，失败 ${failed.length} 个。`;
 }
 
 export function qs(params) {

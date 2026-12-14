@@ -629,10 +629,79 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 
-.ops-btns {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
+.ops-cell {
+  position: sticky;
+  right: 0;
+  width: 1%;
+  padding: 0.2rem 0.55rem;
+  text-align: center;
+  box-shadow: -1px 0 var(--border);
+}
+
+td.ops-cell {
+  background: var(--surface);
+}
+
+.ops-cell:focus-within {
+  z-index: 6;
+}
+
+.ops-trigger {
+  min-height: 1.75rem;
+  min-width: 2.25rem;
+  padding: 0 0.35rem;
+  font-size: 1.15rem;
+  line-height: 1;
+}
+
+.ops-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ops-panel {
+  position: fixed;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(12rem, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  text-align: left;
+}
+
+.ops-panel strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  padding: 0.4rem 0.6rem;
+  font-size: 0.82rem;
+}
+
+.ops-panel .btn {
+  width: 100%;
+  justify-content: flex-start;
+  border: 0;
+  padding: 0.5rem 0.6rem;
+}
+
+.ops-panel .btn-danger {
+  margin-top: 0.25rem;
+  box-shadow: 0 -1px var(--border);
+}
+
+.ops-panel .btn-danger:hover {
+  background: var(--bad-soft);
+}
+
+@media (pointer: coarse) {
+  .ops-trigger, .ops-panel .btn { min-height: 2.5rem; }
 }
 
 .storage-grid {

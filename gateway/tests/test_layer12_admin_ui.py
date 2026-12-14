@@ -336,6 +336,20 @@ def test_the_launching_page_waits_for_a_click_before_it_starts_anything() -> Non
 # --- the console page and the old address -------------------------------------------
 
 
+async def test_admin_logout_returns_to_login_and_revokes_session(apps: Apps) -> None:
+    async with running(apps().app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        headers = {**ORIGIN, "accept": "text/html,application/xhtml+xml"}
+        page = await client.get("/admin", headers=headers)
+        assert 'method="post" action="/logout"' in page.text
+        cookie = page.request.headers["cookie"]
+        logout = await client.post("/logout", headers=headers, follow_redirects=False)
+        assert (logout.status_code, logout.headers["location"]) == (303, "/login")
+        assert "max-age=0" in logout.headers["set-cookie"].lower()
+        assert (await client.get("/login")).status_code == 200
+        assert (await client.get("/api/me", headers={"cookie": cookie})).status_code == 401
+
+
 async def test_the_console_page_is_one_entry_and_the_old_address_leads_to_it(apps: Apps) -> None:
     h = apps()
     async with running(h.app) as client:
@@ -351,12 +365,11 @@ async def test_the_console_page_is_one_entry_and_the_old_address_leads_to_it(app
         assert 'src="/static/admin.js"' in page.text
         assert "/static/owh.css" in page.text
         assert "<strong>管理员</strong>" in page.text
-        # Four views, and no timer: the page does not poll.
-        for view in ("containers", "tokens", "accounts", "audit"):
+        for view in ("containers", "tokens", "accounts", "presets", "audit"):
             assert f'id="view-{view}"' in page.text
         script = (STATIC_DIR / "admin.js").read_text(encoding="utf-8")
         assert "setInterval" not in script
-        # No container control is offered to an admin on this page.
+        # Admin actions must never point at the operator's own workspace.
         for absent in ("/api/me/container/restart", "/api/me/container/launch"):
             assert absent not in script
         # The column counts requests and long-lived connections; "在途" read as "tasks in progress".

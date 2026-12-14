@@ -8,11 +8,13 @@ import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import docker.errors
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from app.audit import AuditStore
 from app.auth.local_db import LocalDBAuth
@@ -21,7 +23,7 @@ from app.db.database import Database, to_naive_utc
 from app.db.models import AuditLog, VolumeUsageCache
 from app.main import create_app
 from app.presets.injector import PresetInjector
-from app.presets.manager import PresetManager
+from app.presets.manager import PresetLoadError, PresetManager
 from app.presets.schemas import ContainerLaunchSpec
 from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import (
@@ -30,6 +32,7 @@ from app.runtime.base import (
     USER_LABEL,
     VOLUME_HELPER_LABEL,
     VOLUME_HELPER_VALUE,
+    BackendError,
     ContainerShellExistsError,
     ContainerStillRunningError,
     Endpoint,
@@ -526,7 +529,6 @@ def _build_ops_app(
     *,
     dsh_handler: Any,
     clock: _Clock,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     presets = tmp_path / "presets"
     shutil.copytree(SEED_PRESETS / "default", presets / "default")
@@ -612,7 +614,7 @@ async def test_admin_ops_single_container_and_role_batch_and_logs(
         )
 
     app, rt, store, handshake, probe_client = _build_ops_app(
-        tmp_path, database, dsh_handler=dsh, clock=clock, monkeypatch=monkeypatch
+        tmp_path, database, dsh_handler=dsh, clock=clock
     )
     try:
         async with app.router.lifespan_context(app):
@@ -655,6 +657,15 @@ async def test_admin_ops_single_container_and_role_batch_and_logs(
 
                 # Safe sleep succeeds when idle; safe restart succeeds and ensures running.
                 dsh.current_busy = False  # type: ignore[attr-defined]
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        "app.routes.admin_ops.render_user_spec",
+                        AsyncMock(side_effect=PresetLoadError("broken preset")),
+                    )
+                    failed = await client.post(f"/api/admin/containers/{alice.user_id}/restart")
+                    assert failed.status_code == 503
+                    assert alice.user_id not in rt.stop_calls
+                monkeypatch.setattr(auth, "list_users", AsyncMock(side_effect=AssertionError("full scan")))
                 res_restart = await client.post(f"/api/admin/containers/{alice.user_id}/restart")
                 assert res_restart.status_code == 200
                 assert rt.ensure_calls == [(alice.user_id, "default")]
@@ -664,6 +675,7 @@ async def test_admin_ops_single_container_and_role_batch_and_logs(
                 res_disabled = await client.post(f"/api/admin/containers/{bob.user_id}/restart")
                 assert res_disabled.status_code == 409
 
+                auth.list_users.assert_not_awaited()
                 # Redacted tail logs scrub token and write audit.
                 res_logs = await client.get(f"/api/admin/containers/{alice.user_id}/logs?lines=50")
                 assert res_logs.status_code == 200
@@ -704,120 +716,167 @@ async def test_admin_ops_single_container_and_role_batch_and_logs(
         await probe_client.aclose()
 
 
-async def test_admin_ops_storage_and_high_risk_volume_delete_and_audit_survival(
-    tmp_path: Path, database: Database, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+async def storage_admin(tmp_path: Path, database: Database):
     await database.migrate()
-    clock = _Clock()
-    # Even if helper FS reports 90% free, host disk alert MUST strictly reflect data_dir!
-    Usage = type(shutil.disk_usage(tmp_path))
-    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(total=1000, used=850, free=150))
-
-    app, rt, store, _hs, probe_client = _build_ops_app(
-        tmp_path,
-        database,
-        dsh_handler=lambda _r: httpx.Response(
-            200, json={"type": "server-response", "result": {"ok": True, "value": {"items": []}}}
-        ),
-        clock=clock,
-        monkeypatch=monkeypatch,
+    app, rt, _, _, probe = _build_ops_app(
+        tmp_path, database, dsh_handler=lambda _: httpx.Response(500), clock=_Clock()
     )
     try:
         async with app.router.lifespan_context(app):
-            rt.add_container("u-run", state="running")
-            rt.add_container("u-stop", state="exited")
             rt.volumes["u-orphan"] = ManagedVolume("u-orphan", volume_name("u-orphan"))
-            await app.state.volume_store.upsert(
-                VolumeMeasurement("u-orphan", volume_name("u-orphan"), 3000 * 1024 * 1024, 500, 10**12, 9 * 10**11, 120),
-                scanned_at=START,
-            )
-
             async with AsyncClient(
-                transport=ASGITransport(app=app),
-                base_url="http://test",
-                headers={"origin": "http://test"},
+                transport=ASGITransport(app=app), base_url="http://test", headers={"origin": "http://test"}
             ) as client:
                 await _login_admin(client)
-
-                # Overview exposes disk_alert + retention days.
-                ov = (await client.get("/api/admin/overview")).json()
-                assert ov["disk_alert"]["level"] == "warn"
-                assert ov["container_runs_retention_days"] == 90
-
-                # Storage lists all 3 volumes (running, stopped, none) sorted by size desc, unscanned last.
-                st = (await client.get("/api/admin/storage")).json()
-                assert st["host_disk"]["level"] == "warn"
-                assert [v["user_id"] for v in st["volumes"]] == ["u-orphan", "u-run", "u-stop"]
-                assert st["volumes"][0]["can_delete"] is True
-                assert st["volumes"][0]["high_usage"] is True
-                assert st["volumes"][1]["can_delete"] is False
-                assert st["volumes"][1]["bytes_used"] is None
-
-                # Delete refuses running or stopped shell with 409; refuses bad confirm/reason with 400.
-                assert (
-                    await client.post(
-                        "/api/admin/volumes/u-run/delete",
-                        json={"confirm_user_id": "u-run", "reason": "cleanup"},
-                    )
-                ).status_code == 409
-                assert (
-                    await client.post(
-                        "/api/admin/volumes/u-stop/delete",
-                        json={"confirm_user_id": "u-stop", "reason": "cleanup"},
-                    )
-                ).status_code == 409
-                assert (
-                    await client.post(
-                        "/api/admin/volumes/u-orphan/delete",
-                        json={"confirm_user_id": "wrong", "reason": "cleanup"},
-                    )
-                ).status_code == 400
-                assert (
-                    await client.post(
-                        "/api/admin/volumes/u-orphan/delete",
-                        json={"confirm_user_id": "u-orphan", "reason": "   "},
-                    )
-                ).status_code == 400
-
-                # Compliant delete succeeds, clears cache row, and writes permanent audit row.
-                ok = await client.post(
-                    "/api/admin/volumes/u-orphan/delete",
-                    json={"confirm_user_id": "u-orphan", "reason": "离职清理"},
-                )
-                assert ok.status_code == 200
-                assert rt.delete_volume_calls == ["u-orphan"]
-                assert "u-orphan" not in await app.state.volume_store.list_all()
-
-                # Age the audit row beyond retention and prune(): volume.delete MUST survive!
-                audit: AuditStore = app.state.audit
-                async with database.session_factory() as session:
-                    rows = (await session.scalars(
-                        __import__("sqlalchemy").select(AuditLog)
-                    )).all()
-                    for row in rows:
-                        row.created_at = to_naive_utc(START - timedelta(days=90))
-                    await session.commit()
-                await audit.prune(before=START - timedelta(days=30))
-                remaining = await audit.recent(limit=20)
-                assert [(r.action, r.target, r.detail) for r in remaining] == [
-                    ("volume.delete", "u-orphan", "reason=离职清理")
-                ]
-
-                # Admin console HTML exposes Layer 13a controls without HTML sinks or polling.
-                page = await client.get("/admin", headers={"accept": "text/html"})
-                assert page.status_code == 200
-                for marker in (
-                    "容器与运维",
-                    'id="disk-alert"',
-                    'id="storage-panel"',
-                    'id="log-dialog"',
-                    'id="delete-volume-dialog"',
-                    'id="p-notice-sleep"',
-                    'id="c-role-sleep"',
-                ):
-                    assert marker in page.text
+                yield app, rt, client
     finally:
-        await probe_client.aclose()
+        await probe.aclose()
+
+
+async def test_storage_overview(storage_admin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, rt, client = storage_admin
+    # Even if helper FS reports 90% free, host disk alert MUST strictly reflect data_dir!
+    Usage = type(shutil.disk_usage(tmp_path))
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(total=1000, used=850, free=150))
+    rt.add_container("u-run", state="running")
+    rt.add_container("u-stop", state="exited")
+    await app.state.volume_store.upsert(
+        VolumeMeasurement("u-orphan", volume_name("u-orphan"), 3000 * 1024 * 1024, 500, 10**12, 9 * 10**11, 120),
+        scanned_at=START,
+    )
+    # Overview exposes disk_alert + retention days.
+    ov = (await client.get("/api/admin/overview")).json()
+    assert ov["disk_alert"]["level"] == "warn"
+    assert ov["container_runs_retention_days"] == 90
+
+    # Storage lists all 3 volumes (running, stopped, none) sorted by size desc, unscanned last.
+    st = (await client.get("/api/admin/storage")).json()
+    assert st["host_disk"]["level"] == "warn"
+    assert [v["user_id"] for v in st["volumes"]] == ["u-orphan", "u-run", "u-stop"]
+    assert st["volumes"][0]["can_delete"] is True
+    assert st["volumes"][0]["high_usage"] is True
+    assert st["volumes"][1]["can_delete"] is False
+    assert st["volumes"][1]["bytes_used"] is None
+
+
+async def test_volume_delete_gates(storage_admin) -> None:
+    _, rt, client = storage_admin
+    rt.add_container("u-run", state="running")
+    rt.add_container("u-stop", state="exited")
+    for uid, confirm, reason, expected in (
+        ("u-run", "u-run", "cleanup", 409),
+        ("u-stop", "u-stop", "cleanup", 409),
+        ("u-orphan", "wrong", "cleanup", 400),
+        ("u-orphan", "u-orphan", "   ", 400),
+    ):
+        result = await client.post(
+            f"/api/admin/volumes/{uid}/delete", json={"confirm_user_id": confirm, "reason": reason},
+        )
+        assert result.status_code == expected
+    assert rt.delete_volume_calls == []
+
+
+async def test_volume_delete_and_audit_survival(storage_admin, database: Database) -> None:
+    app, rt, client = storage_admin
+    await app.state.volume_store.record_error("u-orphan", volume_name("u-orphan"), "offline", scanned_at=START)
+    assert "u-orphan" in await app.state.volume_store.list_all()
+    # Compliant delete succeeds, clears cache row, and writes permanent audit row.
+    ok = await client.post(
+        "/api/admin/volumes/u-orphan/delete",
+        json={"confirm_user_id": "u-orphan", "reason": "离职清理"},
+    )
+    assert ok.status_code == 200
+    assert rt.delete_volume_calls == ["u-orphan"]
+    assert "u-orphan" not in await app.state.volume_store.list_all()
+
+    # Age the audit row beyond retention and prune(): volume.delete MUST survive!
+    audit: AuditStore = app.state.audit
+    async with database.session_factory() as session:
+        rows = (await session.scalars(
+            select(AuditLog)
+        )).all()
+        for row in rows:
+            row.created_at = to_naive_utc(START - timedelta(days=90))
+        await session.commit()
+    await audit.prune(before=START - timedelta(days=30))
+    remaining = await audit.recent(limit=20)
+    assert [r.action for r in remaining] == ["volume.delete", "volume.delete.requested"]
+    assert remaining[0].detail == remaining[1].detail
+    assert all(r.target == "u-orphan" and "reason=离职清理" in r.detail for r in remaining)
+
+
+async def test_admin_ops_controls(storage_admin) -> None:
+    _, _, client = storage_admin
+    # Admin console HTML exposes Layer 13a controls without HTML sinks or polling.
+    page = await client.get("/admin", headers={"accept": "text/html"})
+    assert page.status_code == 200
+    for marker in (
+        "容器与运维",
+        'id="disk-alert"',
+        'id="storage-panel"',
+        'id="log-dialog"',
+        'id="delete-volume-dialog"',
+        'id="p-notice-sleep"',
+        'id="c-role-sleep"',
+    ):
+        assert marker in page.text
+
+
+@pytest.mark.parametrize("fault", ["intent", "result", "cache", "backend"])
+async def test_volume_delete_failure_boundaries(storage_admin, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    app, rt, client = storage_admin
+    uid = "u-orphan"
+    audit = app.state.audit
+    record = audit.record
+
+    async def fail_selectively(**kwargs: Any) -> None:
+        if kwargs["action"] == {"intent": "volume.delete.requested", "result": "volume.delete"}.get(fault):
+            raise RuntimeError("database offline")
+        await record(**kwargs)
+
+    monkeypatch.setattr(audit, "record", fail_selectively)
+    cache = AsyncMock(side_effect=RuntimeError("cache offline") if fault == "cache" else None)
+    monkeypatch.setattr(app.state.volume_store, "delete", cache)
+    if fault == "backend":
+        monkeypatch.setattr(rt, "delete_volume", AsyncMock(side_effect=ContainerShellExistsError(uid)))
+    res = await client.post(
+        f"/api/admin/volumes/{uid}/delete", json={"confirm_user_id": uid, "reason": "test"}
+    )
+    actions = [r.action for r in await audit.recent(target=uid)]
+    assert res.status_code == {"intent": 503, "result": 500, "cache": 200, "backend": 409}[fault]
+    assert actions == {
+        "intent": [],
+        "result": ["volume.delete.requested"],
+        "cache": ["volume.delete", "volume.delete.requested"],
+        "backend": ["volume.delete.failed", "volume.delete.requested"],
+    }[fault]
+    deleted = fault in {"cache", "result"}
+    assert (uid not in rt.volumes) == deleted
+    assert cache.await_count == int(deleted)
+    if fault == "result":
+        assert res.json()["status"] == "deleted"
+        assert "请勿重试" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("error", [BackendError("offline"), NotImplementedError(), RuntimeError("fail")])
+async def test_volume_scan_releases_busy_state_on_list_error(error: Exception) -> None:
+    runtime = AsyncMock()
+    runtime.list_managed_volumes.side_effect = [error, []]
+    store = AsyncMock()
+    store.latest_scanned_at.return_value = None
+    cfg = Settings(cookie_secure=True, _env_file=None)
+    scanner = VolumeScanner(runtime, store, cfg, image_resolver=lambda: IMAGE)
+    await scanner._guarded_scan()
+    assert not scanner.scanning
+    try:
+        results = await asyncio.gather(scanner.trigger_manual_scan(), scanner.trigger_manual_scan())
+        assert sum(started for started, _, _ in results) == 1
+        await scanner._manual_task
+        assert runtime.list_managed_volumes.await_count == 2
+        assert not scanner.scanning
+    finally:
+        await scanner.aclose()
 
 
 def test_static_js_remains_free_of_html_sinks_and_polling() -> None:

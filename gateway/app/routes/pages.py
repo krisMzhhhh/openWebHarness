@@ -14,9 +14,15 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 
+from fastapi import Request
+
 from app.config import Settings
 
 _TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+
+
+def accepts_html(request: Request) -> bool:
+    return "text/html" in request.headers.get("accept", "").lower()
 
 
 @lru_cache(maxsize=None)

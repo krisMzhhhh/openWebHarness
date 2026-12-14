@@ -14,7 +14,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import case, delete, func, select
@@ -90,23 +90,36 @@ def _build_duration_stats(
     )
 
 
-def _duration_summary_select(now_utc: datetime):
+def _duration_summary_select(now_utc: datetime, window_days: int | None):
     now_str = to_naive_utc(now_utc).strftime("%Y-%m-%d %H:%M:%S.%f")
     end_expr = func.coalesce(ContainerRun.stopped_at, now_str)
+    start = func.julianday(ContainerRun.started_at)
+    end = func.julianday(end_expr)
+    if window_days is not None:
+        # Clip the aggregate only. An open run keeps its real start for current_run_seconds.
+        cutoff = to_naive_utc(now_utc - timedelta(days=window_days))
+        start = func.max(start, func.julianday(cutoff))
+        end = func.min(end, func.julianday(now_str))
     row_seconds = func.max(
         0.0,
-        (func.julianday(end_expr) - func.julianday(ContainerRun.started_at)) * 86400.0,
+        (end - start) * 86400.0,
     )
     open_started = case(
         (ContainerRun.stopped_at.is_(None), ContainerRun.started_at),
         else_=None,
     )
-    return select(
+    stmt = select(
         ContainerRun.user_id,
         func.coalesce(func.sum(row_seconds), 0.0),
         func.count(ContainerRun.id),
         func.max(open_started),
     )
+    if window_days is not None:
+        stmt = stmt.where(
+            ContainerRun.started_at <= to_naive_utc(now_utc),
+            ContainerRun.stopped_at.is_(None) | (ContainerRun.stopped_at > cutoff),
+        )
+    return stmt
 
 
 class RunDurationStore:
@@ -284,11 +297,11 @@ class RunDurationStore:
         return ReconcileDurationReport(opened=opened, closed=closed)
 
     async def summary_for_user(
-        self, user_id: str, *, now: datetime | None = None
+        self, user_id: str, *, now: datetime | None = None, window_days: int | None = None
     ) -> UserDurationStats:
         now_utc = self._now_utc(now)
         stmt = (
-            _duration_summary_select(now_utc)
+            _duration_summary_select(now_utc, window_days)
             .where(ContainerRun.user_id == user_id)
             .group_by(ContainerRun.user_id)
         )
@@ -305,10 +318,10 @@ class RunDurationStore:
         return _build_duration_stats(row[0], row[1], row[2], row[3], now_utc)
 
     async def summary_all(
-        self, *, now: datetime | None = None
+        self, *, now: datetime | None = None, window_days: int | None = None
     ) -> dict[str, UserDurationStats]:
         now_utc = self._now_utc(now)
-        stmt = _duration_summary_select(now_utc).group_by(ContainerRun.user_id)
+        stmt = _duration_summary_select(now_utc, window_days).group_by(ContainerRun.user_id)
         async with self._db.session_factory() as session:
             rows = (await session.execute(stmt)).all()
         return {

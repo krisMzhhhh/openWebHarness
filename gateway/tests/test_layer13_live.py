@@ -31,8 +31,6 @@ from app.presets.manager import PresetManager
 from app.proxy.handshake import HandshakeManager
 from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import (
-    MANAGED_BY,
-    MANAGED_BY_LABEL,
     VOLUME_HELPER_LABEL,
     VOLUME_HELPER_VALUE,
     ContainerShellExistsError,
@@ -43,7 +41,7 @@ from app.runtime.base import (
 )
 from app.runtime.duration import RunDurationStore
 from app.runtime.safe_sleep import SafeSleepOutcome, safe_sleep_container
-from tests._identity_fixtures import id_number_for
+from tests._identity_fixtures import account_fields, id_number_for
 from tests._live_stack import DSH_IMAGE as IMAGE
 from tests._live_stack import (
     GATEWAY_IMAGE,
@@ -53,6 +51,7 @@ from tests._live_stack import (
     StubLlm as _StubLlm,
     cleanup,
     connect_engine,
+    drop_volume,
     exec_in as _exec,
     is_ours as _is_ours,
     llm_door,
@@ -63,11 +62,11 @@ from tests._live_stack import (
 
 pytestmark = live_mark
 
-PREFIX = "l13live"
+PREFIX = f"l13live-{uuid4().hex[:10]}"
 NETWORK = f"{PREFIX}-open"
 LABELS = {"managed-by": f"openharness-{PREFIX}"}
-ALICE = "l13live-a"
-BOB = "l13live-b"
+ALICE = f"{PREFIX}-a"
+BOB = f"{PREFIX}-b"
 USERS = (ALICE, BOB)
 SUBKEY = "sk-live-test-dummy"
 GATEWAY_SECRET = b"l13live-unit-test-secret-0123456789abcdef"
@@ -124,12 +123,7 @@ def _drop_shells(client: docker.DockerClient) -> None:
                 c.remove(force=True, v=True)
         except NotFound:
             pass
-        try:
-            v = client.volumes.get(volume_name(user_id))
-            if (v.attrs.get("Labels") or {}).get(MANAGED_BY_LABEL) == MANAGED_BY:
-                v.remove(force=True)
-        except NotFound:
-            pass
+        drop_volume(client, user_id)
 
 
 @pytest.fixture(scope="module")
@@ -141,7 +135,6 @@ def live(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveRig]:
         pytest.skip("data/presets/default/preset.yaml is missing")
     workdir = tmp_path_factory.mktemp("l13-live")
     spec = PresetInjector(PresetManager(presets), workdir / "rendered").render("default")
-    cleanup(client, PREFIX)
     client.networks.create(NETWORK, labels=LABELS)
     relays = ShellRelays(client, NETWORK, LABELS, PREFIX)
     for user_id in USERS:
@@ -263,7 +256,7 @@ async def test_live_redacted_logs_and_volume_measure_and_gated_delete(
         assert measurement.file_count >= 1
         # Helper container must be cleaned up and never use managed-by=openharness.
         assert live.client.containers.list(
-            all=True, filters={"label": f"{VOLUME_HELPER_LABEL}={VOLUME_HELPER_VALUE}"}
+            all=True, filters={"label": f"{VOLUME_HELPER_LABEL}={VOLUME_HELPER_VALUE}", "name": f"owh-volprobe-{PREFIX}-"}
         ) == []
         assert all(c.user_id == ALICE for c in await gw.backend.list_managed())
 
@@ -372,6 +365,7 @@ async def test_live_safe_sleep_skips_busy_dsh_turn(
         await gw.aclose()
 
 
+@pytest.mark.usefixtures("named_test_accounts")
 async def test_live_admin_api_end_to_end_ops_flow(
     live: LiveRig, tmp_path: Path
 ) -> None:
@@ -422,6 +416,10 @@ async def test_live_admin_api_end_to_end_ops_flow(
     )
     try:
         async with app.router.lifespan_context(app):
+            account = await app.state.auth.create_user(
+                **account_fields(ALICE), password="alice-test-123", role="default"
+            )
+            assert account.user_id == ALICE
             spec = injector.render_for_user("default", ALICE)
             await backend.ensure_running(ALICE, role="default", spec=spec)
 
@@ -500,7 +498,7 @@ async def test_live_admin_api_end_to_end_ops_flow(
                 await app.state.audit.prune(before=datetime.now(timezone.utc) - timedelta(days=30))
                 remaining = await app.state.audit.recent(limit=20)
                 assert any(
-                    r.action == "volume.delete" and r.target == ALICE and r.detail == "reason=live e2e"
+                    r.action == "volume.delete" and r.target == ALICE and (r.detail or "").endswith(" reason=live e2e")
                     for r in remaining
                 )
     finally:

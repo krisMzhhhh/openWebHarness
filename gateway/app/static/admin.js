@@ -17,6 +17,7 @@ import {
   qs,
   sendJson,
   showError,
+  sleepIdleRole,
 } from "./shared.js";
 
 const errorEl = $("error");
@@ -155,6 +156,7 @@ const opsNoticeEl = $("c-ops-notice");
 const opsErrorEl = $("c-ops-error");
 const roleBatchSelect = $("c-role-select");
 const roleBatchBtn = $("c-role-sleep");
+let containerRows = [];
 
 function clearOpsBanners() {
   opsNoticeEl.hidden = true;
@@ -169,7 +171,7 @@ function showOpsNotice(text) {
 
 function showOpsError(err) {
   opsNoticeEl.hidden = true;
-  opsErrorEl.textContent = `操作未执行：${err && err.message ? err.message : String(err)}`;
+  opsErrorEl.textContent = err.body?.detail || err.message || String(err);
   opsErrorEl.hidden = false;
 }
 
@@ -284,6 +286,80 @@ async function runContainerAction(url, body, okMessage) {
   }
 }
 
+// Only build the actions for the open row. Fixed positioning escapes the scrolling table.
+let activeOps = null;
+
+function closeContainerActions(restoreFocus = false) {
+  if (!activeOps) return;
+  const { trigger, panel } = activeOps;
+  activeOps = null;
+  trigger.setAttribute("aria-expanded", "false");
+  panel.remove();
+  if (restoreFocus) trigger.focus({ preventScroll: true });
+}
+
+function toggleContainerActions(trigger, item, display) {
+  const same = activeOps?.trigger === trigger;
+  closeContainerActions();
+  if (same) return;
+
+  const root = `/api/admin/containers/${encodeURIComponent(item.user_id)}`;
+  const panel = el("div", { class: "ops-panel", role: "group", "aria-label": "容器操作" },
+    el("strong", { text: display, title: item.user_id })
+  );
+  function action(text, run, danger = false) {
+    panel.append(el("button", {
+      type: "button", class: danger ? "btn btn-danger" : "btn", text,
+      onclick: () => {
+        closeContainerActions(true);
+        run();
+      },
+    }));
+  }
+  action("查看日志", () => openLogDialog(item.user_id));
+  if (item.state === "running") {
+    action("安全休眠", () => runContainerAction(`${root}/sleep`, undefined, `已安全休眠 ${display} 的容器。`));
+    action("安全重启", () => runContainerAction(`${root}/restart`, undefined, `已安全重启 ${display} 的容器并应用最新预设。`));
+    action("强制停止", () => {
+      if (!window.confirm(`确定强制停止 ${display}（${item.user_id}）的容器？正在运行的对话会被立即中断，个人卷会保留。`)) return;
+      runContainerAction(`${root}/force-stop`, { confirm: true, reason: "admin_console_force_stop" },
+        `已强制停止 ${display} 的容器。`);
+    }, true);
+  } else if (["exited", "created", "dead"].includes(item.state)) {
+    action("删除容器壳", () => {
+      if (!window.confirm(`确定删除 ${display}（${item.user_id}）的已停止容器壳？个人卷数据会保留。`)) return;
+      runContainerAction(`${root}/remove-shell`, { confirm: true }, `已删除 ${display} 的容器壳（个人卷已保留）。`);
+    }, true);
+  }
+
+  trigger.after(panel);
+  trigger.setAttribute("aria-expanded", "true");
+  const rect = trigger.getBoundingClientRect();
+  activeOps = { trigger, panel, rect };
+  const below = rect.bottom + 5;
+  const top = below + panel.offsetHeight <= window.innerHeight - 8 ? below : rect.top - panel.offsetHeight - 5;
+  panel.style.top = `${Math.max(8, top)}px`;
+  panel.style.left = `${Math.max(8, rect.right - panel.offsetWidth)}px`;
+  panel.querySelector("button").focus({ preventScroll: true });
+}
+
+function dismissOutsideOps(event) {
+  if (activeOps && !activeOps.trigger.parentElement.contains(event.target)) closeContainerActions();
+}
+document.addEventListener("pointerdown", dismissOutsideOps);
+document.addEventListener("focusin", dismissOutsideOps);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeContainerActions(true);
+});
+window.addEventListener("resize", () => closeContainerActions());
+document.addEventListener("scroll", (event) => {
+  if (!activeOps || activeOps.panel.contains(event.target)) return;
+  // A scroll queued before the click may arrive after the panel opens.
+  const { trigger, rect } = activeOps;
+  const current = trigger.getBoundingClientRect();
+  if (current.top !== rect.top || current.left !== rect.left) closeContainerActions();
+}, true);
+
 async function loadContainers() {
   clearOpsBanners();
   const [data, storage] = await Promise.all([
@@ -301,16 +377,19 @@ async function loadContainers() {
   $("c-stopped").textContent = String(data.totals.stopped);
   $("c-evictions").textContent = fmtInt(data.lru_evictions_total);
 
-  const roleSet = new Set(roles.map((r) => r.name));
-  for (const item of data.containers) {
-    if (item.role) roleSet.add(item.role);
+  containerRows = data.containers;
+  const counts = new Map(roles.map((r) => [r.name, 0]));
+  for (const { role } of containerRows) {
+    if (role) counts.set(role, (counts.get(role) || 0) + 1);
   }
   const prevRole = roleBatchSelect.value;
   roleBatchSelect.replaceChildren(
-    ...[...roleSet].sort().map((r) => el("option", { value: r, text: r }))
+    el("option", { value: "", text: `全部角色（${containerRows.length}）` }),
+    ...[...counts.keys()].sort().map((role) =>
+      el("option", { value: role, text: `${role}（${counts.get(role)}）` })
+    )
   );
-  if (prevRole && roleSet.has(prevRole)) roleBatchSelect.value = prevRole;
-  roleBatchBtn.disabled = !roleBatchSelect.value;
+  if (counts.has(prevRole)) roleBatchSelect.value = prevRole;
 
   const reaper = data.reaper;
   const activity = reaper && reaper.activity;
@@ -338,91 +417,35 @@ async function loadContainers() {
       `停机 ${reaper.stopped_remove_hours} 小时清壳`;
   }
 
+  renderContainerRows();
+  renderStoragePanel(storage);
+}
+
+function updateRoleSleepButton() {
+  const role = roleBatchSelect.value;
+  roleBatchBtn.disabled = roleBatchSelect.disabled || !role ||
+    !containerRows.some((item) => item.role === role && item.state === "running");
+}
+
+function renderContainerRows() {
+  closeContainerActions();
+  updateRoleSleepButton();
+  const role = roleBatchSelect.value;
+  const rows = role ? containerRows.filter((item) => item.role === role) : containerRows;
   const body = $("containers");
   body.replaceChildren(
-    ...data.containers.map((item) => {
+    ...rows.map((item) => {
       const [label, tone] = STATE[item.state] || [item.state, "badge-warn"];
       const inFlight =
         item.open_streams > 0
           ? `${item.active_requests ?? 0}（长连接 ${item.open_streams}）`
           : String(item.active_requests ?? item.in_flight);
       const display = nameOf(item.user_id);
-      const ops = el("div", { class: "ops-btns" });
-      if (item.state === "running") {
-        ops.append(
-          el("button", {
-            class: "btn btn-small",
-            type: "button",
-            text: "安全休眠",
-            onclick: () =>
-              runContainerAction(
-                `/api/admin/containers/${encodeURIComponent(item.user_id)}/sleep`,
-                undefined,
-                `已安全休眠 ${display} 的容器。`
-              ),
-          }),
-          el("button", {
-            class: "btn btn-small",
-            type: "button",
-            text: "安全重启",
-            onclick: () =>
-              runContainerAction(
-                `/api/admin/containers/${encodeURIComponent(item.user_id)}/restart`,
-                undefined,
-                `已安全重启 ${display} 的容器并应用最新预设。`
-              ),
-          }),
-          el("button", {
-            class: "btn btn-small btn-danger",
-            type: "button",
-            text: "强停",
-            onclick: () => {
-              if (
-                !window.confirm(
-                  `确定强制停止 ${display}（${item.user_id}）的容器？正在运行的对话会被立即中断，个人卷会保留。`
-                )
-              ) {
-                return;
-              }
-              runContainerAction(
-                `/api/admin/containers/${encodeURIComponent(item.user_id)}/force-stop`,
-                { confirm: true, reason: "admin_console_force_stop" },
-                `已强制停止 ${display} 的容器。`
-              );
-            },
-          })
-        );
-      } else {
-        ops.append(
-          el("button", {
-            class: "btn btn-small btn-danger",
-            type: "button",
-            text: "删壳",
-            onclick: () => {
-              if (
-                !window.confirm(
-                  `确定删除 ${display}（${item.user_id}）的已停止容器壳？个人卷数据完整保留，下次访问或清理卷前需要此操作。`
-                )
-              ) {
-                return;
-              }
-              runContainerAction(
-                `/api/admin/containers/${encodeURIComponent(item.user_id)}/remove-shell`,
-                { confirm: true },
-                `已删除 ${display} 的容器壳（个人卷已保留）。`
-              );
-            },
-          })
-        );
-      }
-      ops.append(
-        el("button", {
-          class: "btn btn-small",
-          type: "button",
-          text: "日志",
-          onclick: () => openLogDialog(item.user_id),
-        })
-      );
+      const ops = el("button", {
+        type: "button", class: "btn ops-trigger", text: "⋯",
+        "aria-label": `${display} 的容器操作`, "aria-expanded": "false",
+        onclick: () => toggleContainerActions(ops, item, display),
+      });
 
       return el(
         "tr",
@@ -455,33 +478,32 @@ async function loadContainers() {
         el("td", { text: item.preset_hash ? item.preset_hash.slice(0, 12) : "—", title: item.preset_hash || undefined }),
         el("td", { text: fmtShort(item.created_at), title: fmtTime(item.created_at) }),
         el("td", { text: fmtShort(item.finished_at), title: fmtTime(item.finished_at) }),
-        el("td", null, ops)
+        el("td", { class: "ops-cell" }, ops)
       );
     })
   );
-  if (!data.containers.length) body.append(emptyRow("还没有容器"));
-  renderStoragePanel(storage);
+  if (!rows.length) body.append(emptyRow(role ? `角色「${role}」暂无容器` : "还没有容器"));
 }
 
-roleBatchBtn.addEventListener("click", async () => {
-  const role = roleBatchSelect.value;
-  if (!role) return;
-  if (!window.confirm(`确定安全休眠角色「${role}」的所有空闲容器？运行中的任务不会被中断。`)) {
-    return;
-  }
+roleBatchSelect.addEventListener("change", () => {
   clearOpsBanners();
+  renderContainerRows();
+});
+
+roleBatchBtn.addEventListener("click", async () => {
+  if (!roleBatchSelect.value || roleBatchBtn.disabled) return;
+  roleBatchSelect.disabled = true;
   roleBatchBtn.disabled = true;
   try {
-    const res = await sendJson(`/api/admin/roles/${encodeURIComponent(role)}/sleep-idle`, "POST");
-    if (res === null) return;
-    showOpsNotice(
-      `角色「${role}」已休眠 ${(res.stopped || []).length} 个空闲容器，跳过 ${(res.skipped || []).length} 个，失败 ${(res.failed || []).length} 个。`
-    );
+    const message = await sleepIdleRole(roleBatchSelect.value);
+    if (!message) return;
     await refresh();
+    showOpsNotice(message);
   } catch (err) {
     showOpsError(err);
   } finally {
-    roleBatchBtn.disabled = false;
+    roleBatchSelect.disabled = false;
+    updateRoleSleepButton();
   }
 });
 
@@ -539,8 +561,10 @@ $("log-close").addEventListener("click", () => logDialog.close());
 const deleteVolumeDialog = $("delete-volume-dialog");
 const deleteVolumeForm = $("dv-form");
 let pendingDeleteVolume = null;
+let deletingVolume = false;
 
 function openDeleteVolumeDialog(vol) {
+  if (deletingVolume) return;
   pendingDeleteVolume = vol;
   const user = accounts && accounts.find((item) => item.user_id === vol.user_id);
   let accountBadge;
@@ -573,7 +597,7 @@ $("dv-cancel").addEventListener("click", () => deleteVolumeDialog.close());
 
 deleteVolumeForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!pendingDeleteVolume) return;
+  if (!pendingDeleteVolume || deletingVolume) return;
   const form = deleteVolumeForm.elements;
   const confirmUserId = form.confirm_user_id.value.trim();
   const reason = form.reason.value.trim();
@@ -587,6 +611,7 @@ deleteVolumeForm.addEventListener("submit", async (event) => {
     $("dv-error").hidden = false;
     return;
   }
+  deletingVolume = true;
   try {
     const res = await sendJson(
       `/api/admin/volumes/${encodeURIComponent(pendingDeleteVolume.user_id)}/delete`,
@@ -599,7 +624,16 @@ deleteVolumeForm.addEventListener("submit", async (event) => {
     pendingDeleteVolume = null;
     await refresh();
   } catch (err) {
-    showError($("dv-error"), err);
+    if (err.body?.status === "deleted") {
+      pendingDeleteVolume = null;
+      deleteVolumeDialog.close();
+      await refresh();
+      showOpsError(err);
+    } else {
+      showError($("dv-error"), err);
+    }
+  } finally {
+    deletingVolume = false;
   }
 });
 

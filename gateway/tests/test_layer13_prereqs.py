@@ -183,6 +183,21 @@ async def test_duration_sql_aggregation_avoids_per_row_truncation_and_prunes_clo
     assert all_after["carol"].current_run_seconds == 100 * 86400
 
 
+async def test_rolling_window_clips_intervals_without_shortening_current_run(database: Database) -> None:
+    await database.migrate()
+    store = RunDurationStore(database, clock=_Clock())
+    for uid in ("open", "closed", "old"):
+        await store.record_start(uid, container_name=uid, role="default", started_at=START - timedelta(days=120))
+    await store.record_stop("closed", reason="idle", stopped_at=START - timedelta(days=1))
+    await store.record_stop("old", reason="idle", stopped_at=START - timedelta(days=90))
+    stats = await store.summary_all(window_days=90)
+    assert stats["closed"].total_run_seconds == 89 * 86400
+    assert stats["open"].total_run_seconds == 90 * 86400
+    assert stats["open"].current_run_seconds == 120 * 86400
+    assert "old" not in stats
+    assert (await store.summary_for_user("closed", window_days=7)).total_run_seconds == 6 * 86400
+
+
 async def test_reaper_prunes_closed_container_runs(
     tmp_path: Path, database: Database
 ) -> None:

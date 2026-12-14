@@ -154,7 +154,9 @@ async def overview(request: Request) -> Response:
     durations: dict[str, UserDurationStats] = {}
     if duration_store is not None:
         try:
-            durations = await duration_store.summary_all(now=tracker.now())
+            durations = await duration_store.summary_all(
+                now=tracker.now(), window_days=state.settings.container_runs_retention_days
+            )
         except Exception as exc:  # noqa: BLE001 — overview remains available even if duration query fails
             logger.warning("overview could not read container durations: %s", type(exc).__name__)
 

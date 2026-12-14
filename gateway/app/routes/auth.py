@@ -28,7 +28,7 @@ from app.auth.base import (
 )
 from app.auth.session import attach_session_cookie, clear_session_cookie
 from app.config import Settings
-from app.routes.pages import render
+from app.routes.pages import accepts_html, render
 
 logger = logging.getLogger(__name__)
 
@@ -201,12 +201,15 @@ async def login(request: Request) -> Response:
     return response
 
 
-@router.post("/logout", status_code=204)
+@router.post("/logout", status_code=204, responses={303: {"description": "Return to login"}})
 async def logout(request: Request) -> Response:
     settings: Settings = request.app.state.settings
     token = request.cookies.get(settings.effective_cookie_name)
     request.app.state.sessions.revoke(token)
-    response = Response(status_code=204, headers=_NO_STORE)
+    if accepts_html(request) and not _wants_json(request):
+        response: Response = RedirectResponse("/login", status_code=303, headers=_NO_STORE)
+    else:
+        response = Response(status_code=204, headers=_NO_STORE)
     clear_session_cookie(response, settings)
     return response
 

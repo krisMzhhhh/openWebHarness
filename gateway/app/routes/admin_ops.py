@@ -4,7 +4,7 @@ personal volume cleanup.
 
 Decoupling: communicates only through ``RuntimeBackend``, ``ActivityTracker``,
 ``RunDurationStore``, ``VolumeUsageStore``, ``VolumeScanner``, ``AuditStore``,
-``PresetInjector``, and ``UserAdminProvider``. Never imports ``docker``,
+``PresetInjector``, and ``AuthProvider``. Never imports ``docker``,
 ``sqlalchemy``, or database models directly.
 """
 
@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.audit import record_audit
+from app.auth.base import UserIdentity
 from app.presets.manager import PresetLoadError
 from app.routes.common import (
     NO_STORE,
@@ -26,7 +28,6 @@ from app.routes.common import (
     read_json_object,
     render_user_spec,
     require_admin,
-    user_admin_provider,
 )
 from app.routes.portal import map_launch_error
 from app.runtime.activity import ActivityTracker
@@ -73,43 +74,42 @@ def _ops_deps(
     return runtime, tracker
 
 
-def _invalid_user_id(app: FastAPI, user_id: str) -> Response | None:
-    max_len = app.state.settings.max_user_len
-    if not is_user_id(user_id, max_len=max_len):
-        return json_error(404, "unknown user")
-    return None
-
-
-@router.post("/api/admin/containers/{user_id}/sleep")
-async def sleep_container(user_id: str, request: Request) -> Response:
+async def _require_target_admin(request: Request, user_id: str) -> UserIdentity | Response:
     admin = await require_admin(request)
     if isinstance(admin, Response):
         return admin
-    if (err := _invalid_user_id(request.app, user_id)) is not None:
-        return err
-    deps = _ops_deps(request.app)
-    if isinstance(deps, Response):
-        return deps
-    runtime, tracker = deps
+    max_len = request.app.state.settings.max_user_len
+    if not is_user_id(user_id, max_len=max_len):
+        return json_error(404, "unknown user")
+    return admin
 
+
+async def _stop_if_idle(
+    app: FastAPI,
+    runtime: RuntimeBackend,
+    tracker: ActivityTracker,
+    user_id: str,
+    actor: str,
+    *,
+    restarting: bool = False,
+) -> Response | None:
     try:
         result = await safe_sleep_container(
             runtime,
             tracker,
             user_id,
-            reason="admin_sleep",
-            actor=admin.user_id,
-            audit=audit_store(request.app),
-            duration=getattr(request.app.state, "duration", None),
-            handshake=getattr(request.app.state, "handshake", None),
-            audit_action="admin.container_sleep",
+            reason="admin_restart" if restarting else "admin_sleep",
+            actor=actor,
+            audit=audit_store(app),
+            duration=getattr(app.state, "duration", None),
+            handshake=getattr(app.state, "handshake", None),
+            audit_action="admin.container_restart_stop" if restarting else "admin.container_sleep",
         )
     except BackendError as exc:
-        logger.warning("admin sleep failed user=%s: %s", user_id, exc)
-        return json_error(503, "容器操作失败，请稍后重试")
-
+        logger.warning("admin stop failed user=%s: %s", user_id, exc)
+        return json_error(503, "容器停机失败，请稍后重试")
     if result.outcome is SafeSleepOutcome.STOPPED:
-        return JSONResponse({"status": "stopped", "user_id": user_id}, headers=NO_STORE)
+        return None
     return JSONResponse(
         {
             "detail": _SKIP_MESSAGES.get(result.outcome, "容器当前不可休眠"),
@@ -120,13 +120,27 @@ async def sleep_container(user_id: str, request: Request) -> Response:
     )
 
 
-@router.post("/api/admin/containers/{user_id}/restart")
-async def restart_container(user_id: str, request: Request) -> Response:
-    admin = await require_admin(request)
+@router.post("/api/admin/containers/{user_id}/sleep")
+async def sleep_container(user_id: str, request: Request) -> Response:
+    admin = await _require_target_admin(request, user_id)
     if isinstance(admin, Response):
         return admin
-    if (err := _invalid_user_id(request.app, user_id)) is not None:
-        return err
+    deps = _ops_deps(request.app)
+    if isinstance(deps, Response):
+        return deps
+    runtime, tracker = deps
+
+    error = await _stop_if_idle(request.app, runtime, tracker, user_id, admin.user_id)
+    if error is not None:
+        return error
+    return JSONResponse({"status": "stopped", "user_id": user_id}, headers=NO_STORE)
+
+
+@router.post("/api/admin/containers/{user_id}/restart")
+async def restart_container(user_id: str, request: Request) -> Response:
+    admin = await _require_target_admin(request, user_id)
+    if isinstance(admin, Response):
+        return admin
     deps = _ops_deps(request.app)
     if isinstance(deps, Response):
         return deps
@@ -136,63 +150,23 @@ async def restart_container(user_id: str, request: Request) -> Response:
     if injector is None:
         return json_error(503, "preset injector unavailable")
 
-    role: str | None = None
-    user_admin = user_admin_provider(request.app)
-    if user_admin is not None:
-        user_info = next(
-            (u for u in await user_admin.list_users() if u.user_id == user_id),
-            None,
-        )
-        if user_info is not None:
-            if user_info.is_disabled:
-                return json_error(409, "该账号已停用，无法重启容器")
-            role = user_info.role
-    else:
-        auth = getattr(request.app.state, "auth", None)
-        if auth is not None:
-            identity = await auth.get_identity(user_id)
-            if identity is not None:
-                role = identity.role
-
-    if role is None:
-        try:
-            managed = await runtime.list_managed()
-        except BackendError:
-            return json_error(503, "runtime unavailable")
-        match = next((c for c in managed if c.user_id == user_id), None)
-        role = match.role if match is not None else None
-    if not role:
-        return json_error(409, "无法确定目标容器所属角色")
-
+    identity = await request.app.state.auth.get_identity(user_id)
+    if identity is None:
+        return json_error(409, "账号不存在或已停用，无法重启容器")
+    role = identity.role
     try:
-        result = await safe_sleep_container(
-            runtime,
-            tracker,
-            user_id,
-            reason="admin_restart",
-            actor=admin.user_id,
-            audit=None,
-            duration=getattr(request.app.state, "duration", None),
-            handshake=getattr(request.app.state, "handshake", None),
-        )
-    except BackendError as exc:
-        logger.warning("admin restart sleep step failed user=%s: %s", user_id, exc)
-        return json_error(503, "容器停机失败，请稍后重试")
+        spec = await render_user_spec(request.app, injector, role, user_id)
+    except (BackendError, OSError, ValueError) as exc:
+        logger.warning("restart preflight failed user=%s: %s", user_id, type(exc).__name__)
+        return json_error(503, "启动配置准备失败，未停止容器，请检查角色预设")
 
-    if result.outcome is not SafeSleepOutcome.STOPPED:
-        return JSONResponse(
-            {
-                "detail": _SKIP_MESSAGES.get(result.outcome, "容器当前不可安全重启"),
-                "outcome": result.outcome.value,
-            },
-            status_code=409,
-            headers=NO_STORE,
-        )
+    error = await _stop_if_idle(request.app, runtime, tracker, user_id, admin.user_id, restarting=True)
+    if error is not None:
+        return error
 
     duration: RunDurationStore | None = getattr(request.app.state, "duration", None)
     state_store: StateStore | None = getattr(request.app.state, "state_store", None)
     try:
-        spec = await render_user_spec(request.app, injector, role, user_id)
         await runtime.ensure_running(user_id, role=role, spec=spec)
         await safe_record_start(
             duration,
@@ -204,7 +178,7 @@ async def restart_container(user_id: str, request: Request) -> Response:
             await state_store.touch(user_id)
     except (BackendError, PresetLoadError) as exc:
         status_code, _title, message = map_launch_error(exc)
-        return json_error(status_code, message)
+        return json_error(status_code, f"容器已停止，重新启动失败。{message}")
 
     await record_audit(
         audit_store(request.app),
@@ -221,11 +195,9 @@ async def restart_container(user_id: str, request: Request) -> Response:
 
 @router.post("/api/admin/containers/{user_id}/force-stop")
 async def force_stop_container(user_id: str, request: Request) -> Response:
-    admin = await require_admin(request)
+    admin = await _require_target_admin(request, user_id)
     if isinstance(admin, Response):
         return admin
-    if (err := _invalid_user_id(request.app, user_id)) is not None:
-        return err
     payload = await read_json_object(request)
     if isinstance(payload, Response):
         return payload
@@ -270,11 +242,9 @@ async def force_stop_container(user_id: str, request: Request) -> Response:
 
 @router.post("/api/admin/containers/{user_id}/remove-shell")
 async def remove_container_shell(user_id: str, request: Request) -> Response:
-    admin = await require_admin(request)
+    admin = await _require_target_admin(request, user_id)
     if isinstance(admin, Response):
         return admin
-    if (err := _invalid_user_id(request.app, user_id)) is not None:
-        return err
     payload = await read_json_object(request)
     if isinstance(payload, Response):
         return payload
@@ -315,11 +285,9 @@ async def container_logs(
     request: Request,
     lines: int = Query(DEFAULT_ADMIN_LOG_LINES, ge=1, le=MAX_ADMIN_LOG_LINES),
 ) -> Response:
-    admin = await require_admin(request)
+    admin = await _require_target_admin(request, user_id)
     if isinstance(admin, Response):
         return admin
-    if (err := _invalid_user_id(request.app, user_id)) is not None:
-        return err
     runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
     if runtime is None:
         return json_error(503, "runtime unavailable")
@@ -551,11 +519,9 @@ async def trigger_storage_scan(request: Request) -> Response:
 
 @router.post("/api/admin/volumes/{user_id}/delete")
 async def delete_personal_volume(user_id: str, request: Request) -> Response:
-    admin = await require_admin(request)
+    admin = await _require_target_admin(request, user_id)
     if isinstance(admin, Response):
         return admin
-    if (err := _invalid_user_id(request.app, user_id)) is not None:
-        return err
     payload = await read_json_object(request)
     if isinstance(payload, Response):
         return payload
@@ -585,35 +551,61 @@ async def delete_personal_volume(user_id: str, request: Request) -> Response:
             "目标用户仍存在容器或停止态容器壳，请先停机并删除容器壳后再清理个人卷",
         )
 
+    # Docker and SQLite cannot share a transaction. Persist intent before touching the volume.
+    operation = uuid4().hex
+    detail = f"operation={operation} reason={reason}"
+    try:
+        await audit.record(
+            actor=admin.user_id, action="volume.delete.requested", target=user_id, detail=detail
+        )
+    except Exception as exc:
+        logger.error("volume audit unavailable user=%s: %s", user_id, type(exc).__name__)
+        return json_error(503, "无法写入清卷审计，未执行删除")
+
     try:
         await runtime.delete_volume(user_id)
-    except ContainerShellExistsError:
-        return json_error(
-            409,
-            "目标用户仍存在容器或停止态容器壳，请先停机并删除容器壳后再清理个人卷",
-        )
-    except NotFoundError:
-        return json_error(404, "个人卷不存在")
-    except UnmanagedVolumeError:
-        return json_error(403, "目标卷非本平台受管个人卷")
     except BackendError as exc:
-        logger.warning("admin delete volume failed user=%s: %s", user_id, exc)
+        await record_audit(
+            audit, actor=admin.user_id, action="volume.delete.failed", target=user_id,
+            detail=f"operation={operation} error={type(exc).__name__}",
+        )
+        if isinstance(exc, ContainerShellExistsError):
+            return json_error(409, "目标账号存在容器壳或正在启动，不能清卷")
+        if isinstance(exc, NotFoundError):
+            return json_error(404, "个人卷不存在")
+        if isinstance(exc, UnmanagedVolumeError):
+            return json_error(403, "目标卷非本平台受管个人卷")
+        logger.warning("admin delete volume failed operation=%s: %s", operation, type(exc).__name__)
         return json_error(503, "清理个人卷失败")
+
+    audit_failed = False
+    try:
+        await audit.record(
+            actor=admin.user_id, action="volume.delete", target=user_id, detail=detail
+        )
+    except Exception as exc:
+        audit_failed = True
+        logger.error(
+            "volume deleted but audit failed operation=%s user=%s: %s",
+            operation, user_id, type(exc).__name__,
+        )
 
     volume_store: VolumeUsageStore | None = getattr(request.app.state, "volume_store", None)
     if volume_store is not None:
-        await volume_store.delete(user_id)
+        try:
+            await volume_store.delete(user_id)
+        except Exception as exc:
+            logger.warning("volume cache cleanup failed user=%s: %s", user_id, type(exc).__name__)
 
-    try:
-        await audit.record(
-            actor=admin.user_id,
-            action="volume.delete",
-            target=user_id,
-            detail=f"reason={reason}",
+    if audit_failed:
+        return JSONResponse(
+            {
+                "status": "deleted",
+                "operation": operation,
+                "detail": f"个人卷已删除，结果审计写入失败，请勿重试。操作编号 {operation}",
+            },
+            status_code=500, headers=NO_STORE,
         )
-    except Exception as exc:  # noqa: BLE001 — volume already removed; surface loud error log
-        logger.error("high-risk volume.delete audit failed user=%s: %s", user_id, type(exc).__name__)
-
     return JSONResponse(
         {
             "status": "deleted",

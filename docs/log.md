@@ -385,3 +385,13 @@ updated: 2026-12-08
 - **前置重构与底座**：`to_naive_utc` 统一回迁 `gateway/app/db/database.py`（从 `test_structure.py::_KNOWN_DUPLICATES` 消账）；`RunDurationStore` 改用 SQLite `julianday` 聚合并新增 `CONTAINER_RUNS_RETENTION_DAYS=90` 由 `Reaper` 每小时裁剪已闭合行；`AuditStore.prune()` 按精确名单 `HIGH_RISK_AUDIT_ACTIONS`（含 `volume.delete`）永久豁免高危审计；`redact_secrets` 下沉至 `gateway/app/redaction.py` 并提供 `RuntimeBackend.read_redacted_tail_logs()`；新增 `gateway/app/runtime/safe_sleep.py` 合并回收器、LRU 腾位、改角色与 13a 安全休眠判定；SQLite 迁移至 `v5`（`volume_usage_cache`）。
 - **核心运维与界面整合**：`DockerBackend` 实现受管卷列表、只读辅助容器量卷（独立标签 `openharness.helper=volume-probe`、绝不带 `managed-by=openharness`、清理不用 `force=True`）与唯一受控删卷 `delete_volume`（无运行实例、无停止壳、无在途启动强校验）；`VolumeScanner` 启动缓存未过期时跳过首轮全量扫卷，宿主机高水位告警只盯 `DATA_DIR`；新增 `gateway/app/routes/admin_ops.py` 全部受控接口（强停与删壳显式清就绪与握手缓存）；升级 `admin.html` / `admin.js` / `admin_presets.js` / `shared.js` / `owh.css`（顶部告警横幅、「容器与运维」页签、脱敏日志与清卷弹窗、预设发版/回滚联动按角色休眠），保持零 `innerHTML`、零 `setInterval`。
 - **实测与体检** `[实测值]`（2026-12-14，Windows / Docker Desktop）：`kb.py sync` 与 `kb.py lint` 0 错 0 警；`code_xray.py` 报 `62` 模块、`12,949` 行、引用环 `0`；`OPENHARNESS_LIVE_DOCKER=1` 运行 `test_layer13_live.py` `3` 例全过（`35.28s`，含脱敏日志、辅助容器量卷、忙对话跳过休眠与 FastAPI `/api/admin/*` 端到端全链路）；改动于 `gb/06` 分支分三次提交。
+
+## 2026-12-14 — 13a 运维复审
+- 清卷先写请求审计，再按操作编号追加结果，缓存失败不影响审计。重启按 ID 查身份并在停机前渲染预设。卷扫描由锁反映忙闲，累计时长按保留窗口截取。共用批量休眠操作，拆分存储和清卷用例。见 [[13-受控运维面板与模板工作台层]]。
+- Windows 本地第 13 层离线及结构测试 28 项通过，Node 模拟请求验证批量休眠与清卷异常响应。Docker 隔离测试采用随机前缀，3 项通过，耗时 38.21 秒，覆盖忙任务保护、日志脱敏、只读量卷、重启、删壳保卷、清卷与审计留存 `[实测值]`。审计故障注入仅在离线后端验证，生产浏览器及 Ubuntu 环境仍 `[待实测]`。
+- Windows 全量复检 `[实测值]`。网关离线 469 通过、29 跳过、2 条依赖弃用警告，伴侣 12 通过。Obsidian 同步无差异，70 篇笔记无断链、无孤页，结构 0 错 0 警，冷启动 3776/5000 字符。
+
+## 2026-12-14 — 管理员退出与容器操作菜单
+- [[12-门户焕新与统一管理后台层]] 退出表单改为注销后跳回登录页，容器操作合并为单行菜单。Windows 后端回归验证跳转、清 Cookie 和旧会话失效。无头 Chrome 使用模拟接口和 24 行数据，在 1366、390 像素宽度验证首尾行、可点击区域、日志、休眠、危险操作取消及退出表单提交 `[实测值]`。
+- Windows 网关全量离线 470 通过、29 跳过、2 条依赖弃用警告，知识库同步无差异、0 错 0 警 `[实测值]`。
+- 2026-12-14 补充容器表角色筛选。Windows 无头 Chrome 在 1366 和 390 像素宽度用 24 行模拟数据验证切换、空结果、刷新保留、批量休眠取消与请求目标，全部通过 `[实测值]`。

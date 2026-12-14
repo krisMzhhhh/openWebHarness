@@ -1,6 +1,6 @@
 // Role preset editor, release snapshots, and one-click rollback.
 import { parseSkillFrontmatter, renderMarkdown } from "./markdown.js";
-import { $, el, emptyRow, fmtTime, getJson, sendJson, showError } from "./shared.js";
+import { $, el, emptyRow, fmtTime, getJson, sendJson, showError, sleepIdleRole } from "./shared.js";
 
 // [上游锁定值] DSH requires front-matter ``name`` to match this (PIT-036). Using the
 // same rule for newly created slugs guarantees the generated template is accepted.
@@ -794,27 +794,10 @@ function wireEvents() {
 
   if (noticeSleepBtn) {
     noticeSleepBtn.addEventListener("click", async () => {
-      if (!currentRole) return;
-      if (
-        !window.confirm(
-          `确定安全休眠角色「${currentRole}」的所有空闲容器？运行中的任务不会被中断。`
-        )
-      ) {
-        return;
-      }
       noticeSleepBtn.disabled = true;
       try {
-        const res = await sendJson(
-          `/api/admin/roles/${encodeURIComponent(currentRole)}/sleep-idle`,
-          "POST"
-        );
-        if (res === null) return;
-        const stopped = (res.stopped || []).length;
-        const skipped = (res.skipped || []).length;
-        const failed = (res.failed || []).length;
-        showNotice(
-          `角色「${currentRole}」已休眠 ${stopped} 个空闲容器，跳过 ${skipped} 个，失败 ${failed} 个。`
-        );
+        const message = await sleepIdleRole(currentRole);
+        if (message) showNotice(message);
       } catch (err) {
         showError(errorEl, err);
       } finally {

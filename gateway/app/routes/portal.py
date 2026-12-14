@@ -18,7 +18,7 @@ from app.config import Settings
 from app.presets.manager import PresetLoadError
 from app.routes.auth import resolve_identity
 from app.routes.common import render_user_spec
-from app.routes.pages import render, script_json
+from app.routes.pages import accepts_html, render, script_json
 from app.runtime.base import (
     BackendError,
     CapacityError,
@@ -71,10 +71,7 @@ def render_error(settings: Settings, status_code: int, title: str, message: str)
 
 
 def wants_html(request: Request) -> bool:
-    return (
-        request.method.upper() in {"GET", "HEAD"}
-        and "text/html" in request.headers.get("accept", "").lower()
-    )
+    return request.method.upper() in {"GET", "HEAD"} and accepts_html(request)
 
 
 def map_launch_error(exc: Exception) -> tuple[int, str, str]:
