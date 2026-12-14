@@ -224,6 +224,35 @@ async def test_the_launching_page_tells_its_script_where_to_get_the_companion(
         assert "OpenWebHarness" not in (STATIC_DIR / "portal.js").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("external", [None, "https://files.example/companion/"])
+async def test_only_signed_in_users_can_download_published_packages(apps: Apps, external: str | None) -> None:
+    app = apps(companion_download_url=external).app
+    folder = app.state.settings.data_dir / "downloads"
+    folder.mkdir(parents=True, exist_ok=True)
+    archive = folder / "companion-windows.zip"
+    archive.write_bytes(b"PK-test")
+    (folder / "companion-other.zip").write_bytes(b"unpublished")
+    endpoint = "/api/me/companion/download/"
+    async with running(app) as client:
+        assert (await client.get(endpoint + "windows")).status_code == 401
+        await login(client, "admin", ADMIN_PASSWORD)
+        page = await client.get("/companion")
+        boot = json.loads(page.text.split('id="boot">')[1].split("</script>")[0])
+        assert boot.get("companionPlatforms") == (None if external else ["windows"])
+        for name in ("linux", "other", "windows.zip"):
+            assert (await client.get(endpoint + name)).status_code == 404
+        response = await client.get(endpoint + "windows")
+        if external:
+            assert response.status_code == 404
+        else:
+            assert response.content == archive.read_bytes()
+            assert response.headers["content-type"] == "application/zip"
+            assert "companion-windows.zip" in response.headers["content-disposition"]
+            assert "no-store" in response.headers["cache-control"]
+            archive.unlink()
+            assert (await client.get(endpoint + "windows")).status_code == 404
+
+
 # A deployment's name with everything HTML could read into it.
 BRAND = 'Acme <Studio> & "Co"'
 SHOWN = html.escape(BRAND, quote=True)

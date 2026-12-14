@@ -57,12 +57,13 @@ _SIGNUP_FIELDS = ("id_number", "full_name", "department", "phone", "password")
 _ECHOED_FIELDS = ("full_name", "department", "phone")
 
 
-def _page(settings: Settings, *, failed: bool, register: str = "", notice: str = "") -> str:
+def _page(request: Request, *, failed: bool, register: str = "", notice: str = "") -> str:
     # The snippets are constants. The submitted ID number is never interpolated.
     return render(
-        settings,
+        request.app.state.settings,
         "login.html",
         raw={
+            "login_action": "/login?companion=1" if request.query_params.get("companion") == "1" else "/login",
             "error": _ERROR_HTML if failed else "",
             "register": register,
             "notice": notice,
@@ -101,8 +102,7 @@ def _wants_json(request: Request) -> bool:
 def _unauthorized(request: Request, *, as_json: bool) -> Response:
     if as_json:
         return JSONResponse(_INVALID, status_code=401, headers=_NO_STORE)
-    settings: Settings = request.app.state.settings
-    return HTMLResponse(_page(settings, failed=True), status_code=401, headers=_NO_STORE)
+    return HTMLResponse(_page(request, failed=True), status_code=401, headers=_NO_STORE)
 
 
 async def _signup(request: Request) -> SelfRegistrationProvider | None:
@@ -169,7 +169,7 @@ async def _read_credentials(request: Request) -> tuple[str, str] | Response:
 async def login_page(request: Request) -> HTMLResponse:
     registered = _REGISTERED.get(request.query_params.get("registered", ""))
     body = _page(
-        request.app.state.settings,
+        request,
         failed=False,
         register=_REGISTER_LINK if (await _signup(request)) is not None else "",
         notice=f'<p class="notice">{registered}</p>' if registered else "",
@@ -196,7 +196,8 @@ async def login(request: Request) -> Response:
     if as_json:
         response: Response = JSONResponse(_identity_payload(identity), headers=_NO_STORE)
     else:
-        response = RedirectResponse(url="/", status_code=303, headers=_NO_STORE)
+        target = "/companion" if request.query_params.get("companion") == "1" else "/"
+        response = RedirectResponse(url=target, status_code=303, headers=_NO_STORE)
     attach_session_cookie(response, settings, token)
     return response
 

@@ -20,6 +20,7 @@ code_paths:
   - gateway/app/companion/store.py
   - gateway/app/companion/bridge.py
   - gateway/app/companion/service.py
+  - gateway/app/companion/activation.py
   - gateway/app/presets/schemas.py
   - gateway/app/presets/injector.py
   - gateway/app/runtime/base.py
@@ -35,13 +36,16 @@ code_paths:
   - data/presets/default/skills/companion/SKILL.md
   - companion/package.json
   - companion/scripts/package.mjs
+  - companion/scripts/install.mjs
+  - companion/src/activation.mjs
+  - companion/src/protocol.mjs
   - companion/src/cli.mjs
   - companion/src/client.mjs
   - companion/src/mcp_child.mjs
   - companion/src/panic.mjs
   - companion/src/ws_client.mjs
   - companion/tests/companion.test.mjs
-updated: 2026-12-11
+updated: 2026-12-14
 ---
 
 # 第 10 层：本地伴侣反向 WSS 与标准开源 MCP 桥接（仅 Windows / Linux）
@@ -72,7 +76,7 @@ updated: 2026-12-11
   1. **连接模式**：`cli.mjs` 默认以持久化 Profile（`--browser chrome --user-data-dir <伴侣目录>/.chrome-profile`）启动有头 Chrome，员工首次登录后跨重启自动保留登录态（伴侣目录：有 `--root` 时是它，否则是用户主目录下的 `.openharness-companion/`）；同时支持 `--cdp-endpoint http://127.0.0.1:9222` 附着已运行的 Chrome（Chrome 136+ 需配合独立 `--user-data-dir`，实测伴侣被停止后原浏览器进程保持存活 `[实测值]`）及 `--extension` 扩展桥接，以及 `--no-browser` 仅启文件槽。
   2. **落盘位置**：实测 `@playwright/mcp@0.0.86` 的 25 个工具里，落盘参数名为 `filename`（覆盖截图、快照、控制台/网络日志导出与求值结果），持久化上下文的下载由 `download.saveAs` 自动落入 `--output-dir`（默认 `<伴侣目录>/browser-outputs`），CDP 模式因 `connectOverCDP(noDefaults: true)` 走浏览器默认下载目录 `[实测值]`。文件能落在哪由官方浏览器服务自己的 `--output-dir` 边界决定，伴侣不再另加约束。
   3. **权限边界**：复用登录态意味着云端智能体以员工身份操作内网网页；2026-12-08 起伴侣不做任何拦截，`browser_run_code_unsafe` 在内的全部浏览器工具可用，`browser_file_upload` 能上传本机任意可读文件（官方 `@playwright/mcp` 对读路径无限制，即使传了 `--root` 也不受该目录约束，见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。向非受信用户开放前须先完成三期模块 B。角色技能 `data/presets/default/skills/companion/SKILL.md` 告诉模型这组工具操作的是员工本人的电脑，`companion/README.md` 写明了权限边界。
-- **网页端「停止」转发**：`gateway/app/routes/proxy.py` 转发 `POST /u/{user}/api/session/cancel` 时，经反向 WSS 发送 `stop` 中止在途伴侣 RPC，并记录 `companion.web_stop`。伴侣终止 MCP 子进程，监督器拉起新进程待命。门户配对流程见 [[12-门户焕新与统一管理后台层]] §1。
+- **网页端「停止」转发**。网关转发 `POST /u/{user}/api/session/cancel` 时，经反向 WSS 发送 `stop` 中止在途伴侣 RPC，并记录 `companion.web_stop`。伴侣终止 MCP 子进程，监督器拉起新进程待命。门户配对流程见 [[12-门户焕新与统一管理后台层]] §4。
 - **启动与分发**：MCP 初始化失败会清理子进程，WSS 启动失败会清理已启动的槽位。Windows/Linux 便携包由 `companion/scripts/package.mjs` 生成，使用步骤见 `companion/README.md`。
 - **现行验收结论（2026-12-10，`gb/06`，Windows / Docker Desktop `[实测值]`）**：
   - **离线单测**：`gateway/tests/test_layer10_companion.py` 全绿，`node --test companion/tests/companion.test.mjs` `11` 通过。
@@ -80,6 +84,11 @@ updated: 2026-12-11
   - **其余已补齐的细节**：角色 `SKILL.md` 已补 YAML 文件头（[[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]]）；`cli.mjs` 入口比较兼容 npm 全局符号链接；跨平台打包缺运行时时报错停下；网页「停止」当前无伴侣回执。
   - **历史记录**：写护栏的补洞与移除见 [[log]]、[[PIT-033-写护栏只看扩展名时波浪号与无扩展名启动文件能绕过]] 与 [[PIT-035-浏览器槽位只检查存到哪里员工电脑任意文件可被上传]]。
   - **仍 `[待实测]`**：真实 Linux 宿主机（含 `npm install -g` 与 `package.mjs`）；Panic Stop；Windows 签名与内网分发；真实模型是否按技能说明选用伴侣工具；`verify_v2_contracts.py` 的 P2-4 探针在本机起不来，对它的改动只做了静态检查。
+
+## 4. 12c 网页启动
+- 打包和用户操作见 `companion/README.md`。专用包固定 HTTPS 门户和可选公有 CA。只注册当前用户的 `openharness://`，保留手动 CLI，不开本地 HTTP 服务。
+- 网页经 `POST /api/me/companion/activation` 申请单次请求。每个账号只保留最新一条，120 秒失效，链接只携带动作和随机标识。伴侣经 `POST /api/companion/activate` 兑换，网关复查登录会话和账号。首次配对须输入网页六位码，输错即作废。日常启动校验同账号的设备令牌，不轮换配对。
+- 每个本机用户、门户只保留一个协议启动实例。重新配对会使旧凭据失效，旧连接收到替换或撤销通知后退出。Windows 使用 DPAPI，Linux 凭据文件权限为 `0600`。手动下载的明文配置仍需自行保管。
 
 ## 动手前必读的坑
 <!-- kb:pits:start layers="10-companion" -->

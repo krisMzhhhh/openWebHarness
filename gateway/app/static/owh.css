@@ -976,6 +976,24 @@ dialog.corner::backdrop {
 /* --- the page between sign-in and the workspace --- */
 
 /* "Enter" on the left, the local companion on the right; one column on a phone. */
+.activation {
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  padding: 0.85rem;
+  margin-block: 0.8rem;
+  font-size: 0.9rem;
+}
+
+#activation-code {
+  font-size: 1.65rem;
+  letter-spacing: 0.2em;
+  font-variant-numeric: tabular-nums;
+}
+
+#companion-panel .actions {
+  margin-block: 0.65rem;
+}
+
 .entry {
   width: min(46rem, 100%);
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);

@@ -7,12 +7,14 @@ Strictly decoupled: talks only to ``AuthProvider`` (via ``resolve_identity``),
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from app.auth.base import UserIdentity
+from app.companion import SUPPORTED_PLATFORMS
 from app.audit import record_audit
 from app.config import Settings
 from app.presets.manager import PresetLoadError
@@ -40,10 +42,39 @@ _UNAUTHENTICATED = {"detail": "unauthenticated"}
 _NO_STORE = {"cache-control": "no-store"}
 
 
+def _local_packages(settings: Settings) -> dict[str, Path]:
+    """Only serve explicitly published archives. Never expose the data directory."""
+    if settings.companion_download_url or not settings.companion_slots:
+        return {}
+    folder = settings.data_dir / "downloads"
+    if folder.is_symlink():
+        return {}
+    packages = {}
+    for platform in sorted(SUPPORTED_PLATFORMS):
+        package = folder / f"companion-{platform}.zip"
+        if not package.is_symlink() and package.is_file():
+            packages[platform] = package
+    return packages
+
+
+@router.get("/api/me/companion/download/{platform}")
+async def download_companion(request: Request, platform: str) -> Response:
+    if await resolve_identity(request) is None:
+        return JSONResponse(_UNAUTHENTICATED, status_code=401, headers=_NO_STORE)
+    packages = await asyncio.to_thread(_local_packages, request.app.state.settings)
+    package = packages.get(platform)
+    if package is None:
+        return JSONResponse({"detail": "package unavailable"}, status_code=404, headers=_NO_STORE)
+    return FileResponse(package, media_type="application/zip", filename=package.name, headers=_NO_STORE)
+
+
 def render_launching(
     settings: Settings,
     username: str,
     target_url: str,
+    *,
+    running: bool = False,
+    packages: tuple[str, ...] = (),
 ) -> HTMLResponse:
     """The waiting page.
 
@@ -54,7 +85,9 @@ def render_launching(
     boot = script_json(
         {
             "targetUrl": target_url,
+            **({"running": True} if running else {}),
             "companionDownloadUrl": settings.companion_download_url,
+            **({"companionPlatforms": packages} if packages else {}),
             "brandName": settings.brand_name,
         }
     )
@@ -142,11 +175,13 @@ async def ensure_user_endpoint(app: FastAPI, identity: UserIdentity) -> Endpoint
     return await asyncio.shield(pending)
 
 
+@router.get("/companion")
 @router.get("/")
 async def portal_home(request: Request) -> Response:
     identity = await resolve_identity(request)
     if identity is None:
-        return RedirectResponse(url="/login", status_code=303, headers=_NO_STORE)
+        login = "/login?companion=1" if request.url.path == "/companion" else "/login"
+        return RedirectResponse(url=login, status_code=303, headers=_NO_STORE)
     settings: Settings = request.app.state.settings
     runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
     if runtime is None:
@@ -157,12 +192,16 @@ async def portal_home(request: Request) -> Response:
         status_code, title, message = map_launch_error(exc)
         return render_error(settings, status_code, title, message)
     target_url = user_prefix(identity.user_id)
-    if endpoint is not None:
+    if endpoint is not None and request.url.path != "/companion":
+        companion = getattr(request.app.state, "companion", None)
+        if accepts_html(request) and companion and companion.slots:
+            status = await companion.get_status(identity.user_id)
+            if status["paired"] and not status["online"]:
+                return RedirectResponse(url="/companion", status_code=303, headers=_NO_STORE)
         return RedirectResponse(url=target_url, status_code=303, headers=_NO_STORE)
+    packages = await asyncio.to_thread(_local_packages, settings)
     return render_launching(
-        settings,
-        identity.display_name,
-        target_url,
+        settings, identity.display_name, target_url, running=endpoint is not None, packages=tuple(packages)
     )
 
 

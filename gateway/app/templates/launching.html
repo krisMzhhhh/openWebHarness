@@ -41,11 +41,20 @@
         <h2>本地伴侣</h2>
         <span class="badge" id="companion-badge">正在读取…</span>
       </div>
-      <p class="muted">如需在对话中使用本地文件或本机浏览器，请先在电脑上启动本地伴侣并完成配对，再打开工作空间。</p>
+      <p class="muted">首次使用请安装伴侣，再配对这台电脑。以后可从这里直接启动。</p>
       <p id="companion-detail"></p>
       <div class="actions">
-        <button id="companion-pair" class="btn" type="button">配对并下载配置</button>
+        <button id="companion-open" class="btn btn-primary" type="button" hidden>启动本地伴侣</button>
+        <button id="companion-bind" class="btn btn-primary" type="button" hidden>配对并启动</button>
         <a id="companion-download" class="btn" href="#" hidden>下载本地伴侣</a>
+      </div>
+      <section id="activation" class="activation" hidden aria-live="polite">
+        <strong id="activation-code" hidden></strong>
+        <p id="activation-hint"></p>
+        <a id="activation-retry">再次打开伴侣</a>
+      </section>
+      <div class="actions">
+        <button id="companion-pair" class="btn btn-small" type="button">手动配对并下载配置</button>
         <button id="companion-revoke" class="btn btn-small btn-danger" type="button" hidden>解除配对</button>
       </div>
       <p class="muted" id="companion-download-fallback">伴侣安装包请向管理员索取。</p>

@@ -281,8 +281,14 @@ async function main() {
     fileCfg = JSON.parse(fs.readFileSync(cli.config, "utf8"));
   }
 
-  const url = cli.url || process.env.OWH_WS_URL || fileCfg.url;
-  const token = cli.token || process.env.OWH_PAIRING_TOKEN || fileCfg.token;
+  await runCompanion(cli, fileCfg, platform);
+}
+
+export async function runCompanion(cli, fileCfg, platform, activation = null) {
+  // Protocol launches use only the pinned deployment and the local settings.
+  const env = activation ? {} : process.env;
+  const url = cli.url || env.OWH_WS_URL || fileCfg.url;
+  const token = cli.token || env.OWH_PAIRING_TOKEN || fileCfg.token;
   const root = cli.root || process.env.OWH_ALLOWED_ROOT || fileCfg.root;
   if (!url || !token) {
     console.error("Missing required --url or --token");
@@ -299,30 +305,30 @@ async function main() {
   const allowedRoot = defaultBaseDir(root);
   fs.mkdirSync(allowedRoot, { recursive: true });
 
-  const caPemPath = cli.ca || process.env.OWH_CA_CERT || fileCfg.caPemPath;
+  const caPemPath = cli.ca || env.OWH_CA_CERT || fileCfg.caPemPath;
   const rejectUnauthorized = cli.insecure ? false : (fileCfg.rejectUnauthorized ?? true);
   const deviceName = cli["device-name"] || fileCfg.deviceName || os.hostname();
   const slots = buildSlotsConfig({
     allowedRoot,
     fsRoots,
     mcpServers: fileCfg.mcpServers,
-    slots: cli.slots || process.env.OWH_COMPANION_SLOTS || fileCfg.slots,
+    slots: cli.slots || env.OWH_COMPANION_SLOTS || fileCfg.slots,
     noBrowser: Boolean(cli["no-browser"]),
     fsBin: cli["fs-bin"] || fileCfg.fsBin,
     playwrightBin: cli["playwright-bin"] || fileCfg.playwrightBin,
-    browser: cli.browser || process.env.OWH_BROWSER || fileCfg.browser,
-    browserCaps: cli.caps ?? process.env.OWH_BROWSER_CAPS ?? fileCfg.browserCaps,
-    cdpEndpoint: cli["cdp-endpoint"] || process.env.OWH_CDP_ENDPOINT || fileCfg.cdpEndpoint,
+    browser: cli.browser || env.OWH_BROWSER || fileCfg.browser,
+    browserCaps: cli.caps ?? env.OWH_BROWSER_CAPS ?? fileCfg.browserCaps,
+    cdpEndpoint: cli["cdp-endpoint"] || env.OWH_CDP_ENDPOINT || fileCfg.cdpEndpoint,
     extension: Boolean(cli.extension || fileCfg.extension),
     isolated: Boolean(cli.isolated || fileCfg.isolated),
     headless: Boolean(cli.headless || fileCfg.headless),
     browserUserDataDir:
       cli["browser-user-data-dir"] ||
-      process.env.OWH_BROWSER_USER_DATA_DIR ||
+      env.OWH_BROWSER_USER_DATA_DIR ||
       fileCfg.browserUserDataDir,
     browserOutputDir:
       cli["browser-output-dir"] ||
-      process.env.OWH_BROWSER_OUTPUT_DIR ||
+      env.OWH_BROWSER_OUTPUT_DIR ||
       fileCfg.browserOutputDir,
   });
   if (Object.keys(slots).length === 0) {
@@ -360,8 +366,17 @@ async function main() {
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
 
+  const replaced = () => void shutdown();
+  const file = activation?.file;
+  client.onStopped = () => {
+    panic.detach();
+    process.stdin.pause();
+    if (file) fs.unwatchFile(file, replaced);
+    activation?.lock.close();
+  };
+  if (file) fs.watchFile(file, { interval: 500 }, replaced);
   await client.start();
-  panic.attach();
+  if (!client.stopped) panic.attach();
   const fsDesc = slots.fs ? ` fs=${slots.fs.args.slice(1).join(",")}` : "";
   console.error(
     `[companion] Connected (${platform}) slots=${Object.keys(slots).join(",")}${fsDesc} base=${allowedRoot}. Press Ctrl+P to PANIC STOP.`

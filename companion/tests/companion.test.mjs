@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { buildSlotsConfig, discoverFsRoots } from "../src/cli.mjs";
+import { activate, parseActivation, trustedOrigin } from "../src/activation.mjs";
 import { CompanionClient, resolveCompanionPlatform } from "../src/client.mjs";
 import { McpChild } from "../src/mcp_child.mjs";
 import { PanicController } from "../src/panic.mjs";
@@ -543,10 +544,56 @@ test("CompanionClient handles remote web stop without permanent panic", async ()
     await waitFor(() => client.children.has("fs") && client.children.get("fs") !== firstChild);
     assert.equal(client.panicked, false);
     assert.equal(client.stopped, false);
+    conn.close(4000, "replaced by new companion connection");
+    await waitFor(() => client.stopped && client.children.size === 0);
   } finally {
     await client?.stop();
     await gw.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("activation pins the deployment, protects the credential and reserves one instance", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "owh-activation-"));
+  const deployment = { origin: "https://portal.local" };
+  const handle = "A".repeat(43);
+  const pair = "openharness://pair?request=" + handle;
+  const start = "openharness://start?request=" + handle;
+  for (const uri of [pair + "&url=other", pair + "\n", start + "#secret", pair.slice(0, -1), "--config"]) {
+    assert.throws(() => parseActivation(uri));
+  }
+  for (const url of ["http://portal.local", "https://user@host", "https://host/path"]) {
+    assert.throws(() => trustedOrigin(url));
+  }
+  const token = "owhc_test_secret";
+  const options = {
+    home, deployment, confirm: async () => "012345",
+    send: async (origin, ca, body, bearer) => {
+      assert.equal(origin, deployment.origin);
+      assert.equal(body.request, handle);
+      if (body.code === "012345") {
+        assert.equal(bearer, undefined);
+        return { pairing_token: token, slots: ["fs"] };
+      }
+      assert.equal(bearer, token);
+      return { status: "ok" };
+    },
+  };
+  let app;
+  try {
+    await assert.rejects(activate(start, options));
+    app = await activate(pair, options);
+    assert.deepEqual(app.config.slots, ["fs"]);
+    assert.equal(app.config.url, "wss://portal.local/api/companion/ws");
+    if (process.platform === "win32") assert.ok(!fs.readFileSync(app.file, "utf8").includes(token));
+    else assert.equal(fs.statSync(app.file).mode & 0o077, 0);
+    assert.equal(await activate(start, options), null);
+    await new Promise(resolve => app.lock.close(resolve));
+    app = await activate(start, options);
+    assert.equal(app.config.token, token);
+  } finally {
+    app?.lock.close();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -558,9 +605,14 @@ test("buildPortableBundle packages Windows/Linux offline bundles and rejects mac
     const { bundleDir, manifest } = buildPortableBundle({
       targetPlatform: current,
       outDir: tmp,
+      origin: "https://portal.local",
       includeNode: false,
     });
     assert.equal(manifest.platform, current);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(bundleDir, "deployment.json"))).origin, "https://portal.local");
+    for (const name of ["install", "uninstall"]) {
+      assert.ok(fs.existsSync(path.join(bundleDir, name + (current === "windows" ? ".cmd" : ".sh"))));
+    }
     assert.ok(fs.existsSync(path.join(bundleDir, "manifest.json")));
     assert.ok(fs.existsSync(path.join(bundleDir, "src", "cli.mjs")));
     assert.ok(fs.existsSync(path.join(bundleDir, "node_modules", "@playwright", "mcp", "cli.js")));

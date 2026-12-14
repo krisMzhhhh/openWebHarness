@@ -18,12 +18,14 @@ from fastapi.responses import JSONResponse, Response
 from app.audit import record_audit
 from app.companion import (
     SUPPORTED_PLATFORMS,
+    CompanionDeviceRecord,
     CompanionProtocolError,
     CompanionService,
     CompanionSession,
 )
 from app.companion.bridge import MAX_WS_MESSAGE_BYTES
 from app.routes.auth import resolve_identity
+from app.routes.common import json_error, read_json_object
 from app.runtime.base import RuntimeBackend
 
 router = APIRouter(tags=["companion"])
@@ -59,6 +61,78 @@ async def companion_status(request: Request) -> JSONResponse:
         return JSONResponse({"detail": "companion unavailable"}, status_code=503, headers=_NO_STORE)
     status = await companion.get_status(identity.user_id)
     return JSONResponse(status, headers=_NO_STORE)
+
+
+@router.post("/api/me/companion/activation")
+async def create_activation(request: Request) -> Response:
+    identity = await resolve_identity(request)
+    if identity is None:
+        return json_error(401, "unauthenticated")
+    companion = _companion_service(request)
+    if companion is None or not companion.slots:
+        return json_error(503, "本部署未启用本地伴侣")
+    body = await read_json_object(request, max_bytes=_MAX_PAIR_BODY_BYTES)
+    if isinstance(body, Response):
+        return body
+    mode = body.get("action")
+    if mode not in ("start", "pair"):
+        return json_error(400, "invalid action")
+    session = request.cookies[request.app.state.settings.effective_cookie_name]
+    handle, code = companion.activations.create(identity.user_id, session, pair=mode == "pair")
+    return JSONResponse(
+        {"request": handle, "code": code, "expires_in": companion.activations.ttl},
+        headers=_NO_STORE,
+    )
+
+
+@router.post("/api/companion/activate")
+async def activate_device(request: Request) -> Response:
+    """Native client only. A launch handle alone cannot mint or retrieve a credential."""
+    state = request.app.state
+    companion = _companion_service(request)
+    if companion is None or not companion.slots:
+        return json_error(503, "companion unavailable")
+    body = await read_json_object(request, max_bytes=_MAX_PAIR_BODY_BYTES)
+    if isinstance(body, Response):
+        return body
+    handle = body.get("request")
+    code = body.get("code")
+    platform = body.get("platform")
+    name = body.get("device_name", "")
+    if (not isinstance(handle, str) or not isinstance(name, str)
+            or not isinstance(platform, str) or platform not in SUPPORTED_PLATFORMS
+            or (code is not None and not isinstance(code, str))):
+        return json_error(400, "invalid activation")
+    owner = companion.activations.owner(handle)
+    identity = await state.auth.get_identity(owner) if owner else None
+    # A newer request or revocation may have invalidated this grant during lookup.
+    grant = companion.activations.consume(handle, code)
+    if grant is None or state.sessions.get_user_id(grant.session) != grant.user_id:
+        return json_error(403, "invalid or expired activation")
+    if identity is None or identity.user_id != grant.user_id:
+        return json_error(403, "session expired")
+    if grant.code is None:
+        device = await companion.verify_pairing_token(_extract_bearer(request.headers.get("authorization")))
+        if device is None or device.user_id != grant.user_id:
+            return json_error(403, "pairing required")
+        return JSONResponse({"status": "ok"}, headers=_NO_STORE)
+
+    raw_token, device = await _pair_device(request, companion, grant.user_id, platform, name)
+    return JSONResponse(
+        {"pairing_token": raw_token, "slots": list(companion.slots), "device_id": device.id},
+        headers=_NO_STORE,
+    )
+
+
+async def _pair_device(
+    request: Request, companion: CompanionService, user_id: str, platform: str, name: str
+) -> tuple[str, CompanionDeviceRecord]:
+    token, device = await companion.issue_pairing(user_id, platform=platform, device_name=name)
+    await record_audit(
+        getattr(request.app.state, "audit", None),
+        actor=user_id, action="companion.pair", target=user_id, detail=f"platform={device.platform}",
+    )
+    return token, device
 
 
 @router.post("/api/me/companion/pair")
@@ -98,9 +172,7 @@ async def companion_pair(request: Request) -> JSONResponse:
             device_name = raw_name
 
     try:
-        raw_token, device = await companion.issue_pairing(
-            identity.user_id, platform=platform, device_name=device_name
-        )
+        raw_token, device = await _pair_device(request, companion, identity.user_id, platform, device_name)
     except ValueError:
         return JSONResponse(
             {"detail": "companion only supports windows or linux"},
@@ -113,13 +185,6 @@ async def companion_pair(request: Request) -> JSONResponse:
     if runtime is not None:
         restart_required = await runtime.get_endpoint(identity.user_id) is not None
 
-    await record_audit(
-        getattr(request.app.state, "audit", None),
-        actor=identity.user_id,
-        action="companion.pair",
-        target=identity.user_id,
-        detail=f"platform={device.platform}",
-    )
     settings = request.app.state.settings
     ws_url = (
         f"{settings.public_origin.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1)}/api/companion/ws"
@@ -253,7 +318,12 @@ async def companion_ws(websocket: WebSocket) -> None:
         await _close(4003, "invalid companion handshake")
         return
 
-    await bridge.register(session)
+    # Rotation can occur while the previous client is still sending its hello.
+    async with companion.pairing_lock(device.user_id):
+        if await companion.verify_pairing_token(raw_token) is None:
+            await _close(4002, "pairing revoked")
+            return
+        await bridge.register(session)
     heartbeat_task: asyncio.Task[None] | None = None
     last_db_touch = now_mono
     try:

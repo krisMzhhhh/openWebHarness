@@ -1,10 +1,34 @@
-# OpenWebHarness 本地伴侣（10a/10b：Windows / Linux）
+# OpenWebHarness 本地伴侣（Windows / Linux）
 
 极薄反向 WSS 转发壳：在员工本机托管官方开源 `@modelcontextprotocol/server-filesystem`（本地文件）与 `@playwright/mcp`（本机 Chrome 浏览器自动化），通过出站 `WSS /api/companion/ws` 与云端网关连接。
 
 > **平台支持范围**：仅支持 **Windows** 与 **Linux**（不支持 macOS）。
 
-## 1. 本地开发 / 试点运行
+## 网页启动
+
+1. 解压管理员提供的专用包。Windows 双击 `install.cmd`，Linux 桌面运行 `sh install.sh`（需 `xdg-mime`）。按当前用户安装，保留解压包用于卸载。
+2. 登录门户的 `/companion`，点击「配对并启动」，允许浏览器打开伴侣。核对门户和账号，在本机窗口输入自己刚申请的六位码。不要使用别人提供的码。成功后旧设备及旧配置失效。
+3. 等页面显示「在线」再进入工作空间。以后点击「启动本地伴侣」即可。浏览器可能再次询问。若未弹窗可点「再次打开伴侣」。旧版手动配对用户首次使用网页启动需重新配对。
+4. 关闭伴侣窗口可断开连接。要卸载，先在门户解除配对，关闭伴侣，再从原解压包运行 `uninstall.cmd` 或 `sh uninstall.sh`。卸载保留本地设置与凭据，解除配对后旧凭据无效。
+
+默认文件范围见第 3 节。如需限制，请在配对前在以下目录放置 `config.json`，例如 `{"root":"C:/Work"}`。自定义槽位也在这里配置 `mcpServers`。网页启动固定使用安装包的 HTTPS 地址和证书校验，不从链接读取配置。
+
+- Windows 使用 `%LOCALAPPDATA%\OpenWebHarness\Companion`，凭据由当前用户的 DPAPI 保护。
+- Linux 使用 `$XDG_CONFIG_HOME/openharness-companion`（默认 `~/.config/openharness-companion`），凭据文件权限为 `0600`。
+
+管理员在对应平台安装依赖后，从 `companion/` 运行以下命令。将示例地址换为员工从本机访问的 `PUBLIC_ORIGIN`。受信任的公网证书可省略 `--ca`，内网只分发公有证书，切勿打包私钥。
+
+```bash
+npm run package -- --origin https://portal.example.org --ca /path/to/portal.pem
+```
+
+将生成的整个目录压缩为 ZIP，确认只包含分发文件。未传 `--origin` 时只能生成手动便携包。同一系统用户一次注册一个门户，切换前先卸载。
+
+**发布到门户**。把对应平台的成品放到网关数据目录的 `downloads/companion-windows.zip` 或 `downloads/companion-linux.zip`。本仓库 Compose 使用 `data/downloads/`。先在其他文件名下完成复制，再改为正式文件名，刷新门户即可生效。该目录不随 Git 分发。
+
+登录后门户按平台显示下载按钮。若已设置 `COMPANION_DOWNLOAD_URL`，则优先使用该外部下载页并关闭本地下载。未发布对应平台的包时，页面提示联系管理员。`https://localhost:8443` 专用包只适用于在网关本机使用，分发到其他电脑前请按它们能访问的地址重新打包。
+
+## 1. 本地开发 / 手动运行
 
 ```bash
 cd companion

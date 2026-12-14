@@ -4,6 +4,7 @@
  */
 
 import crypto from "node:crypto";
+import { trustedOrigin } from "../src/activation.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,7 +49,11 @@ export function buildPortableBundle({
   companionRoot = DEFAULT_COMPANION_ROOT,
   nodeBinaryPath = undefined,
   includeNode = true,
+  origin,
+  caPath,
 } = {}) {
+  if (caPath && !origin) throw new Error("--ca requires --origin");
+  const portal = origin ? trustedOrigin(origin) : null;
   const platform = normalizeTargetPlatform(targetPlatform || process.platform);
   const root = path.resolve(companionRoot);
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -132,7 +137,32 @@ export function buildPortableBundle({
     fs.chmodSync(shPath, 0o755);
   }
 
-  const keyFiles = ["package.json", "src/cli.mjs", "src/client.mjs", "src/mcp_child.mjs", "src/panic.mjs", "src/ws_client.mjs"];
+  const keyFiles = ["package.json", ...fs.readdirSync(path.join(root, "src")).filter(f => f.endsWith(".mjs")).map(f => "src/" + f)];
+  if (portal) {
+    fs.copyFileSync(path.join(root, "scripts", "install.mjs"), path.join(bundleDir, "install.mjs"));
+    fs.writeFileSync(path.join(bundleDir, "deployment.json"), JSON.stringify({ origin: portal, ca: !!caPath }));
+    keyFiles.push("deployment.json", "install.mjs");
+    if (caPath) {
+      const pem = fs.readFileSync(caPath, "utf8");
+      if (pem.includes("PRIVATE KEY") || !pem.includes("BEGIN CERTIFICATE")) {
+        throw new Error("Only public PEM certificates are allowed");
+      }
+      fs.writeFileSync(path.join(bundleDir, "portal.pem"), pem);
+      keyFiles.push("portal.pem");
+    }
+    for (const action of ["install", "uninstall"]) {
+      const win = platform === "windows";
+      const script = action + (win ? ".cmd" : ".sh");
+      const bin = !bundledNodeRel ? "node" : win ? '"%~dp0runtime\\node.exe"' : '"$DIR/runtime/node"';
+      const content = win
+        ? '@echo off\r\n' + bin + ' "%~dp0install.mjs" ' + action + '\r\npause\r\n'
+        : '#!/bin/sh\nset -eu\nDIR="$(cd "$(dirname "$0")" && pwd)"\n' +
+          (bundledNodeRel ? 'chmod +x "$DIR/runtime/node"\n' : '') +
+          'exec ' + bin + ' "$DIR/install.mjs" ' + action + '\n';
+      fs.writeFileSync(path.join(bundleDir, script), content, { mode: 0o755 });
+      keyFiles.push(script);
+    }
+  }
   if (bundledNodeRel) keyFiles.push(bundledNodeRel);
   const checksums = {};
   for (const rel of keyFiles) {
@@ -178,6 +208,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     outDir: args["out-dir"] || path.join(DEFAULT_COMPANION_ROOT, "dist"),
     nodeBinaryPath: args["node-bin"],
     includeNode: !args.skipNode,
+    origin: args.origin,
+    caPath: args.ca,
   });
   console.log(`Built portable companion bundle: ${res.bundleDir}`);
   if (res.manifest.needsSystemNode) {

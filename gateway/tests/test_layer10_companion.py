@@ -1103,7 +1103,83 @@ def test_default_companion_slots_and_launching_hint(tmp_path: Path) -> None:
     launching_html = (
         REPO_ROOT / "gateway" / "app" / "templates" / "launching.html"
     ).read_text(encoding="utf-8")
-    assert "先在电脑上启动本地伴侣" in launching_html
+    for label in ("启动本地伴侣", "配对并启动", "手动配对并下载配置"):
+        assert label in launching_html
+
+
+async def test_browser_activation_requires_session_proof_and_matching_device(
+    tmp_path: Path, database: Database,
+) -> None:
+    runtime = _FakeNetworkRuntime()
+    runtime.endpoints["alice"] = Endpoint("dsh-user-alice", CONTAINER_PORT)
+    app = create_app(_settings(tmp_path), database=database, auth=_StubAuth(), runtime=runtime)
+    url = "https://portal.local"
+    transport = ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=transport, base_url=url, headers=ORIGIN) as web,
+        AsyncClient(transport=transport, base_url=url, headers=ORIGIN) as native,
+    ):
+        endpoint = "/api/me/companion/activation"
+        assert (await native.post(endpoint, json={"action": "pair"})).status_code == 401
+
+        async def login(user):
+            res = await web.post("/login", json={"id_number": user, "password": "secret"})
+            assert res.status_code == 200
+
+        async def grant(action="pair"):
+            res = await web.post(endpoint, json={"action": action})
+            assert res.status_code == 200 and "no-store" in res.headers["cache-control"]
+            payload = res.json()
+            assert len(payload["request"]) == 43 and payload["expires_in"] == 120
+            assert (payload["code"] is None) == (action == "start")
+            return {key: payload[key] for key in ("request", "code")}
+
+        async def redeem(data, token=None):
+            headers = {"authorization": f"Bearer {token}"} if token else {}
+            return await native.post("/api/companion/activate", json={**data, "platform": "windows"}, headers=headers)
+
+        login_url = (await web.get("/companion")).headers["location"]
+        assert login_url == "/login?companion=1"
+        assert 'action="/login?companion=1"' in (await web.get(login_url)).text
+        result = await web.post(login_url, data={"id_number": "alice", "password": "secret"})
+        assert result.headers["location"] == "/companion"
+        html = {"accept": "text/html"}
+        assert (await web.get("/companion", headers=html)).status_code == 200
+        assert (await web.get("/", headers=html)).headers["location"] != "/companion"
+        old = await grant()
+        current = await grant()
+        assert (await redeem(old)).status_code == 403
+        assert (await redeem({**current, "code": "bad"})).status_code == 403
+        assert (await redeem(current)).status_code == 403
+        current = await grant()
+        paired = await redeem(current)
+        assert paired.status_code == 200 and "no-store" in paired.headers["cache-control"]
+        token = paired.json()["pairing_token"]
+        assert (await web.get("/", headers=html)).headers["location"] == "/companion"
+        assert (await redeem(current)).status_code == 403
+        assert (await redeem(await grant("start"))).status_code == 403
+        assert (await redeem(await grant("start"), token)).json() == {"status": "ok"}
+        pending = await grant()
+        await web.post("/logout")
+        assert (await redeem(pending)).status_code == 403
+        await login("bob")
+        assert (await redeem(await grant("start"), token)).status_code == 403
+        await web.post("/logout")
+        await login("alice")
+        pending = await grant()
+        await web.delete("/api/me/companion/pair")
+        assert (await redeem(pending)).status_code == 403
+        assert (await redeem(await grant("start"), token)).status_code == 403
+
+
+def test_expired_activation_cannot_be_redeemed() -> None:
+    from app.companion.activation import ActivationStore
+
+    store = ActivationStore()
+    store.ttl = -1
+    handle, code = store.create("alice", "session", pair=True)
+    assert store.consume(handle, code) is None
 
 
 async def test_web_stop_forwards_to_companion_and_aborts_pending_rpc(

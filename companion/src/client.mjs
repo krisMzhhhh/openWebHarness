@@ -8,7 +8,7 @@ import path from "node:path";
 import { McpChild } from "./mcp_child.mjs";
 import { MinimalWebSocket, WsUpgradeError } from "./ws_client.mjs";
 
-const PERMANENT_CLOSE_CODES = new Set([4001, 4002, 4003, 4004]);
+const PERMANENT_CLOSE_CODES = new Set([4000, 4001, 4002, 4003, 4004]);
 // A child that stayed up this long clears its restart backoff.
 const CHILD_UPTIME_RESET_MS = 30000;
 
@@ -358,6 +358,7 @@ export class CompanionClient {
   }
 
   async stop(reason = "companion shutdown") {
+    const wasStopped = this.stopped;
     this.stopped = true;
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
@@ -377,5 +378,6 @@ export class CompanionClient {
       child.killImmediate();
     }
     this._startingChildren.clear();
+    if (!wasStopped) this.onStopped?.();
   }
 }

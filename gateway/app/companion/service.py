@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from weakref import WeakValueDictionary
+
+from app.companion.activation import ActivationStore
 from app.companion.bridge import CompanionBridge
 from app.companion.store import CompanionDeviceRecord, CompanionStore
 from app.companion.tokens import (
@@ -28,6 +32,11 @@ class CompanionService:
         self._store = store
         self._bridge = bridge
         self._secret = gateway_secret
+        self.activations = ActivationStore()
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    def pairing_lock(self, user_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(user_id, asyncio.Lock())
 
     @property
     def slots(self) -> tuple[str, ...]:
@@ -56,18 +65,21 @@ class CompanionService:
         platform: str = "windows",
         device_name: str = "",
     ) -> tuple[str, CompanionDeviceRecord]:
-        store = self._require_store()
-        raw_token, record = await store.issue_pairing(
-            user_id, platform=platform, device_name=device_name
-        )
-        await self._bridge.kick(user_id, code=4002, reason="pairing rotated")
-        return raw_token, record
+        async with self.pairing_lock(user_id):
+            self.activations.cancel(user_id)
+            store = self._require_store()
+            raw_token, record = await store.issue_pairing(
+                user_id, platform=platform, device_name=device_name
+            )
+            await self._bridge.kick(user_id, code=4002, reason="pairing rotated")
+            return raw_token, record
 
     async def revoke_pairing(self, user_id: str) -> bool:
-        store = self._require_store()
-        revoked = await store.revoke_active(user_id)
-        await self._bridge.kick(user_id, code=4002, reason="pairing revoked")
-        return revoked
+        async with self.pairing_lock(user_id):
+            self.activations.cancel(user_id)
+            revoked = await self._require_store().revoke_active(user_id)
+            await self._bridge.kick(user_id, code=4002, reason="pairing revoked")
+            return revoked
 
     async def get_status(self, user_id: str) -> dict[str, object]:
         device = await self._require_store().get_active_device(user_id)

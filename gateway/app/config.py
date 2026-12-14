@@ -206,8 +206,7 @@ class Settings(BaseSettings):
     companion_download_url: str | None = Field(
         default=None,
         description=(
-            "Where employees download the local companion package; the launching "
-            "page links to it when set and tells them to ask the administrator otherwise"
+            "Optional external download page overriding platform packages in data_dir/downloads"
         ),
     )
 
