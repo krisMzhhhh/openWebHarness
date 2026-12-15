@@ -39,28 +39,43 @@
     <section class="panel" id="companion-panel">
       <div class="section-head">
         <h2>本地伴侣</h2>
-        <span class="badge" id="companion-badge">正在读取…</span>
+        <div class="companion-state">
+          <span class="badge" id="companion-badge">正在读取…</span>
+          <div class="companion-options" id="companion-options">
+            <button id="companion-more" class="btn btn-small" type="button" aria-label="更多伴侣操作"
+              aria-controls="companion-menu" aria-expanded="false" hidden>⋯</button>
+            <div class="companion-menu" id="companion-menu" hidden>
+              <details id="companion-downloads" hidden>
+                <summary>下载伴侣</summary>
+              </details>
+              <details id="companion-advanced">
+                <summary>高级设置</summary>
+                <p class="muted">仅在无法唤起伴侣或需要自定义配置时使用。下载的文件含有设备凭据，请妥善保管。</p>
+                <button id="companion-pair" class="btn btn-small" type="button">手动配对并下载配置</button>
+              </details>
+              <button id="companion-revoke" class="btn btn-small btn-danger" type="button" hidden>解除配对</button>
+            </div>
+          </div>
+        </div>
       </div>
-      <p class="muted">支持 Windows 和 Linux。首次使用请安装伴侣，再配对这台电脑。</p>
+      <p class="muted" id="companion-intro">支持 Windows 和 Linux。首次使用请安装伴侣，再配对这台电脑。</p>
       <p id="companion-detail"></p>
-      <div class="actions">
+      <div id="companion-download-group">
+        <div class="actions" id="companion-packages" hidden>
+          <select id="companion-platform" class="select" aria-label="选择下载平台" hidden></select>
+          <a id="companion-download" class="btn" href="#">下载本地伴侣</a>
+        </div>
+        <p class="muted" id="companion-download-fallback">伴侣安装包请向管理员索取。</p>
+      </div>
+      <div class="actions" id="companion-primary">
         <button id="companion-open" class="btn btn-primary" type="button" hidden>启动本地伴侣</button>
         <button id="companion-bind" class="btn btn-primary" type="button" hidden>配对并启动</button>
-      </div>
-      <div class="actions" id="companion-packages" hidden>
-        <select id="companion-platform" class="select" aria-label="选择下载平台" hidden></select>
-        <a id="companion-download" class="btn" href="#">下载本地伴侣</a>
       </div>
       <section id="activation" class="activation" hidden aria-live="polite">
         <strong id="activation-code" hidden></strong>
         <p id="activation-hint"></p>
         <a id="activation-retry" class="btn btn-small">再次打开伴侣</a>
       </section>
-      <div class="actions" hidden>
-        <button id="companion-pair" class="btn btn-small" type="button">手动配对并下载配置</button>
-        <button id="companion-revoke" class="btn btn-small btn-danger" type="button" hidden>解除配对</button>
-      </div>
-      <p class="muted" id="companion-download-fallback">伴侣安装包请向管理员索取。</p>
       <p class="muted" id="companion-note" role="status" aria-live="polite"></p>
     </section>
   </main>

@@ -11,6 +11,7 @@ import { activate, askCode, parseActivation, trustedOrigin } from "../src/activa
 import { CompanionClient, resolveCompanionPlatform } from "../src/client.mjs";
 import { McpChild } from "../src/mcp_child.mjs";
 import { fileTools } from "../src/fs_tools.mjs";
+import { answer } from "../src/tool_policy.mjs";
 import { PanicController } from "../src/panic.mjs";
 import { buildPortableBundle, normalizeTargetPlatform } from "../scripts/package.mjs";
 import { fileURLToPath } from "node:url";
@@ -681,6 +682,50 @@ test("buildPortableBundle refuses to cross-build without a runtime unless told t
   }
 });
 
+test("recycle guards reject protected roots before approval and cancel on disconnect", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-roots-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const documents = path.join(root, "redirected", "documents");
+  fs.mkdirSync(documents, { recursive: true });
+  const file = path.join(documents, "a.txt");
+  fs.writeFileSync(file, "test");
+  let prompts = 0;
+  let started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const policy = fileTools([root], {
+    folders: async () => ({ documents }),
+    approve: async (_, signal) => {
+      prompts++;
+      started();
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return true;
+    },
+    perform: async () => assert.fail("cancelled operation ran"),
+  });
+  for (const target of [root, path.dirname(documents), documents]) {
+    await assert.rejects(policy.call("delete_path", { path: target }), /不能删除/);
+  }
+  assert.equal(prompts, 0);
+  const pending = policy.call("delete_path", { path: file });
+  await waiting;
+  await assert.rejects(policy.call("delete_path", { path: file }), /等待确认/);
+  policy.cancel();
+  await assert.rejects(pending, /abort/i);
+  assert.ok(fs.existsSync(file));
+  assert.deepEqual(await policy.call("get_special_folders", {}), { documents: fs.realpathSync.native(documents) });
+});
+
+test("tool policy filters every page, keeps schemas and only appends extensions once", async () => {
+  const policy = fileTools([]);
+  const inputSchema = { type: "object" };
+  const page = await answer(policy, { method: "tools/list" }, async () => ({
+    result: { nextCursor: "2", tools: [{ name: "read_file" }, { name: "read_text_file", inputSchema }] },
+  }));
+  assert.equal(page.result.tools.length, 1);
+  assert.equal(page.result.tools[0].inputSchema, inputSchema);
+  assert.match(page.result.tools[0].description, /UTF-8/);
+});
+
 test("file tools enforce scope, local confirmation and cancellation", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-files-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -690,17 +735,19 @@ test("file tools enforce scope, local confirmation and cancellation", async t =>
   fs.writeFileSync(script, "");
   const calls = [];
   let allow = false;
-  const extra = fileTools([root], {
+  const policy = fileTools([root], {
     folders: async () => ({ desktop: root, documents: os.tmpdir() }),
     approve: async () => allow,
     perform: async (...args) => calls.push(args),
   });
-  async function call(name, args) {
-    const reply = await extra.request({ method: "tools/call", id: 9, params: { name, arguments: args } });
+  const stock = () => assert.fail("reached the stock server");
+  const ask = on => async (name, args) => {
+    const reply = await answer(on, { method: "tools/call", id: 9, params: { name, arguments: args } }, stock);
     assert.equal(reply.id, 9);
     if (reply.result.isError) throw Error(reply.result.content[0].text);
     return JSON.parse(reply.result.content[0].text);
-  }
+  };
+  const call = ask(policy);
   assert.deepEqual(await call("get_special_folders", {}), { desktop: fs.realpathSync.native(root) });
   await assert.rejects(call("open_file", { path: file }), /拒绝/);
   allow = true;
@@ -711,47 +758,105 @@ test("file tools enforce scope, local confirmation and cancellation", async t =>
   assert.equal(calls.length, 0);
   await call("open_folder", { path: root });
   await call("open_file", { path: file });
-  await call("reveal_file", { path: file });
+  await call("open_folder", { path: file });
+  assert.deepEqual(calls.map(([action, , mode]) => [action, mode]),
+    [["open_folder", ""], ["open_file", ""], ["open_folder", "locate"]]);
+
+  // Deleting takes a file, a folder, and a link by the link rather than by what it points to.
+  const folder = path.join(root, "folder");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "a.txt"), "a");
+  const link = path.join(root, "link");
+  fs.symlinkSync(folder, link, process.platform === "win32" ? "junction" : "dir");
+  for (const target of [folder, file, link]) await call("delete_path", { path: target });
+  assert.deepEqual(calls.slice(3).map(([action, , mode]) => [action, mode]), Array(3).fill(["delete_path", "recycle"]));
+  assert.ok(path.basename(calls[3][1]) === "folder" && path.basename(calls[4][1]) === "report.docx");
+  assert.equal(calls[5][1], link);
+
+  // A drive root is never deleted, whatever the allowed range is.
+  const drive = path.parse(root).root;
+  const wholeDisk = fileTools([drive], { approve: async () => true, perform: async () => assert.fail("performed") });
+  await assert.rejects(ask(wholeDisk)("delete_path", { path: drive }), /根目录/);
+
   const pending = call("open_file", { path: file });
-  extra.stop();
+  policy.stop();
   await assert.rejects(pending);
-  assert.deepEqual(calls.map(([name]) => name), ["open_folder", "open_file", "reveal_file"]);
+
+  const listed = await answer(policy, { method: "tools/list", id: 3 },
+    () => ({ jsonrpc: "2.0", id: 3, result: { tools: [{ name: "read_file" }, { name: "write_file" }] } }));
+  assert.deepEqual(listed.result.tools.map(tool => tool.name),
+    ["write_file", "open_file", "open_folder", "delete_path", "get_special_folders"]);
+  const retired = await answer(policy, { method: "tools/call", id: 4, params: { name: "read_file" } }, stock);
+  assert.match(retired.result.content[0].text, /read_text_file/);
 });
 
-test("builtin fs exposes four more tools over the same connection and keeps stock calls", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-tools-"));
+// Sends one JSON-RPC request to a slot through the mock gateway and returns its ``result``.
+function askSlot(conn, slot) {
+  let id = 0;
+  return async (method, params = {}) => {
+    const n = ++id;
+    conn.sendJson({ type: "req", id: n, slot, message: { jsonrpc: "2.0", id: n, method, params } });
+    const reply = () => conn.messages.find(m => m.type === "res" && m.id === n);
+    await waitFor(reply, 10000);
+    return reply().message.result;
+  };
+}
+
+// A builtin slot beside its stock server, the way ``runCompanion`` starts it.
+async function startSlot(t, names) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-slot-"));
   const gw = createMockWsGateway();
-  let client;
-  try {
-    const slots = buildSlotsConfig({ allowedRoot: root, slots: ["fs"] });
-    client = new CompanionClient({ slots, allowedRoot: root, token: "owhc_test_token", url: await gw.listen() });
-    await client.start();
-    assert.deepEqual([...client.children.keys()], ["fs"]);
-    const conn = gw.connections[0];
-    let id = 0;
-    async function request(method, params = {}) {
-      const n = ++id;
-      conn.sendJson({ type: "req", id: n, slot: "fs", message: { jsonrpc: "2.0", id: n, method, params } });
-      const result = () => conn.messages.find(m => m.type === "res" && m.id === n);
-      await waitFor(result, 10000);
-      return result().message.result;
-    }
-    const names = (await request("tools/list")).tools.map(tool => tool.name);
-    for (const name of ["open_file", "open_folder", "reveal_file", "get_special_folders", "read_text_file"]) {
-      assert.equal(names.filter(n => n === name).length, 1);
-    }
-    assert.ok(!names.includes("launch_app"));
-    const original = await request("tools/call", { name: "list_allowed_directories", arguments: {} });
-    assert.ok(original.content[0].text.includes(root));
-    const denied = await request("tools/call", { name: "open_folder", arguments: { path: os.tmpdir() } });
-    assert.ok(denied.isError);
-    const folders = await request("tools/call", { name: "get_special_folders", arguments: {} });
-    assert.deepEqual(JSON.parse(folders.content[0].text), {});
-  } finally {
+  const cleanup = async () => {
     await client?.stop();
     await gw.close();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  };
+  let client;
+  t.after(cleanup);
+  try {
+    client = new CompanionClient({
+      slots: buildSlotsConfig({ allowedRoot: root, slots: names }),
+      allowedRoot: root,
+      token: "owhc_test_token",
+      url: await gw.listen(),
+    });
+    await client.start();
+    assert.deepEqual([...client.children.keys()], names);
+    return { request: askSlot(gw.connections[0], names[0]), root };
+  } catch (err) {
+    await cleanup();
+    throw err;
   }
+}
+
+test("builtin fs offers the file tools over the same connection and keeps stock calls", async t => {
+  const { request, root } = await startSlot(t, ["fs"]);
+  const names = (await request("tools/list")).tools.map(tool => tool.name);
+  assert.equal(names.length, 19);
+  assert.equal(new Set(names).size, names.length);
+  for (const name of ["open_file", "open_folder", "delete_path", "get_special_folders", "read_text_file"]) {
+    assert.equal(names.filter(n => n === name).length, 1);
+  }
+  assert.ok(!names.includes("read_file"));
+  const original = await request("tools/call", { name: "list_allowed_directories", arguments: {} });
+  assert.ok(original.content[0].text.includes(root));
+  const retired = await request("tools/call", { name: "read_file", arguments: { path: "x.txt" } });
+  assert.match(retired.content[0].text, /read_text_file/);
+  const denied = await request("tools/call", { name: "open_folder", arguments: { path: os.tmpdir() } });
+  assert.ok(denied.isError);
+  const folders = await request("tools/call", { name: "get_special_folders", arguments: {} });
+  assert.deepEqual(JSON.parse(folders.content[0].text), {});
+});
+
+test("builtin browser keeps recording and offers neither running code nor developer tools", async t => {
+  const { request } = await startSlot(t, ["browser"]);
+  const names = (await request("tools/list")).tools.map(tool => tool.name);
+  assert.equal(names.length, 26);
+  assert.ok(names.includes("browser_start_recording") && names.includes("browser_stop_recording"));
+  assert.ok(!names.includes("browser_run_code_unsafe") && !names.includes("browser_start_video"));
+  const refused = await request("tools/call", { name: "browser_run_code_unsafe", arguments: { code: "() => 1" } });
+  assert.ok(refused.isError);
+  assert.match(refused.content[0].text, /文件工具/);
 });
 
 test("buildSlotsConfig supports explicit mcpServers with custom stdio MCPs and builtin overrides", () => {

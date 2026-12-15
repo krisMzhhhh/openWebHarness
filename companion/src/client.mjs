@@ -26,7 +26,7 @@ export class CompanionClient {
    *   url: string,
    *   token: string,
    *   allowedRoot: string,
-   *   slots: Record<string, {command: string, args: string[], cwd?: string, env?: Record<string, string>, createFileTools?: Function}>,
+   *   slots: Record<string, {command: string, args: string[], cwd?: string, env?: Record<string, string>, createPolicy?: Function}>,
    *   platform?: "windows" | "linux",
    *   deviceName?: string,
    *   caPemPath?: string,
@@ -90,8 +90,9 @@ export class CompanionClient {
       args: def.args || [],
       cwd: def.cwd || this.allowedRoot,
       env: def.env || process.env,
+      // Fresh for every (re)start: a policy may hold state such as a pending confirmation.
+      policy: def.createPolicy?.(),
     });
-    child.fileTools = def.createFileTools?.();
     child.on("notification", (msg) => this._sendEvent(slot, msg));
     // ``McpChild`` reports a spawn failure through both events; neither may take the companion down.
     child.on("error", (err) => this.log(`MCP child ${slot} failed: ${err.message}`));
@@ -221,6 +222,9 @@ export class CompanionClient {
       });
 
       ws.on("close", (code, reason) => {
+        if (this.ws === ws) {
+          for (const child of this.children.values()) child.policy?.cancel?.();
+        }
         this._stopHeartbeatWatch();
         if (this.ws === ws) this.ws = null;
         if (PERMANENT_CLOSE_CODES.has(code)) {
@@ -317,8 +321,7 @@ export class CompanionClient {
     }
 
     try {
-      const forward = () => child.request(message);
-      const reply = child.fileTools ? await child.fileTools.request(message, forward) : await forward();
+      const reply = await child.request(message);
       this._sendResponse(ws, reqId, reply);
     } catch (err) {
       this._sendResponse(ws, reqId, {

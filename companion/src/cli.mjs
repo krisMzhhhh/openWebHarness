@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { CompanionClient, resolveCompanionPlatform } from "./client.mjs";
 import { fileTools } from "./fs_tools.mjs";
 import { PanicController } from "./panic.mjs";
+import { BROWSER_POLICY } from "./tool_policy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const COMPANION_ROOT = path.resolve(__dirname, "..");
@@ -121,7 +122,7 @@ function _buildFilesystemSlot(options, allowedRoot, execPath, spec = {}) {
   return {
     command: execPath,
     args: [fsBin, ...entryRoots],
-    createFileTools: () => fileTools(entryRoots),
+    createPolicy: () => fileTools(entryRoots),
     cwd,
     ...(env ? { env } : {}),
   };
@@ -180,6 +181,7 @@ function _buildPlaywrightSlot(options, allowedRoot, execPath, spec = {}) {
   return {
     command: execPath,
     args: pwArgs,
+    createPolicy: () => BROWSER_POLICY,
     cwd,
     ...(env ? { env } : {}),
   };

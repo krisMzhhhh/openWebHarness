@@ -4,6 +4,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { answer } from "./tool_policy.mjs";
 
 export class McpChild extends EventEmitter {
   /**
@@ -14,6 +15,7 @@ export class McpChild extends EventEmitter {
    *   cwd: string,
    *   env?: Record<string, string>,
    *   initTimeoutMs?: number,
+   *   policy?: {hidden?: Record<string, string>, descriptions?: Record<string, string>, tools?: object[], call?: Function, cancel?: Function, stop?: Function},
    * }} options
    */
   constructor(options) {
@@ -24,6 +26,8 @@ export class McpChild extends EventEmitter {
     this.cwd = options.cwd;
     this.env = options.env || process.env;
     this.initTimeoutMs = options.initTimeoutMs ?? 30000;
+    // Tools the server must not offer and tools answered here instead (see tool_policy.mjs).
+    this.policy = options.policy || null;
     this.child = null;
     this.serverInfo = null;
     this._stdoutBuf = "";
@@ -58,7 +62,6 @@ export class McpChild extends EventEmitter {
     this.child.stdin.on("error", (err) => this._failAllPending(err));
 
     this.child.on("exit", (code, signal) => {
-      this.fileTools?.stop();
       this.exited = true;
       const err = new Error(`MCP child ${this.slot} exited (code=${code}, signal=${signal})`);
       this._failAllPending(err);
@@ -100,6 +103,13 @@ export class McpChild extends EventEmitter {
     if (!this.child || this.exited || this.child.exitCode !== null || this._stopped) {
       throw new Error(`MCP child ${this.slot} is not running`);
     }
+    // What the policy forwards goes straight to the server, not through the policy again.
+    return this.policy
+      ? answer(this.policy, message, plain => this._request(plain, timeoutMs))
+      : this._request(message, timeoutMs);
+  }
+
+  async _request(message, timeoutMs) {
     const callerId = message.id;
     const childId = ++this._nextChildId;
     const payload = { ...message, id: childId };
@@ -137,7 +147,6 @@ export class McpChild extends EventEmitter {
   }
 
   killImmediate() {
-    this.fileTools?.stop();
     if (this._stopped) return;
     this._stopped = true;
     const proc = this.child;
@@ -210,6 +219,8 @@ export class McpChild extends EventEmitter {
   }
 
   _failAllPending(err) {
+    // A confirmation the policy is waiting on must not outlive this link.
+    this.policy?.stop?.();
     for (const [id, entry] of this._pending.entries()) {
       this._pending.delete(id);
       entry.reject(err);

@@ -137,7 +137,7 @@ export function buildPortableBundle({
     fs.chmodSync(shPath, 0o755);
   }
 
-  const keyFiles = ["package.json", ...fs.readdirSync(path.join(root, "src")).filter(f => f.endsWith(".mjs")).map(f => "src/" + f)];
+  const keyFiles = ["package.json", ...fs.readdirSync(path.join(root, "src")).filter(f => /\.(mjs|cs)$/.test(f)).map(f => "src/" + f)];
   if (portal) {
     fs.copyFileSync(path.join(root, "scripts", "install.mjs"), path.join(bundleDir, "install.mjs"));
     fs.writeFileSync(path.join(bundleDir, "deployment.json"), JSON.stringify({ origin: portal, ca: !!caPath }));

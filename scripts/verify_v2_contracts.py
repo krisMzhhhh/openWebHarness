@@ -978,7 +978,8 @@ class _BridgeHandler(_Handler):
 
 class CompanionShim:
     """Prototype of the local companion: outbound-only WSS multiplexing stock ``stdio`` MCP servers,
-    forwarding every tool call untouched like the real companion."""
+    forwarding every tool call untouched. The real companion narrows the tool list
+    (companion/src/tool_policy.mjs); this shim only checks the bridge, so it keeps the servers' own lists."""
 
     def __init__(self, ws_url_path: str, host: str, port: int, slots: dict[str, list[str]],
                  allowed_root: Path) -> None:

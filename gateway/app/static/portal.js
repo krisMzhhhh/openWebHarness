@@ -1,7 +1,7 @@
 // The page between sign-in and the workspace. Nothing starts until the employee
 // clicks "进入工作空间": the local companion has to be online as the workspace
 // starts, or DSH registers none of its tools for that run.
-import { $, el, fmtTime, getJson, sendJson } from "./shared.js";
+import { $, fmtTime, getJson, sendJson } from "./shared.js";
 
 const boot = JSON.parse($("boot").textContent);
 const targetUrl = boot.targetUrl || "/";
@@ -121,27 +121,18 @@ const help = $("activation-hint");
 const retryLink = $("activation-retry");
 let pending = null;
 
-// Keep one set of download controls so moving it never resets the selected platform.
+// Once paired, downloading and re-pairing wait behind "⋯"; before that both sit in the card.
+// The same two nodes move between the two places, so the chosen platform is kept.
+const primary = $("companion-primary");
+const intro = $("companion-intro");
 const packages = $("companion-packages");
+const downloadGroup = packages.parentElement;
 const instructions = $("companion-download-fallback");
-const primary = openBtn.parentElement;
-const oldActions = pairBtn.parentElement;
-const intro = companionPanel.querySelector(".section-head + p");
-const downloadGroup = el("div", { class: "companion-downloads" }, packages, instructions);
-const downloads = el("details", {}, el("summary", {}, "下载伴侣"));
-const advanced = el("details", {}, el("summary", {}, "高级设置"),
-  el("p", { class: "muted" }, "仅在无法唤起伴侣或需要自定义配置时使用。下载的文件含有设备凭据，请妥善保管。"),
-  pairBtn);
-const menu = el("div", { class: "companion-menu", id: "companion-menu", hidden: true }, downloads, advanced, revokeBtn);
-const more = el("button", {
-  type: "button", class: "btn btn-small", text: "⋯", "aria-label": "更多伴侣操作",
-  "aria-controls": menu.id, "aria-expanded": "false", hidden: true,
-});
-const actions = el("div", { class: "companion-options" }, more, menu);
-const stateBar = el("div", { class: "companion-state" });
-badge.replaceWith(stateBar);
-stateBar.append(badge, actions);
-oldActions.remove();
+const more = $("companion-more");
+const options = $("companion-options");
+const menu = $("companion-menu");
+const downloads = $("companion-downloads");
+const advanced = $("companion-advanced");
 
 function toggleMenu(show) {
   more.setAttribute("aria-expanded", String(show));
@@ -150,12 +141,12 @@ function toggleMenu(show) {
 }
 more.addEventListener("click", () => toggleMenu(menu.hidden));
 document.addEventListener("click", event => {
-  if (!actions.contains(event.target)) toggleMenu(false);
+  if (!options.contains(event.target)) toggleMenu(false);
 });
-actions.addEventListener("focusout", event => {
-  if (event.relatedTarget && !actions.contains(event.relatedTarget)) toggleMenu(false);
+options.addEventListener("focusout", event => {
+  if (event.relatedTarget && !options.contains(event.relatedTarget)) toggleMenu(false);
 });
-actions.addEventListener("keydown", event => {
+options.addEventListener("keydown", event => {
   if (event.key === "Escape") {
     toggleMenu(false);
     more.focus();
@@ -203,9 +194,8 @@ function renderCompanion(status) {
   if (status.online && status.slots?.length) {
     detail.textContent += " · " + status.slots.map(slot => ({ fs: "本地文件", browser: "浏览器" })[slot] || slot).join("、");
   }
-  if (bindBtn.parentElement !== (status.paired ? menu : primary) || more.hidden) {
+  if (bindBtn.parentElement !== (status.paired ? menu : primary)) {
     toggleMenu(false);
-    more.hidden = false;
     downloads.hidden = !status.paired;
     if (status.paired) {
       downloads.append(downloadGroup);
@@ -215,6 +205,7 @@ function renderCompanion(status) {
       primary.append(bindBtn);
     }
   }
+  more.hidden = false;
   primary.hidden = status.online;
   intro.hidden = status.paired;
   openBtn.hidden = !status.paired || status.online;

@@ -26,7 +26,7 @@ COMPANION_STOP_GUIDANCE = (
     "Error: 网页端已停止当前任务，本地伴侣正在终止执行中的子进程。"
 )
 COMPANION_TIMEOUT_GUIDANCE = (
-    "Error: 本地伴侣调用超时或已断开连接，请检查伴侣状态后重试。"
+    "Error: 本地伴侣调用超时或已断开连接，操作结果未知。请先核对实际状态，不要自动重试。"
 )
 COMPANION_SLOT_DISABLED_GUIDANCE = (
     "Error: 本地伴侣在线，但没有启用这项能力（槽位 {slot}）。请在 companion.config.json 的"

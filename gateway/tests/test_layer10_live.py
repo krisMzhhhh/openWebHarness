@@ -69,8 +69,9 @@ BROWSER_NAV_TOOL = "mcp__companion-browser__browser_navigate"
 BROWSER_EVAL_TOOL = "mcp__companion-browser__browser_evaluate"
 BROWSER_SHOT_TOOL = "mcp__companion-browser__browser_take_screenshot"
 BROWSER_UNSAFE_TOOL = "mcp__companion-browser__browser_run_code_unsafe"
+BROWSER_RECORD_TOOL = "mcp__companion-browser__browser_start_recording"
 OFFLINE_HINT = "本地伴侣未连接"
-# The companion used to refuse tool calls itself; it must no longer answer in its own voice.
+# The companion used to refuse file writes itself; writes must reach the stock server untouched.
 GUARD_HINT = "伴侣护栏"
 
 # One MCP request from inside a container, as the container's own agent would send it.
@@ -686,12 +687,15 @@ async def test_cloud_agent_drives_local_chrome_and_web_stop_interrupts_companion
             shot_turn = await dsh.turn("OWH_L10B_SHOT")
             assert (root / "chrome-10b.png").is_file(), _texts(shot_turn)
 
-            # 2. The companion forwards browser_run_code_unsafe and every other browser tool
-            #    untouched; where a screenshot may land is the stock server's own boundary.
+            # 2. The browser slot works on web pages only: recording is offered, running code on the
+            #    employee's computer is not. Where a screenshot may land is the stock server's own boundary.
+            offered = await asyncio.to_thread(_tools_offered, dsh, stack.llm, "OWH_L10B_POLICY")
+            assert BROWSER_RECORD_TOOL in offered and BROWSER_UNSAFE_TOOL not in offered, offered
             stack.llm.reset(
                 "tool",
                 [
                     {
+                        # A workspace that listed its tools before the companion's upgrade can still send this.
                         "marker": "OWH_L10B_UNSAFE",
                         "name": BROWSER_UNSAFE_TOOL,
                         "arguments": {"code": "() => 1"},
@@ -704,7 +708,10 @@ async def test_cloud_agent_drives_local_chrome_and_web_stop_interrupts_companion
                 ],
             )
             unsafe_turn = await dsh.turn("OWH_L10B_UNSAFE")
-            assert not any(GUARD_HINT in t for t in _texts(unsafe_turn)), _texts(unsafe_turn)
+            # DSH refuses a tool it was never offered, before the companion sees the call; a workspace
+            # that listed an older tool list gets the companion's own refusal (companion tests).
+            unsafe_texts = _texts(unsafe_turn)
+            assert any("unknown tool" in t and BROWSER_UNSAFE_TOOL in t for t in unsafe_texts), unsafe_texts
             esc_turn = await dsh.turn("OWH_L10B_ESC")
             assert not any(GUARD_HINT in t for t in _texts(esc_turn)), _texts(esc_turn)
             assert not (root.parent / "escaped-chrome.png").exists()

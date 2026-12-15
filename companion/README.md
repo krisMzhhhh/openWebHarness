@@ -65,7 +65,7 @@ openharness-companion --config companion.config.json
 
 ## 2. 本机浏览器与登录态复用（默认 Chrome）
 
-伴侣默认托管 `@playwright/mcp@0.0.86`（`--browser chrome --caps devtools`，不使用 Edge），下载与截图输出目录默认放在伴侣目录下的 `browser-outputs/`（伴侣目录见第 3 节）。默认启用 `devtools` 能力以支持 `browser_start_recording` / `browser_stop_recording` 人工操作录制；如需关闭或调整，可传 `--caps none`（或配置 `browserCaps` / `OWH_BROWSER_CAPS`）。
+伴侣默认托管 `@playwright/mcp@0.0.86`（`--browser chrome --caps devtools`，不使用 Edge），下载与截图输出目录默认放在伴侣目录下的 `browser-outputs/`（伴侣目录见第 3 节）。启用 `devtools` 是为了 `browser_start_recording` / `browser_stop_recording` 人工操作录制；随录制一起带来的录屏、追踪、高亮等调试工具，以及在本机运行代码的 `browser_run_code_unsafe`，都不提供给模型。连录制也不要时可传 `--caps none`（或配置 `browserCaps` / `OWH_BROWSER_CAPS`）。
 
 ### 登录态复用
 1. **默认持久化 Profile（开箱即用）**：默认使用伴侣目录下的 `.chrome-profile` 拉起 Chrome。员工首次在打开的 Chrome 窗口里登录内网 SSO，后续重启伴侣或新开会话都会自动复用该登录态。
@@ -74,20 +74,22 @@ openharness-companion --config companion.config.json
 
 只使用文件槽时可传入 `--no-browser` 或 `--slots fs`。以后启用浏览器槽需要依次重启伴侣、工作空间。
 
-### 从文件槽打开本机文档
+### 从文件槽打开本机文档与删除文件
 
-内置 `fs` 在原有 filesystem 工具上增加四项能力。升级后重启伴侣，让工作空间重新加载工具列表。无需注册新槽位或启动浏览器。
+内置 `fs` 在原有 filesystem 工具上增加四项能力，并去掉已弃用的重复工具 `read_file`（改用 `read_text_file`）。升级后重启伴侣，让工作空间重新加载工具列表。无需注册新槽位或启动浏览器。
 
 - `get_special_folders` 只返回授权范围内实际存在的桌面、文档和下载目录。
-- `open_file` 用系统默认程序打开常见文档或媒体，不接受程序、脚本、快捷方式和命令行参数。`open_folder` 打开目录，`reveal_file` 在文件管理器中定位文件。
-- 后三项要求在本机确认目标路径。拒绝、超时或无法显示确认框时不会执行。成功仅表示请求已交给系统。Linux 桌面需提供 zenity、xdg-user-dir、xdg-open，定位文件还需要 gdbus 和支持 FileManager1 的文件管理器。
+- `open_file` 用系统默认程序打开常见文档或媒体，不接受程序、脚本、快捷方式和命令行参数。`open_folder` 打开目录；给出文件路径时，在文件管理器中定位并选中它。
+- `delete_path` 每次仅回收一个明确指定的文件或目录。不能删除盘根、授权根、用户主目录、桌面、文档或下载目录本身及其上级目录。系统和伴侣目录树也受保护。Windows 通过 Shell 申请回收并在执行前否决普通删除，Linux 用 `gio trash`。不提供永久删除。
+- 打开、定位、回收前均显示完整路径，30 秒未确认就放弃。本机总预算 50 秒，其中回收最多 15 秒。断开连接时取消待确认的请求。若执行中超时或断开，先核对原路径和回收站，避免重复操作。打开请求成功只表示已交给系统。
+- Linux 桌面需提供 zenity、xdg-user-dir、xdg-open 和 gio。定位文件还需 gdbus 和支持 FileManager1 的文件管理器。
 
 ## 3. 文件范围、权限边界与停止
 
 - 令牌通过 `Authorization: Bearer <token>` 请求头发送，不写入 URL 查询参数。`--url` / `--token` / `--root` 这三个命令行参数仍然可用，但会留在进程列表里，只适合本机调试。
 - **文件范围（`root` / `--root`，可选）**：不传时文件槽位覆盖本机全部磁盘（Windows 自动探测所有可用盘符，Linux 为 `/`）；传了则只限这一个目录，官方 filesystem 服务自己守住这条边界。
 - **伴侣目录**：伴侣自己的文件和子进程工作目录。传了 `--root` 时就是它；不传时是用户主目录下的 `.openharness-companion/`。
-- **权限边界由员工自行负责**：上述本机确认仅适用于新增的打开和定位操作。原有文件读写和浏览器工具没有增加确认。云端智能体能读写范围内的任何文件（含脚本与可执行文件），以员工本人的浏览器登录态操作网页，全部浏览器工具可用；`browser_file_upload` 能上传本机任意可读文件——官方 `@playwright/mcp` 不限制读路径，传了 `--root` 也不受约束。请先确保仅对受信员工开放（向非受信用户开放前须先完成三期模块 B）。
+- **权限边界由员工自行负责**：上述本机确认仅适用于打开和删除。原有文件读写、移动、复制和浏览器工具没有确认。云端智能体能读写范围内的任何文件（含脚本与可执行文件），以员工本人的浏览器登录态操作网页；`browser_file_upload` 和 `browser_drop` 能把本机任意可读文件交给智能体正在操作的网页——官方 `@playwright/mcp` 不限制读路径，传了 `--root` 也不受约束。请先确保仅对受信员工开放（向非受信用户开放前须先完成三期模块 B）。
 - **本地 MCP 服务崩溃**：子进程意外退出时伴侣不会跟着退出，会按 `0.5` 秒起步、上限 `15` 秒的退避自动把它拉起来；重启期间对该工具的调用立刻返回错误（`slot <name> is restarting`），不会挂起。
 - **网页端「停止」与急停（Panic Stop）**：
   - 在网页端点击「停止」时，网关会经反向 WSS 向伴侣发送 `stop` 指令，伴侣立即终止本地正在运行的 MCP 子进程任务并自动恢复待命。
