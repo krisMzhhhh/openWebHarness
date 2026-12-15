@@ -154,6 +154,7 @@ class ManagedContainer:
     exit_code: int
     preset_hash: str | None = None
     started_at: datetime | None = None
+    skills_release: str | None = None
 
     @property
     def running(self) -> bool:

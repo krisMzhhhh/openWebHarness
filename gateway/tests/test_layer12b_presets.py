@@ -6,6 +6,7 @@ import asyncio
 import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from app.presets.injector import PresetInjector, render_cordis_patch
 from app.presets.manager import PresetManager
 from app.presets.schemas import LlmProviderSpec
 from app.presets.store import PresetEditError, PresetStore, validate_skill_markdown
-from app.runtime.base import PRESET_HASH_LABEL, ROLE_LABEL
+from app.runtime.base import PRESET_HASH_LABEL, ROLE_LABEL, BackendError
 from app.runtime.docker_backend import DockerBackend
 from tests._identity_fixtures import id_number_for
 from tests.test_reaper import (
@@ -227,6 +228,47 @@ async def test_llm_proxy_resolve_upstream_enforces_host_and_env_guards_at_runtim
 
 
 # --- publish, immutable snapshots, rollback, and RBAC ---------------------------------
+
+
+async def test_only_unmounted_historical_snapshots_can_be_deleted(apps: Apps) -> None:
+    h = apps()
+    endpoint = "/api/admin/presets/default"
+    releases = f"{endpoint}/releases"
+    root = h.app.state.preset_store.manager.presets_dir / "default" / "releases"
+    async with running(h.app) as client:
+        async def delete(version: str) -> int:
+            return (await client.delete(f"{releases}/{version}", headers=ORIGIN)).status_code
+
+        assert await delete("v1") == 401
+        await login(client, "admin", ADMIN_PASSWORD)
+        assert (await client.put(endpoint, json=_edit_payload(), headers=ORIGIN)).status_code == 200
+        assert await delete("v2") == 409
+        assert await delete("v01") == 400
+        assert await delete("v3") == 404
+        assert (await client.delete(f"{releases}/v1")).status_code == 403
+        h.app.state.launch_roles[asyncio.current_task()] = "default"
+        assert await delete("v1") == 409
+        h.app.state.launch_roles.clear()
+        h.runtime.list_error = BackendError("unavailable")
+        assert await delete("v1") == 503
+        h.runtime.list_error = None
+        for state in ("running", "exited"):
+            shell = h.runtime.add("bob", state=state)
+            h.runtime.containers["bob"] = replace(shell, skills_release="v1")
+            assert await delete("v1") == 409
+        h.runtime.containers.clear()
+        rollback = await client.post(f"{endpoint}/rollback", json={"version": "v1"}, headers=ORIGIN)
+        assert rollback.status_code == 200
+        assert await delete("v1") == 409
+        assert await delete("v2") == 204
+        assert await delete("v2") == 404
+        assert not (root / "v2").exists()
+        assert (root / "v1" / "skills").is_dir()
+        assert (await client.post(f"{endpoint}/rollback", json={"version": "v2"}, headers=ORIGIN)).status_code == 400
+        published = await client.put(endpoint, json=_edit_payload(), headers=ORIGIN)
+        assert published.json()["published"]["version"] == "v3"
+        entries = (await client.get("/api/admin/audit")).json()["items"]
+        assert sum(e["action"] == "admin.preset_delete_release" for e in entries) == 1
 
 
 async def test_thinking_round_trip_protocol_default_and_rollback(apps: Apps) -> None:
@@ -949,3 +991,24 @@ async def test_probe_upstream_models_handles_success_auth_404_unset_and_guards(
                 assert "2 MiB" in huge.json()["error"]
     finally:
         await llm_client.aclose()
+
+
+async def test_corrupted_release_floor_does_not_block_publish_or_delete(apps: Apps) -> None:
+    h = apps()
+    endpoint = "/api/admin/presets/default"
+    root = h.app.state.preset_injector.manager.presets_dir / "default" / "releases"
+    floor = root / ".last-deleted"
+
+    async with running(h.app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        assert (await client.put(endpoint, json=_edit_payload(), headers=ORIGIN)).status_code == 200
+        assert (await client.put(endpoint, json=_edit_payload(), headers=ORIGIN)).status_code == 200
+
+        floor.write_text("", encoding="ascii")
+        assert (await client.delete(f"{endpoint}/releases/v2", headers=ORIGIN)).status_code == 204
+        assert floor.read_text(encoding="ascii").strip() == "2"
+
+        floor.write_text("not-a-number\n", encoding="ascii")
+        pub = await client.put(endpoint, json=_edit_payload(), headers=ORIGIN)
+        assert pub.status_code == 200
+        assert pub.json()["published"]["version"] == "v4"

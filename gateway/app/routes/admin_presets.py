@@ -7,6 +7,7 @@ only image, llm.route and llm.api are locked to the host preset.
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import asdict
 from typing import Any
 
@@ -15,7 +16,8 @@ from fastapi.responses import JSONResponse, Response
 
 from app.audit import record_audit
 from app.presets.manager import PresetLoadError
-from app.presets.store import PresetDetail, PresetEditError, PresetStore
+from app.presets.store import PresetDetail, PresetEditError, PresetStore, ReleaseConflict
+from app.runtime.base import BackendError
 from app.routes.common import (
     MAX_PRESET_JSON_BODY,
     NO_STORE,
@@ -297,6 +299,43 @@ async def probe_preset_models(role: str, request: Request) -> Response:
     except ValueError as exc:
         return json_error(400, str(exc))
     return JSONResponse(result, headers=NO_STORE)
+
+
+@router.delete("/api/admin/presets/{role}/releases/{version}")
+async def delete_release(role: str, version: str, request: Request) -> Response:
+    admin = await require_admin(request)
+    if isinstance(admin, Response):
+        return admin
+    state = request.app.state
+    store = _preset_store_from_app(request.app)
+    if store is None or state.runtime is None:
+        return json_error(503, "无法检查快照使用情况")
+
+    async with state.release_gates.setdefault(role, asyncio.Lock()):
+        if role in state.launch_roles.values():
+            return json_error(409, "该角色有工作空间正在启动，请稍后重试")
+        try:
+            containers = await state.runtime.list_managed()
+            if any(c.role == role and c.skills_release == version for c in containers):
+                return json_error(409, "仍有容器挂载此快照，请先用当前版本重建相关容器")
+            await asyncio.to_thread(store.delete_release, role, version=version)
+        except ReleaseConflict as exc:
+            return json_error(409, str(exc))
+        except PresetLoadError as exc:
+            return json_error(_preset_load_error_status(exc), str(exc))
+        except ValueError as exc:
+            return json_error(400, str(exc))
+        except BackendError:
+            return json_error(503, "无法核实容器挂载，未删除快照")
+        except OSError:
+            logging.getLogger(__name__).exception("release cleanup failed for %s/%s", role, version)
+            return json_error(500, "快照清理失败，请刷新并检查服务器文件权限")
+
+    await record_audit(
+        audit_store(request.app), actor=admin.user_id, action="admin.preset_delete_release",
+        target=role, detail=f"version={version}",
+    )
+    return Response(status_code=204, headers=NO_STORE)
 
 
 @router.post("/api/admin/presets/{role}/rollback")

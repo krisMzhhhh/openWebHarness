@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import FastAPI, Request
@@ -328,6 +329,8 @@ def create_app(
     llm_base_url = getattr(injector, "llm_base_url", None) or cfg.llm_internal_base_url
     app.state.preset_store = PresetStore(preset_manager, llm_base_url=llm_base_url)
     app.state.user_launches = user_launches
+    app.state.release_gates = WeakValueDictionary()
+    app.state.launch_roles = {}
     app.state.handshake = handshake
     app.state.session_probe = probe
     app.state.activity = tracker

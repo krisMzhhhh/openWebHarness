@@ -198,9 +198,12 @@ function thinkingEditor(thinking) {
     el("small", { class: "muted" }, "仅在此模型是角色默认模型时应用默认强度。请只选择上游支持的档位。"));
   function syncDefault(value) {
     const selected = [...levels.querySelectorAll("input:checked")].map(input => input.value);
-    preferred.replaceChildren(new Option("服务商默认", ""),
-      ...selected.map(level => new Option(effortLabels[level], level)));
-    preferred.value = selected.includes(value) ? value : "";
+    const deepseek = protocol.value === "deepseek";
+    const options = selected.map(level => new Option(effortLabels[level], level));
+    if (!deepseek) options.unshift(new Option("不指定", ""));
+    preferred.replaceChildren(...options);
+    const fallback = selected.includes("high") ? "high" : selected.find(level => level !== "off");
+    preferred.value = selected.includes(value) ? value : (deepseek ? fallback || "" : "");
   }
   function render(saved) {
     const deepseek = protocol.value === "deepseek";
@@ -503,8 +506,14 @@ function renderDetail(detail) {
                 class: "btn btn-small",
                 type: "button",
                 disabled: rel.active,
-                text: rel.active ? "当前版本" : "回滚到此版本",
+                text: rel.active ? "当前版本" : "回滚",
                 onclick: () => rollbackTo(rel.version),
+              }),
+              !rel.active && el("button", {
+                class: "btn btn-small btn-danger",
+                type: "button",
+                text: "删除",
+                onclick: (event) => deleteRelease(rel.version, event.currentTarget),
               })
             )
           );
@@ -534,6 +543,25 @@ async function selectRole(role) {
   const detail = await getJson(`/api/admin/presets/${encodeURIComponent(role)}`);
   if (detail === null) return;
   renderDetail(detail);
+}
+
+async function deleteRelease(version, button) {
+  const role = currentRole;
+  if (!role || !window.confirm(`永久删除角色「${role}」的历史快照 ${version}？删除后无法回滚到该版本。`)) return;
+  clearBanners();
+  button.disabled = true;
+  try {
+    const result = await sendJson(
+      `/api/admin/presets/${encodeURIComponent(role)}/releases/${encodeURIComponent(version)}`, "DELETE"
+    );
+    if (result === null || !button.isConnected) return;
+    button.closest("tr").remove();
+    showNotice(`已删除历史快照 ${version}。`);
+  } catch (err) {
+    if (button.isConnected) showError(errorEl, err);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function rollbackTo(version) {

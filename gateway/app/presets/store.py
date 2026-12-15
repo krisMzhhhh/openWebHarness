@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,6 +56,10 @@ MAX_SKILL_BYTES = 256 * 1024
 
 class PresetEditError(ValueError):
     """Raised when an edited preset, skill Markdown, or rollback target is invalid."""
+
+
+class ReleaseConflict(PresetEditError):
+    """The requested snapshot is not safe to delete."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,10 +319,23 @@ def _assemble_preset(
     )
 
 
-def _set_aside(release_dir: Path) -> None:
-    """Rename a half-written release directory out of the way, keeping it to look at."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-    release_dir.rename(release_dir.with_name(f".incomplete-{release_dir.name}-{stamp}"))
+def _set_aside(release_dir: Path, reason: str = "incomplete") -> Path:
+    """Detach a snapshot atomically. Keep the suffix short for nested Windows paths."""
+    return release_dir.rename(
+        release_dir.with_name(f".{reason}-{release_dir.name}-{uuid.uuid4().hex[:10]}")
+    )
+
+
+def _read_release_floor(releases_root: Path) -> int:
+    floor = releases_root / ".last-deleted"
+    if not floor.is_file():
+        return 0
+    try:
+        value = int(floor.read_text(encoding="ascii").strip())
+        return value if value > 0 else 0
+    except (OSError, ValueError):
+        logger.warning("ignoring unreadable release floor file: %s", floor)
+        return 0
 
 
 class PresetStore:
@@ -598,6 +616,7 @@ class PresetStore:
             else:
                 max_num = existing_releases[0][0]
 
+            max_num = max(max_num, _read_release_floor(loaded.root / "releases"))
             next_version = f"v{max_num + 1}"
             next_preset = candidate.model_copy(update={"skills_dir": f"releases/{next_version}/skills"})
             published = self._write_release_snapshot(
@@ -627,6 +646,32 @@ class PresetStore:
                 skill_count=published.skill_count,
             )
             return published_active, detail
+
+    def delete_release(self, role: str, *, version: str) -> None:
+        """Remove a complete historical snapshot after the runtime mount check."""
+        number = _preset_release_number(version)
+        if number is None:
+            raise PresetEditError("无效的版本号")
+        with self._role_lock(role):
+            loaded = self.manager.load(role)
+            root = loaded.root / "releases"
+            target = root / version
+            if loaded.root != self.manager.presets_dir.resolve() / role or target.resolve() != target:
+                raise PresetEditError("快照路径异常")
+            active = self.active_version_of(loaded.preset)
+            if not active or not self._complete_release(root / active):
+                raise ReleaseConflict("无法确认当前生效快照，请先检查角色预设")
+            if active == version or loaded.skills_dir.is_relative_to(target):
+                raise ReleaseConflict("不能删除当前生效版本")
+            if not self._complete_release(target):
+                raise PresetLoadError(f"release not found: {version}")
+            # A rollback can leave the highest number inactive. Never reuse its ID.
+            floor = root / ".last-deleted"
+            if number > _read_release_floor(root):
+                write_atomic(floor, str(number))
+            # Detach atomically so rollback can never see a partially removed tree.
+            detached = _set_aside(target, "deleted")
+        shutil.rmtree(detached)
 
     def rollback(self, role: str, *, version: str) -> PresetDetail:
         """Point ``<role>/preset.yaml`` back to a snapshot under ``releases/<version>/``."""

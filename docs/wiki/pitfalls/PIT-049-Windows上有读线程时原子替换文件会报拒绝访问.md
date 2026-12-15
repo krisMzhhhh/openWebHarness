@@ -13,7 +13,7 @@ code_paths:
   - gateway/app/presets/fs.py
   - gateway/app/presets/store.py
   - gateway/tests/test_layer12b_presets.py
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # PIT-049：Windows 上目标文件正被读取时，`os.replace` 会报「拒绝访问」
@@ -31,7 +31,7 @@ updated: 2026-12-14
 
 ## 修复与防复发
 - **已修（2026-12-14）**：`gateway/app/presets/fs.py` 的 `write_atomic` 改为在捕获 `PermissionError` 时递增暂停重试（含首次共尝试最多 `10` 次，等待时间每次递增 `10 ms`）；持续拒绝的真实权限错误仍原样抛出。
-- `gateway/app/presets/store.py` 写新版本目录前，如果目标版本号目录已存在（上次中途失败留下的半截目录），先重命名为 `.incomplete-<版本>-<时间戳>` 挪开，再建干净目录，不把残余技能混进新版本。若缺件的是当前活动版本，停止发版并提示修复，不能移走在用目录。
+- `gateway/app/presets/store.py` 写新版本前将同名残缺目录改名为 `.incomplete-<版本>-<短随机串>`，避免混入旧技能。若当前活动版本缺件则停止发版。移走残缺目录与删除快照共用短后缀，降低 Windows 深层文件路径超长风险。
 - 离线用例 `gateway/tests/test_layer12b_presets.py::test_write_atomic_retries_transient_permission_error`、`test_write_atomic_survives_concurrent_readers` 与 `test_incomplete_release_directory_is_moved_aside_not_reused` 守着这几条。
 
 ## 关联笔记

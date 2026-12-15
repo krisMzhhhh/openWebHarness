@@ -1083,6 +1083,9 @@ async def test_list_managed_reports_only_user_sandboxes(tmp_path: Path) -> None:
     rig = make_rig(tmp_path)
     await rig.launch("alice")
     await rig.launch("bob")
+    rig.engine.store["dsh-user-bob"].attrs["Mounts"] = [
+        {"Destination": SKILLS_MOUNT, "Source": r"C:\data\presets\default\releases\v7\skills"}
+    ]
     rig.engine.store["dsh-user-bob"].exit(137)
     rig.engine.seed("portal-nginx", labels={"managed-by": MANAGED_BY})  # infra carrying our label
     rig.engine.seed("dsh-user-carol", labels={"managed-by": MANAGED_BY})  # no user label
@@ -1098,6 +1101,7 @@ async def test_list_managed_reports_only_user_sandboxes(tmp_path: Path) -> None:
 
     assert [item.user_id for item in items] == ["alice", "bob"]
     alice, bob = items
+    assert alice.skills_release is None and bob.skills_release == "v7"
     assert isinstance(alice, ManagedContainer)
     assert (alice.name, alice.state, alice.running) == ("dsh-user-alice", "running", True)
     assert (alice.image, alice.role) == (IMAGE, "default")

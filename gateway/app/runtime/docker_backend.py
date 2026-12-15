@@ -38,7 +38,7 @@ from app.audit import AuditStore, record_audit
 from app.auth.llm_tokens import derive_llm_token
 from app.auth.tokens import derive_container_token
 from app.config import Settings
-from app.presets.schemas import PERSONAL_VOLUME, ContainerLaunchSpec
+from app.presets.schemas import PERSONAL_VOLUME, SKILLS_MOUNT, ContainerLaunchSpec
 from app.runtime.activity import ActivityTracker
 from app.runtime.safe_sleep import SafeSleepOutcome, check_safe_to_sleep
 from app.runtime.base import (
@@ -200,6 +200,14 @@ def _to_managed(attrs: dict[str, Any], network: str) -> ManagedContainer | None:
     ):
         return None
     state = attrs.get("State") or {}
+    # Keep only the release ID, never expose the host mount path.
+    skills_release = None
+    for mount in attrs.get("Mounts") or ():
+        if mount.get("Destination") == SKILLS_MOUNT:
+            source = PurePosixPath((mount.get("Source") or "").replace("\\", "/"))
+            if source.parent.parent.name == "releases":
+                skills_release = source.parent.name
+            break
     return ManagedContainer(
         user_id=user_id,
         name=name,
@@ -212,6 +220,7 @@ def _to_managed(attrs: dict[str, Any], network: str) -> ManagedContainer | None:
         exit_code=int(state.get("ExitCode") or 0),
         preset_hash=labels.get(PRESET_HASH_LABEL),
         started_at=_docker_time(state.get("StartedAt")),
+        skills_release=skills_release,
     )
 
 

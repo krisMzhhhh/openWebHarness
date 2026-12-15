@@ -55,6 +55,16 @@ async def render_user_spec(
     app: FastAPI, injector: Any, role: str, user_id: str
 ) -> ContainerLaunchSpec:
     """Render a per-user launch spec off the event loop, keeping test fake compatibility."""
+    # A restart may hold a rendered snapshot before Docker has registered its mount.
+    # Track the request task through ensure_running without serializing launches.
+    gates = getattr(app.state, "release_gates", None)
+    if gates is not None:
+        async with gates.setdefault(role, asyncio.Lock()):
+            task = asyncio.current_task()
+            if task is not None:
+                roles = app.state.launch_roles
+                roles[task] = role
+                task.add_done_callback(lambda done: roles.pop(done, None))
     companion = getattr(app.state, "companion", None)
     companion_mcps = (
         await companion.container_mcp_specs(user_id) if companion is not None else ()
