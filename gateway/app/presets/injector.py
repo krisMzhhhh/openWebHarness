@@ -30,6 +30,7 @@ from app.presets.schemas import (
     CompanionMcpSpec,
     ContainerLaunchSpec,
     MountSpec,
+    ModelSpec,
     RolePreset,
     _require_http_url,
     prefixed_mcp_name,
@@ -125,6 +126,27 @@ def compute_preset_hash(patch_yaml: str, skills_dir: Path) -> str:
     return digest.hexdigest()
 
 
+def _model_config(model: ModelSpec) -> dict[str, object]:
+    row: dict[str, object] = {
+        "id": model.id, "name": model.name,
+        "contextWindow": model.context_window, "maxTokens": model.max_tokens,
+    }
+    thinking = model.thinking
+    if thinking is False:
+        row["reasoningEfforts"] = False
+    elif thinking:
+        deepseek = thinking.protocol == "deepseek"
+        # DeepSeek uses thinking.type=disabled, OpenAI uses reasoning_effort=none.
+        off = None if deepseek else "none"
+        row["reasoningEfforts"] = {level: off if level == "off" else level for level in thinking.levels}
+        row["compat"] = {
+            "thinkingFormat": thinking.protocol,
+            "supportsReasoningEffort": True,
+            **({"requiresReasoningContentOnAssistantMessages": True} if deepseek else {}),
+        }
+    return row
+
+
 def render_cordis_patch(
     preset: RolePreset,
     *,
@@ -165,6 +187,10 @@ def render_cordis_patch(
             ]
         )
 
+    selection = {"provider": preset.default_provider, "model": preset.default_model}
+    default = next(model for model in preset.llm.models if model.id == preset.default_model)
+    if default.thinking and default.thinking.default:
+        selection["reasoningEffort"] = default.thinking.default
     document: list[object] = [
         {
             "id": "llm-pi-ai",
@@ -175,22 +201,14 @@ def render_cordis_patch(
                         "api": preset.llm.api,
                         "baseURL": effective_base_url,
                         "apiKeyEnv": LLM_TOKEN_ENV,
-                        "models": [
-                            {
-                                "id": model.id,
-                                "name": model.name,
-                                "contextWindow": model.context_window,
-                                "maxTokens": model.max_tokens,
-                            }
-                            for model in preset.llm.models
-                        ],
+                        "models": [_model_config(model) for model in preset.llm.models],
                     }
                 }
             },
         },
         {
             "id": "agent-default-model",
-            "config": {"provider": preset.default_provider, "model": preset.default_model},
+            "config": selection,
         },
     ]
     if preset.plugin_registry is not None:

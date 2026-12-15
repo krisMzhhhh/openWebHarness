@@ -97,17 +97,24 @@ export function exchange(origin, ca, body, token) {
   });
 }
 
-async function askCode(origin) {
+export async function askCode(origin, run = spawnSync) {
   if (process.platform === "win32") {
+    console.log("请在新打开的「本地伴侣配对」窗口输入网页上的六位码。");
     const script = "Add-Type -AssemblyName Microsoft.VisualBasic; " +
-      "[Console]::Write([Microsoft.VisualBasic.Interaction]::InputBox($env:OWH_MESSAGE,'OpenWebHarness'))";
-    const result = spawnSync(powershell(), ["-NoProfile", "-STA", "-Command", script], {
+      "[Console]::Write([Microsoft.VisualBasic.Interaction]::InputBox($env:OWH_MESSAGE,'本地伴侣配对'))";
+    // SW_HIDE also hides the first InputBox. Only noninteractive DPAPI calls may use it.
+    const result = run(powershell(), ["-NoProfile", "-STA", "-Command", script], {
       env: { ...process.env, OWH_MESSAGE: origin + "\n请核对门户及登录账号。伴侣可读写本机文件、操作浏览器。" +
         "\n仅输入自己在上述门户申请的六位配对码。切勿使用他人提供的码。" },
-      encoding: "utf8", windowsHide: true, timeout: 120000,
+      encoding: "utf8", windowsHide: false, timeout: 120000,
     });
-    if (result.status !== 0 || !/^[0-9]{6}$/.test(result.stdout)) throw new Error("配对已取消或超时");
-    return result.stdout;
+    if (result.status === 0) {
+      if (!result.stdout) throw new Error("已取消配对");
+      if (!/^[0-9]{6}$/.test(result.stdout)) throw new Error("配对码必须是六位数字，请回到网页重试");
+      return result.stdout;
+    }
+    if (result.error?.code === "ETIMEDOUT") throw new Error("配对超时，请回到网页重试");
+    console.error("无法打开配对窗口，请在此终端完成配对。");
   }
   if (!process.stdin.isTTY) throw new Error("请在本机终端中完成配对");
   console.log("正在配对 " + origin + "\n请核对门户及登录账号。伴侣可读写本机文件并操作浏览器。");

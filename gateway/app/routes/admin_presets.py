@@ -75,7 +75,7 @@ def _serialize_preset_detail(
         "plugin_registry": preset.plugin_registry,
         "plugin_index_url": preset.plugin_index_url,
         "available_api_key_envs": available_api_key_envs,
-        "models": [model.model_dump() for model in preset.llm.models],
+        "models": [model.model_dump(exclude_none=True) for model in preset.llm.models],
         "mcp_servers": [mcp.model_dump() for mcp in preset.mcp_servers],
         "skills": [asdict(skill) for skill in detail.skills],
         "active_version": detail.active_version,

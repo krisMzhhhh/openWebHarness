@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CompanionClient, resolveCompanionPlatform } from "./client.mjs";
+import { fileTools } from "./fs_tools.mjs";
 import { PanicController } from "./panic.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -120,6 +121,7 @@ function _buildFilesystemSlot(options, allowedRoot, execPath, spec = {}) {
   return {
     command: execPath,
     args: [fsBin, ...entryRoots],
+    createFileTools: () => fileTools(entryRoots),
     cwd,
     ...(env ? { env } : {}),
   };

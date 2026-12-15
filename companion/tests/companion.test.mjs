@@ -7,9 +7,10 @@ import path from "node:path";
 import test from "node:test";
 
 import { buildSlotsConfig, discoverFsRoots } from "../src/cli.mjs";
-import { activate, parseActivation, trustedOrigin } from "../src/activation.mjs";
+import { activate, askCode, parseActivation, trustedOrigin } from "../src/activation.mjs";
 import { CompanionClient, resolveCompanionPlatform } from "../src/client.mjs";
 import { McpChild } from "../src/mcp_child.mjs";
+import { fileTools } from "../src/fs_tools.mjs";
 import { PanicController } from "../src/panic.mjs";
 import { buildPortableBundle, normalizeTargetPlatform } from "../scripts/package.mjs";
 import { fileURLToPath } from "node:url";
@@ -553,6 +554,18 @@ test("CompanionClient handles remote web stop without permanent panic", async ()
   }
 });
 
+test("Windows pairing displays the input window and preserves leading zeroes", { skip: process.platform !== "win32" }, async () => {
+  const origin = "https://portal.local";
+  const code = await askCode(origin, (exe, args, options) => {
+    assert.equal(options.windowsHide, false);
+    assert.ok(options.env.OWH_MESSAGE.includes(origin));
+    return { status: 0, stdout: "012345" };
+  });
+  assert.equal(code, "012345");
+  await assert.rejects(askCode(origin, () => ({ status: 0, stdout: "" })), /取消/);
+  await assert.rejects(askCode(origin, () => ({ status: 0, stdout: "123" })), /六位/);
+});
+
 test("activation pins the deployment, protects the credential and reserves one instance", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "owh-activation-"));
   const deployment = { origin: "https://portal.local" };
@@ -665,6 +678,79 @@ test("buildPortableBundle refuses to cross-build without a runtime unless told t
     assert.equal(manifest.needsSystemNode, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("file tools enforce scope, local confirmation and cancellation", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-files-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "report.docx");
+  fs.writeFileSync(file, "test");
+  const script = path.join(root, "report.cmd");
+  fs.writeFileSync(script, "");
+  const calls = [];
+  let allow = false;
+  const extra = fileTools([root], {
+    folders: async () => ({ desktop: root, documents: os.tmpdir() }),
+    approve: async () => allow,
+    perform: async (...args) => calls.push(args),
+  });
+  async function call(name, args) {
+    const reply = await extra.request({ method: "tools/call", id: 9, params: { name, arguments: args } });
+    assert.equal(reply.id, 9);
+    if (reply.result.isError) throw Error(reply.result.content[0].text);
+    return JSON.parse(reply.result.content[0].text);
+  }
+  assert.deepEqual(await call("get_special_folders", {}), { desktop: fs.realpathSync.native(root) });
+  await assert.rejects(call("open_file", { path: file }), /拒绝/);
+  allow = true;
+  await assert.rejects(call("open_file", { path: script }), /非执行/);
+  await assert.rejects(call("open_folder", { path: os.tmpdir() }), /授权/);
+  await assert.rejects(call("open_file", { path: "relative.txt" }), /绝对/);
+  await assert.rejects(call("open_file", { path: file, command: "bad" }), /参数/);
+  assert.equal(calls.length, 0);
+  await call("open_folder", { path: root });
+  await call("open_file", { path: file });
+  await call("reveal_file", { path: file });
+  const pending = call("open_file", { path: file });
+  extra.stop();
+  await assert.rejects(pending);
+  assert.deepEqual(calls.map(([name]) => name), ["open_folder", "open_file", "reveal_file"]);
+});
+
+test("builtin fs exposes four more tools over the same connection and keeps stock calls", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-tools-"));
+  const gw = createMockWsGateway();
+  let client;
+  try {
+    const slots = buildSlotsConfig({ allowedRoot: root, slots: ["fs"] });
+    client = new CompanionClient({ slots, allowedRoot: root, token: "owhc_test_token", url: await gw.listen() });
+    await client.start();
+    assert.deepEqual([...client.children.keys()], ["fs"]);
+    const conn = gw.connections[0];
+    let id = 0;
+    async function request(method, params = {}) {
+      const n = ++id;
+      conn.sendJson({ type: "req", id: n, slot: "fs", message: { jsonrpc: "2.0", id: n, method, params } });
+      const result = () => conn.messages.find(m => m.type === "res" && m.id === n);
+      await waitFor(result, 10000);
+      return result().message.result;
+    }
+    const names = (await request("tools/list")).tools.map(tool => tool.name);
+    for (const name of ["open_file", "open_folder", "reveal_file", "get_special_folders", "read_text_file"]) {
+      assert.equal(names.filter(n => n === name).length, 1);
+    }
+    assert.ok(!names.includes("launch_app"));
+    const original = await request("tools/call", { name: "list_allowed_directories", arguments: {} });
+    assert.ok(original.content[0].text.includes(root));
+    const denied = await request("tools/call", { name: "open_folder", arguments: { path: os.tmpdir() } });
+    assert.ok(denied.isError);
+    const folders = await request("tools/call", { name: "get_special_folders", arguments: {} });
+    assert.deepEqual(JSON.parse(folders.content[0].text), {});
+  } finally {
+    await client?.stop();
+    await gw.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

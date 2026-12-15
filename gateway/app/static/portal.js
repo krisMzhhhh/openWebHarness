@@ -1,7 +1,7 @@
 // The page between sign-in and the workspace. Nothing starts until the employee
 // clicks "进入工作空间": the local companion has to be online as the workspace
 // starts, or DSH registers none of its tools for that run.
-import { $, fmtTime, getJson, sendJson } from "./shared.js";
+import { $, el, fmtTime, getJson, sendJson } from "./shared.js";
 
 const boot = JSON.parse($("boot").textContent);
 const targetUrl = boot.targetUrl || "/";
@@ -121,6 +121,47 @@ const help = $("activation-hint");
 const retryLink = $("activation-retry");
 let pending = null;
 
+// Keep one set of download controls so moving it never resets the selected platform.
+const packages = $("companion-packages");
+const instructions = $("companion-download-fallback");
+const primary = openBtn.parentElement;
+const oldActions = pairBtn.parentElement;
+const intro = companionPanel.querySelector(".section-head + p");
+const downloadGroup = el("div", { class: "companion-downloads" }, packages, instructions);
+const downloads = el("details", {}, el("summary", {}, "下载伴侣"));
+const advanced = el("details", {}, el("summary", {}, "高级设置"),
+  el("p", { class: "muted" }, "仅在无法唤起伴侣或需要自定义配置时使用。下载的文件含有设备凭据，请妥善保管。"),
+  pairBtn);
+const menu = el("div", { class: "companion-menu", id: "companion-menu", hidden: true }, downloads, advanced, revokeBtn);
+const more = el("button", {
+  type: "button", class: "btn btn-small", text: "⋯", "aria-label": "更多伴侣操作",
+  "aria-controls": menu.id, "aria-expanded": "false", hidden: true,
+});
+const actions = el("div", { class: "companion-options" }, more, menu);
+const stateBar = el("div", { class: "companion-state" });
+badge.replaceWith(stateBar);
+stateBar.append(badge, actions);
+oldActions.remove();
+
+function toggleMenu(show) {
+  more.setAttribute("aria-expanded", String(show));
+  menu.hidden = !show;
+  if (!show) downloads.open = advanced.open = false;
+}
+more.addEventListener("click", () => toggleMenu(menu.hidden));
+document.addEventListener("click", event => {
+  if (!actions.contains(event.target)) toggleMenu(false);
+});
+actions.addEventListener("focusout", event => {
+  if (event.relatedTarget && !actions.contains(event.relatedTarget)) toggleMenu(false);
+});
+actions.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    toggleMenu(false);
+    more.focus();
+  }
+});
+
 if (boot.running) {
   $("entry-title").textContent = "工作空间正在运行";
   $("entry-lead").textContent = "若本次启动时伴侣离线，请先保存工作，再联系管理员安全重启工作空间以加载工具。";
@@ -162,6 +203,20 @@ function renderCompanion(status) {
   if (status.online && status.slots?.length) {
     detail.textContent += " · " + status.slots.map(slot => ({ fs: "本地文件", browser: "浏览器" })[slot] || slot).join("、");
   }
+  if (bindBtn.parentElement !== (status.paired ? menu : primary) || more.hidden) {
+    toggleMenu(false);
+    more.hidden = false;
+    downloads.hidden = !status.paired;
+    if (status.paired) {
+      downloads.append(downloadGroup);
+      advanced.before(bindBtn);
+    } else {
+      primary.before(downloadGroup);
+      primary.append(bindBtn);
+    }
+  }
+  primary.hidden = status.online;
+  intro.hidden = status.paired;
   openBtn.hidden = !status.paired || status.online;
   bindBtn.hidden = false;
   bindBtn.textContent = status.paired ? "重新配对" : "配对并启动";
@@ -171,25 +226,38 @@ function renderCompanion(status) {
     resetActivation();
     note.textContent = "伴侣已连接。关闭本机伴侣窗口将断开连接。";
   }
-  const platform = detectPlatform();
-  const localPackage = boot.companionPlatforms?.includes(platform);
-  const instructions = $("companion-download-fallback");
-  if (localPackage) {
+}
+
+function setupDownloads() {
+  const selector = packages.querySelector("#companion-platform");
+  if (boot.companionDownloadUrl) {
+    downloadLink.href = boot.companionDownloadUrl;
+    packages.hidden = false;
+    instructions.hidden = true;
+    return;
+  }
+  const platforms = boot.companionPlatforms || [];
+  if (!platforms.length) return;
+  const detected = detectPlatform();
+  if (!platforms.includes(detected)) selector.add(new Option("选择平台", ""));
+  for (const name of platforms) selector.add(new Option(PLATFORM_NAMES[name], name));
+  selector.value = platforms.includes(detected) ? detected : "";
+  packages.hidden = selector.hidden = false;
+  function updateDownload() {
+    const platform = selector.value;
+    downloadLink.hidden = !platform;
+    if (!platform) {
+      instructions.textContent = "当前系统没有匹配的安装包，可选择其他平台下载。";
+      return;
+    }
     downloadLink.href = "/api/me/companion/download/" + platform;
     downloadLink.download = "companion-" + platform + ".zip";
-    downloadLink.textContent = "下载 " + PLATFORM_NAMES[platform] + " 伴侣";
-    downloadLink.hidden = false;
     instructions.textContent = platform === "windows"
-      ? "解压后双击 install.cmd，安装完成再点「配对并启动」。"
-      : "解压后在目录中运行 sh install.sh，安装完成再点「配对并启动」。";
-    instructions.hidden = status.paired;
-  } else if (boot.companionDownloadUrl) {
-    downloadLink.href = boot.companionDownloadUrl;
-    downloadLink.hidden = false;
-    instructions.hidden = true;
-  } else if (!platform) {
-    instructions.textContent = "请在 Windows 或 Linux 电脑上安装并启动伴侣。";
+      ? "解压后双击 install.cmd 安装。"
+      : "解压后在该目录运行 sh install.sh 安装。";
   }
+  selector.addEventListener("change", updateDownload);
+  updateDownload();
 }
 
 let companionStatus = { configured_slots: [] };
@@ -264,9 +332,11 @@ async function openCompanion(pair) {
     pending = { pair, previous: companionStatus.device?.id };
     code.hidden = !pair;
     code.textContent = pair ? grant.code : "";
+    const where = detectPlatform() === "windows" ? "新弹出的「本地伴侣配对」窗口" : "新打开的终端";
     help.textContent = pair
-      ? `请在本机伴侣窗口输入以上验证码，${grant.expires_in} 秒内有效。不要向他人提供验证码。`
+      ? `允许浏览器打开应用，在${where}输入以上六位码，${grant.expires_in} 秒内有效。请勿分享。`
       : "请允许浏览器打开伴侣，正在等待连接…";
+    retryLink.textContent = pair ? "未弹出？点此打开配对窗口" : "再次打开伴侣";
     retryLink.href = uri;
     activation.hidden = false;
     pending.slow = setTimeout(() => {
@@ -326,7 +396,7 @@ async function pair() {
     note.textContent =
       (data.restart_required
         ? "配置已下载。工作空间已在运行：请先启动伴侣，再重启工作空间，对话里才会出现伴侣工具。"
-        : "配置已下载。把它放进伴侣目录并启动伴侣；这里显示“在线”后再进入工作空间。") +
+        : "配置已下载。把它放进伴侣目录并启动伴侣，显示在线后再进入工作空间。") +
       (custom ? `另有 ${custom} 个自定义槽位，其配置请向管理员索取。` : "");
     await loadCompanion();
   } catch (err) {
@@ -367,12 +437,16 @@ enterBtn.addEventListener("click", () => {
   launch();
 });
 retryBtn.addEventListener("click", launch);
+for (const button of [bindBtn, pairBtn, revokeBtn]) {
+  button.addEventListener("click", () => toggleMenu(false));
+}
 openBtn.addEventListener("click", () => openCompanion(false));
 bindBtn.addEventListener("click", () => openCompanion(true));
 window.addEventListener("focus", () => { if (!entered) void loadCompanion(true); });
 pairBtn.addEventListener("click", pair);
 revokeBtn.addEventListener("click", revoke);
 
+setupDownloads();
 hint();
 loadCompanion();
 watchCompanion();

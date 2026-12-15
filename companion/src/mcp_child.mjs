@@ -58,6 +58,7 @@ export class McpChild extends EventEmitter {
     this.child.stdin.on("error", (err) => this._failAllPending(err));
 
     this.child.on("exit", (code, signal) => {
+      this.fileTools?.stop();
       this.exited = true;
       const err = new Error(`MCP child ${this.slot} exited (code=${code}, signal=${signal})`);
       this._failAllPending(err);
@@ -136,6 +137,7 @@ export class McpChild extends EventEmitter {
   }
 
   killImmediate() {
+    this.fileTools?.stop();
     if (this._stopped) return;
     this._stopped = true;
     const proc = this.child;

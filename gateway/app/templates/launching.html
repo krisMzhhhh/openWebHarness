@@ -41,19 +41,22 @@
         <h2>本地伴侣</h2>
         <span class="badge" id="companion-badge">正在读取…</span>
       </div>
-      <p class="muted">首次使用请安装伴侣，再配对这台电脑。以后可从这里直接启动。</p>
+      <p class="muted">支持 Windows 和 Linux。首次使用请安装伴侣，再配对这台电脑。</p>
       <p id="companion-detail"></p>
       <div class="actions">
         <button id="companion-open" class="btn btn-primary" type="button" hidden>启动本地伴侣</button>
         <button id="companion-bind" class="btn btn-primary" type="button" hidden>配对并启动</button>
-        <a id="companion-download" class="btn" href="#" hidden>下载本地伴侣</a>
+      </div>
+      <div class="actions" id="companion-packages" hidden>
+        <select id="companion-platform" class="select" aria-label="选择下载平台" hidden></select>
+        <a id="companion-download" class="btn" href="#">下载本地伴侣</a>
       </div>
       <section id="activation" class="activation" hidden aria-live="polite">
         <strong id="activation-code" hidden></strong>
         <p id="activation-hint"></p>
-        <a id="activation-retry">再次打开伴侣</a>
+        <a id="activation-retry" class="btn btn-small">再次打开伴侣</a>
       </section>
-      <div class="actions">
+      <div class="actions" hidden>
         <button id="companion-pair" class="btn btn-small" type="button">手动配对并下载配置</button>
         <button id="companion-revoke" class="btn btn-small btn-danger" type="button" hidden>解除配对</button>
       </div>

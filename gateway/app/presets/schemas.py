@@ -79,6 +79,27 @@ def references_personal_volume(value: str) -> bool:
     return normalized == PERSONAL_VOLUME or normalized.startswith(PERSONAL_VOLUME + "/")
 
 
+Effort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+class ThinkingSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    protocol: Literal["deepseek", "openai"]
+    levels: list[Effort] = Field(min_length=1, max_length=7)
+    default: Effort | None = None
+
+    @model_validator(mode="after")
+    def _valid_levels(self) -> Self:
+        if len(set(self.levels)) != len(self.levels) or not set(self.levels) - {"off"}:
+            raise ValueError("思考档位不能重复，且至少选一个开启档位")
+        if self.protocol == "deepseek" and set(self.levels) - {"off", "low", "high", "max"}:
+            raise ValueError("DeepSeek 仅提供关闭、低、高、最大四档")
+        if self.default is not None and self.default not in self.levels:
+            raise ValueError("默认思考强度必须是已启用的档位")
+        return self
+
+
 class ModelSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -86,6 +107,8 @@ class ModelSpec(BaseModel):
     name: str = Field(min_length=1)
     context_window: int = Field(gt=0)
     max_tokens: int = Field(gt=0)
+    # Omitted keeps DSH's catalog behaviour. False explicitly disables the selector.
+    thinking: ThinkingSpec | Literal[False] | None = None
 
 
 class LlmProviderSpec(BaseModel):

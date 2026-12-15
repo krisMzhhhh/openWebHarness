@@ -990,6 +990,42 @@ dialog.corner::backdrop {
   font-variant-numeric: tabular-nums;
 }
 
+.companion-state {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.companion-options { position: relative; }
+.companion-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 5;
+  width: min(17rem, 76vw);
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 0.5rem;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  font-size: 0.88rem;
+}
+.companion-menu summary,
+.companion-menu > button {
+  cursor: pointer;
+  padding: 0.55rem;
+  width: 100%;
+  text-align: left;
+  justify-content: start;
+  border: none;
+  background: transparent;
+}
+.companion-menu summary:hover,
+.companion-menu > button:hover { background: var(--surface-2); }
+.companion-menu details[open] { padding-bottom: 0.5rem; }
+.companion-menu #companion-revoke { border-top: 1px solid var(--border); }
+.companion-menu .muted { font-size: 0.8rem; }
 #companion-panel .actions {
   margin-block: 0.65rem;
 }
@@ -1061,6 +1097,16 @@ dialog.corner::backdrop {
   background: var(--surface-2);
 }
 
+.thinking-editor, .effort-settings, .effort-levels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.thinking-editor { grid-column: 1 / -1; }
+.effort-settings { flex: 1 1 18rem; }
+.effort-levels label { white-space: nowrap; font-size: 0.88rem; }
+.effort-settings small { flex-basis: 100%; }
 .preset-row-mcp {
   grid-template-columns: minmax(8rem, 0.8fr) minmax(12rem, 1.4fr) minmax(12rem, 1.2fr) auto;
 }

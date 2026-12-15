@@ -182,12 +182,59 @@ function renderApiKeyOptions(envs, selected) {
   if (selected) apiKeyEnvSelect.value = selected;
 }
 
+const effortLabels = {
+  off: "关闭", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最大",
+};
+
+function thinkingEditor(thinking) {
+  const protocol = el("select", { class: "select", "data-field": "protocol" },
+    new Option("沿用模型目录", ""), new Option("不支持思考", "disabled"),
+    new Option("DeepSeek", "deepseek"), new Option("OpenAI 兼容", "openai"));
+  protocol.value = thinking === false ? "disabled" : thinking?.protocol || "";
+  const levels = el("div", { class: "effort-levels" });
+  const preferred = el("select", { class: "select", "data-field": "effort" });
+  const settings = el("div", { class: "effort-settings" }, levels,
+    el("label", { class: "field" }, "默认强度", preferred),
+    el("small", { class: "muted" }, "仅在此模型是角色默认模型时应用默认强度。请只选择上游支持的档位。"));
+  function syncDefault(value) {
+    const selected = [...levels.querySelectorAll("input:checked")].map(input => input.value);
+    preferred.replaceChildren(new Option("服务商默认", ""),
+      ...selected.map(level => new Option(effortLabels[level], level)));
+    preferred.value = selected.includes(value) ? value : "";
+  }
+  function render(saved) {
+    const deepseek = protocol.value === "deepseek";
+    settings.hidden = !deepseek && protocol.value !== "openai";
+    const offered = deepseek ? ["off", "low", "high", "max"] : Object.keys(effortLabels);
+    const enabled = saved?.levels || (deepseek ? offered : ["low", "medium", "high"]);
+    levels.replaceChildren(...offered.map(level =>
+      el("label", {}, el("input", { type: "checkbox", value: level, checked: enabled.includes(level) }),
+        effortLabels[level])));
+    syncDefault(saved?.default);
+  }
+  levels.onchange = () => syncDefault(preferred.value);
+  protocol.onchange = () => render();
+  render(thinking);
+  return el("div", { class: "thinking-editor" },
+    el("label", { class: "field" }, "思考协议", protocol), settings);
+}
+
+function readThinking(row) {
+  const protocol = row.querySelector('[data-field="protocol"]').value;
+  if (!protocol) return {};
+  if (protocol === "disabled") return { thinking: false };
+  const levels = [...row.querySelectorAll(".effort-levels input:checked")].map(input => input.value);
+  const preferred = row.querySelector('[data-field="effort"]').value;
+  return { thinking: { protocol, levels, ...(preferred ? { default: preferred } : {}) } };
+}
+
 function readModelRows() {
   return [...modelsContainer.querySelectorAll(".preset-row")].map((row) => ({
     id: row.querySelector('input[data-field="id"]').value.trim(),
     name: row.querySelector('input[data-field="name"]').value.trim(),
     context_window: Number(row.querySelector('input[data-field="context_window"]').value),
     max_tokens: Number(row.querySelector('input[data-field="max_tokens"]').value),
+    ...readThinking(row),
   }));
 }
 
@@ -322,6 +369,7 @@ function makeModelRow(model) {
       },
     })
   );
+  row.append(thinkingEditor(model.thinking));
   return row;
 }
 
@@ -738,16 +786,15 @@ function wireEvents() {
     clearBanners();
     syncActiveSkillBuffer();
     try {
-      const models = [...modelsContainer.querySelectorAll(".preset-row")].map((row) => {
-        const id = row.querySelector('input[data-field="id"]').value.trim();
-        const name = row.querySelector('input[data-field="name"]').value.trim();
-        const ctx = Number(row.querySelector('input[data-field="context_window"]').value);
-        const max = Number(row.querySelector('input[data-field="max_tokens"]').value);
+      const models = readModelRows();
+      for (const { id, context_window: ctx, max_tokens: max, thinking } of models) {
         if (!Number.isInteger(ctx) || ctx <= 0 || !Number.isInteger(max) || max <= 0) {
           throw new Error(`模型 ${id || "(未命名)"} 的窗口或最大输出必须是正整数`);
         }
-        return { id, name, context_window: ctx, max_tokens: max };
-      });
+        if (thinking && !thinking.levels.some(level => level !== "off")) {
+          throw new Error(`模型 ${id} 请至少选择一个开启的思考档位`);
+        }
+      }
       if (!models.length) {
         throw new Error("至少保留一个可用模型");
       }

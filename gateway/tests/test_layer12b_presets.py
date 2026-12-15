@@ -229,6 +229,40 @@ async def test_llm_proxy_resolve_upstream_enforces_host_and_env_guards_at_runtim
 # --- publish, immutable snapshots, rollback, and RBAC ---------------------------------
 
 
+async def test_thinking_round_trip_protocol_default_and_rollback(apps: Apps) -> None:
+    h = apps()
+    endpoint = "/api/admin/presets/default"
+    payload = _edit_payload()
+    payload["models"][0]["thinking"] = False
+    model = payload["models"][1]
+    async with running(h.app) as client:
+        await login(client, "admin", ADMIN_PASSWORD)
+        for invalid in (
+            {"protocol": "deepseek", "levels": ["off"]},
+            {"protocol": "deepseek", "levels": ["medium"]},
+            {"protocol": "openai", "levels": ["high", "high"]},
+            {"protocol": "openai", "levels": ["low"], "default": "high"},
+        ):
+            model["thinking"] = invalid
+            assert (await client.put(endpoint, json=payload, headers=ORIGIN)).status_code == 400
+        for protocol, off in (("deepseek", None), ("openai", "none")):
+            model["thinking"] = {"protocol": protocol, "levels": ["off", "high"], "default": "high"}
+            response = await client.put(endpoint, json=payload, headers=ORIGIN)
+            assert response.status_code == 200, response.text
+            assert (await client.get(endpoint)).json()["models"] == payload["models"]
+            preset = h.app.state.preset_injector.manager.load("default").preset
+            patch = render_cordis_patch(preset, llm_base_url="http://gateway:8080/internal/llm/v1")
+            rows = yaml.safe_load(patch.replace("!!js", ""))
+            first, second = rows[0]["config"]["providers"][preset.llm.route]["models"]
+            assert first["reasoningEfforts"] is False
+            assert second["reasoningEfforts"] == {"off": off, "high": "high"}
+            assert second["compat"]["thinkingFormat"] == protocol
+            assert rows[1]["config"]["reasoningEffort"] == "high"
+        result = await client.post(endpoint + "/rollback", json={"version": "v2"}, headers=ORIGIN)
+        assert result.status_code == 200
+        assert result.json()["preset"]["models"][1]["thinking"]["protocol"] == "deepseek"
+
+
 async def test_preset_publish_creates_immutable_releases_updates_hash_and_rolls_back(
     apps: Apps, tmp_path: Path
 ) -> None:
