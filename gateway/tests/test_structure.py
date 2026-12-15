@@ -27,9 +27,7 @@ _OUTERMOST = {"routes", "proxy"}
 
 # Functions still defined in two modules, with where. Shrink it as they are
 # extracted into one home; a new entry means something was copied, not shared.
-_KNOWN_DUPLICATES: dict[str, set[str]] = {
-    "_extract_bearer": {"app.llm_proxy.service", "app.routes.companion"},
-}
+_KNOWN_DUPLICATES: dict[str, set[str]] = {}
 
 
 def _module_of(path: Path) -> str:

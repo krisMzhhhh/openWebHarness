@@ -100,3 +100,14 @@ def verify_container_token(
         shell_id=shell_id,
     )
     return hmac.compare_digest(token, expected)
+
+
+def extract_bearer(raw_header: str | None) -> str | None:
+    """Extract the token from an ``Authorization: Bearer <token>`` header."""
+    if not raw_header:
+        return None
+    parts = raw_header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None

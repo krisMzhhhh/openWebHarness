@@ -20,6 +20,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from app.auth.llm_tokens import LlmTokenClaims, parse_and_verify_llm_token
+from app.auth.tokens import extract_bearer
 from app.companion.tokens import normalize_ip
 from app.config import Settings
 from app.llm_proxy.store import (
@@ -171,16 +172,6 @@ def _openai_error(
         status_code=status_code,
         headers=_NO_STORE,
     )
-
-
-def _extract_bearer(raw_header: str | None) -> str | None:
-    if not raw_header:
-        return None
-    parts = raw_header.strip().split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return None
-    token = parts[1].strip()
-    return token or None
 
 
 def _connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
@@ -645,7 +636,7 @@ class LlmProxyService:
             )
 
         source_ip = request.client.host if request.client is not None else None
-        bearer = _extract_bearer(request.headers.get("authorization"))
+        bearer = extract_bearer(request.headers.get("authorization"))
         claims, denial = await self.verify_internal_request(
             source_ip=source_ip,
             bearer_token=bearer,

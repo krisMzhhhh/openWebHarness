@@ -194,8 +194,8 @@ function thinkingEditor(thinking) {
   const levels = el("div", { class: "effort-levels" });
   const preferred = el("select", { class: "select", "data-field": "effort" });
   const settings = el("div", { class: "effort-settings" }, levels,
-    el("label", { class: "field" }, "默认强度", preferred),
-    el("small", { class: "muted" }, "仅在此模型是角色默认模型时应用默认强度。请只选择上游支持的档位。"));
+    el("label", { class: "field effort-default" }, "默认强度", preferred),
+    el("small", { class: "muted" }, "仅对角色默认模型生效，请只启用上游支持的档位。"));
   function syncDefault(value) {
     const selected = [...levels.querySelectorAll("input:checked")].map(input => input.value);
     const deepseek = protocol.value === "deepseek";
@@ -210,9 +210,14 @@ function thinkingEditor(thinking) {
     settings.hidden = !deepseek && protocol.value !== "openai";
     const offered = deepseek ? ["off", "low", "high", "max"] : Object.keys(effortLabels);
     const enabled = saved?.levels || (deepseek ? offered : ["low", "medium", "high"]);
-    levels.replaceChildren(...offered.map(level =>
-      el("label", {}, el("input", { type: "checkbox", value: level, checked: enabled.includes(level) }),
-        effortLabels[level])));
+    levels.replaceChildren(...offered.map(level => {
+      const checked = enabled.includes(level);
+      const box = el("input", { type: "checkbox", class: "sr-only", value: level, checked });
+      const chip = el("label", { class: checked ? "effort-chip is-active" : "effort-chip" },
+        box, el("span", { text: effortLabels[level] }));
+      box.addEventListener("change", () => chip.classList.toggle("is-active", box.checked));
+      return chip;
+    }));
     syncDefault(saved?.default);
   }
   levels.onchange = () => syncDefault(preferred.value);
@@ -242,52 +247,86 @@ function readModelRows() {
 }
 
 let pickerSelection = new Set();
+let pickerExistingIds = new Set();
+let pickerOnlySelected = false;
 
-function renderPickerItems() {
+function fmtTokenStat(value) {
+  if (!value) return "";
+  return value >= 1024 && value % 1024 === 0 ? `${value / 1024}K` : String(value);
+}
+
+function visiblePickerModels() {
   const models = lastProbeModels || [];
   const query = modelPickerSearch.value.trim().toLowerCase();
-  const visible = query
-    ? models.filter(
-        (m) =>
-          m.id.toLowerCase().includes(query) ||
-          (m.name && m.name.toLowerCase().includes(query))
-      )
-    : models;
-  modelPickerCount.textContent = `共 ${models.length} 个 · 已勾选 ${pickerSelection.size} 个`;
+  return models.filter((m) => {
+    if (pickerOnlySelected && !pickerSelection.has(m.id)) return false;
+    if (!query) return true;
+    return m.id.toLowerCase().includes(query) || (m.name && m.name.toLowerCase().includes(query));
+  });
+}
+
+function updatePickerCount() {
+  const total = (lastProbeModels || []).length;
+  modelPickerCount.textContent = `共 ${total} 个 · 已选 ${pickerSelection.size} 个`;
+}
+
+function renderPickerItems() {
+  const visible = visiblePickerModels();
+  updatePickerCount();
+  $("mp-only-selected").classList.toggle("btn-primary", pickerOnlySelected);
   modelPickerList.replaceChildren(
     ...(visible.length
       ? visible.map((m) => {
+          const selected = pickerSelection.has(m.id);
           const box = el("input", {
             type: "checkbox",
-            checked: pickerSelection.has(m.id),
-            onchange: () => {
-              if (box.checked) pickerSelection.add(m.id);
-              else pickerSelection.delete(m.id);
-              modelPickerCount.textContent = `共 ${models.length} 个 · 已勾选 ${pickerSelection.size} 个`;
-            },
+            class: "sr-only",
+            checked: selected,
           });
-          const metaParts = [];
-          if (m.name && m.name !== m.id) metaParts.push(m.name);
-          if (m.context_window) metaParts.push(`窗口 ${m.context_window}`);
-          if (m.max_tokens) metaParts.push(`输出 ${m.max_tokens}`);
-          return el(
+          const card = el(
             "label",
-            { class: "model-picker-item" },
+            { class: selected ? "model-picker-item is-selected" : "model-picker-item" },
             box,
-            el("span", { class: "model-picker-id", text: m.id }),
-            metaParts.length ? el("span", { class: "muted", text: metaParts.join(" · ") }) : null
+            el("span", { class: "mp-check", "aria-hidden": "true", text: selected ? "✓" : "" }),
+            el(
+              "span",
+              { class: "mp-main" },
+              el(
+                "span",
+                { class: "mp-title-row" },
+                el("span", { class: "model-picker-id", text: m.id }),
+                pickerExistingIds.has(m.id) ? el("span", { class: "badge", text: "已有" }) : null
+              ),
+              m.name && m.name !== m.id ? el("span", { class: "muted mp-sub", text: m.name }) : null
+            ),
+            el(
+              "span",
+              { class: "mp-stats" },
+              m.context_window ? el("span", { class: "mp-stat", text: `窗口 ${fmtTokenStat(m.context_window)}` }) : null,
+              m.max_tokens ? el("span", { class: "mp-stat", text: `输出 ${fmtTokenStat(m.max_tokens)}` }) : null
+            )
           );
+          box.addEventListener("change", () => {
+            if (box.checked) pickerSelection.add(m.id);
+            else pickerSelection.delete(m.id);
+            card.classList.toggle("is-selected", box.checked);
+            card.querySelector(".mp-check").textContent = box.checked ? "✓" : "";
+            updatePickerCount();
+            if (pickerOnlySelected && !box.checked) renderPickerItems();
+          });
+          return card;
         })
-      : [el("p", { class: "muted", text: "没有匹配该关键词的模型" })])
+      : [el("p", { class: "muted", text: pickerOnlySelected ? "尚未选择任何模型" : "没有匹配该关键词的模型" })])
   );
 }
 
 function openModelPicker() {
   if (!lastProbeModels || !lastProbeModels.length) return;
-  const existingIds = new Set(readModelRows().map((m) => m.id).filter(Boolean));
+  pickerExistingIds = new Set(readModelRows().map((m) => m.id).filter(Boolean));
   pickerSelection = new Set(
-    lastProbeModels.filter((m) => existingIds.has(m.id)).map((m) => m.id)
+    lastProbeModels.filter((m) => pickerExistingIds.has(m.id)).map((m) => m.id)
   );
+  pickerOnlySelected = false;
   modelPickerSearch.value = "";
   renderPickerItems();
   modelPickerDialog.showModal();
@@ -452,12 +491,14 @@ function renderDetail(detail) {
 
   const ro = detail.readonly || {};
   const roFacts = [
-    ["容器镜像", ro.image || "—"],
-    ["模型路由标识", ro.llm_route || "—"],
-    ["接口协议", ro.llm_api || "—"],
+    ["镜像", ro.image || "—"],
+    ["路由", ro.llm_route || "—"],
+    ["协议", ro.llm_api || "—"],
   ];
   $("p-readonly").replaceChildren(
-    ...roFacts.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])
+    ...roFacts.map(([k, v]) =>
+      el("span", { class: "readonly-item" }, el("span", { class: "muted", text: k }), el("code", { text: v }))
+    )
   );
 
   formEl.elements.display_name.value = detail.display_name || "";
@@ -487,38 +528,53 @@ function renderDetail(detail) {
       ? releases.map((rel) => {
           const actor = formatActor(rel.created_by);
           return el(
-            "tr",
-            null,
-            el("td", { text: rel.version }),
+            "article",
+            { class: rel.active ? "release-card is-active" : "release-card" },
+            el("span", { class: "release-dot", "aria-hidden": "true" }),
             el(
-              "td",
-              null,
-              rel.active ? el("span", { class: "badge badge-ok", text: "生效中" }) : el("span", { class: "badge", text: "历史" })
+              "div",
+              { class: "release-main" },
+              el(
+                "div",
+                { class: "release-head" },
+                el("strong", { class: "release-ver", text: rel.version }),
+                rel.active
+                  ? el("span", { class: "badge badge-ok", text: "生效中" })
+                  : el("span", { class: "badge", text: "历史" }),
+                el("span", { class: "release-note", text: rel.note || "无发版说明" })
+              ),
+              el(
+                "div",
+                { class: "release-meta" },
+                el("span", { text: `${fmtTime(rel.created_at)} · ${actor.text}`, title: actor.title }),
+                el("span", { class: "release-pill", text: `${rel.model_count} 模型` }),
+                el("span", { class: "release-pill", text: `${rel.mcp_count} MCP` }),
+                el("span", { class: "release-pill", text: `${rel.skill_count} 技能` })
+              )
             ),
-            el("td", { text: fmtTime(rel.created_at) }),
-            el("td", { text: actor.text, title: actor.title }),
-            el("td", { class: "wrap", text: rel.note || "—" }),
-            el("td", { text: `${rel.model_count} 模型 · ${rel.mcp_count} MCP · ${rel.skill_count} 技能` }),
             el(
-              "td",
-              null,
-              el("button", {
-                class: "btn btn-small",
-                type: "button",
-                disabled: rel.active,
-                text: rel.active ? "当前版本" : "回滚",
-                onclick: () => rollbackTo(rel.version),
-              }),
-              !rel.active && el("button", {
-                class: "btn btn-small btn-danger",
-                type: "button",
-                text: "删除",
-                onclick: (event) => deleteRelease(rel.version, event.currentTarget),
-              })
+              "div",
+              { class: "release-actions" },
+              rel.active
+                ? el("span", { class: "muted", text: "当前使用中" })
+                : [
+                    el("button", {
+                      class: "btn btn-small",
+                      type: "button",
+                      text: "回滚",
+                      onclick: () => rollbackTo(rel.version),
+                    }),
+                    el("button", {
+                      class: "btn btn-small btn-danger",
+                      type: "button",
+                      text: "删除",
+                      onclick: (event) => deleteRelease(rel.version, event.currentTarget),
+                    }),
+                  ]
             )
           );
         })
-      : [emptyRow("尚未生成版本快照；首次保存会自动备份当前版本为 v1")])
+      : [el("p", { class: "muted", text: "尚未生成版本快照；首次保存会自动备份原版本为 v1。" })])
   );
 }
 
@@ -555,7 +611,11 @@ async function deleteRelease(version, button) {
       `/api/admin/presets/${encodeURIComponent(role)}/releases/${encodeURIComponent(version)}`, "DELETE"
     );
     if (result === null || !button.isConnected) return;
-    button.closest("tr").remove();
+    const card = button.closest(".release-card");
+    if (card) card.remove();
+    if (!$("p-releases").children.length) {
+      $("p-releases").append(el("p", { class: "muted", text: "尚未生成版本快照；首次保存会自动备份原版本为 v1。" }));
+    }
     showNotice(`已删除历史快照 ${version}。`);
   } catch (err) {
     if (button.isConnected) showError(errorEl, err);
@@ -704,6 +764,18 @@ function wireEvents() {
 
   openPickerBtn.addEventListener("click", openModelPicker);
   modelPickerSearch.addEventListener("input", renderPickerItems);
+  $("mp-select-all").addEventListener("click", () => {
+    for (const m of visiblePickerModels()) pickerSelection.add(m.id);
+    renderPickerItems();
+  });
+  $("mp-clear").addEventListener("click", () => {
+    pickerSelection.clear();
+    renderPickerItems();
+  });
+  $("mp-only-selected").addEventListener("click", () => {
+    pickerOnlySelected = !pickerOnlySelected;
+    renderPickerItems();
+  });
   $("mp-cancel").addEventListener("click", () => modelPickerDialog.close());
   $("mp-apply").addEventListener("click", () => {
     if (!lastProbeModels) return;

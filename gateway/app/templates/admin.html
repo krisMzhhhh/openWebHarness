@@ -289,19 +289,16 @@
         <button class="btn btn-small" id="p-notice-sleep" type="button" hidden>休眠当前角色空闲容器</button>
       </div>
       <p class="error" id="p-error" hidden></p>
-      <section class="panel" id="p-readonly-panel">
-        <div class="section-head">
-          <h2>服务端只读基线</h2>
-          <span class="muted">容器镜像与协议路由由宿主机 preset.yaml 管控，网页端只读展示</span>
-        </div>
-        <dl class="facts readonly-strip" id="p-readonly"></dl>
-      </section>
+      <div class="readonly-bar" id="p-readonly-panel">
+        <span class="muted">宿主机基线：</span>
+        <div class="readonly-items" id="p-readonly"></div>
+      </div>
       <form class="panel preset-form" id="p-form">
         <div class="section-head">
           <h2>基础信息与模型上游</h2>
           <div class="actions">
             <button class="btn" id="p-probe-btn" type="button">⚡ 测试连通并拉取模型</button>
-            <button class="btn" id="p-open-picker" type="button" hidden>勾选上游模型</button>
+            <button class="btn" id="p-open-picker" type="button" hidden>选择上游模型</button>
             <button class="btn" id="p-add-model" type="button">手动添加模型</button>
           </div>
         </div>
@@ -320,7 +317,7 @@
           </label>
           <label class="field preset-wide">密钥环境变量
             <select class="select" name="llm_api_key_env" id="p-api-key-env" required></select>
-            <span class="muted">自动读取 deploy/.env 中 OPENHARNESS_LLM_ 或 LLM_API_KEY 开头的变量（仅显示变量名，不传密钥值）</span>
+            <span class="muted">读取 deploy/.env 中 OPENHARNESS_LLM_ / LLM_API_KEY* 变量名（不传密钥值）</span>
           </label>
           <label class="field preset-wide">说明
             <input class="input" name="description" maxlength="256" autocomplete="off">
@@ -330,7 +327,7 @@
         <div class="preset-list" id="p-models"></div>
 
         <details class="preset-details" id="p-plugin-details">
-          <summary>插件源（可选，接入私有插件源时填写；留空则不挂载插件市场）</summary>
+          <summary>插件源（可选；留空则不挂载插件市场）</summary>
           <div class="preset-grid">
             <label class="field">插件仓库地址（plugin_registry）
               <input class="input" name="plugin_registry" type="url" placeholder="例如 http://verdaccio:4873/" autocomplete="off">
@@ -345,7 +342,7 @@
           <h2>局域网 HTTP MCP</h2>
           <button class="btn" id="p-add-mcp" type="button">添加 MCP</button>
         </div>
-        <p class="muted">固定使用 streamable-http；容器内自动添加 platform- 前缀（名称仅限小写字母、数字和连字符）。</p>
+        <p class="muted">固定 streamable-http，容器内自动加 platform- 前缀（小写字母、数字、连字符）。</p>
         <div class="preset-list" id="p-mcps"></div>
 
         <div class="section-head">
@@ -358,7 +355,7 @@
             <button class="btn btn-danger" id="p-del-skill" type="button">删除当前技能</button>
           </div>
         </div>
-        <p class="muted">每个技能的 SKILL.md 必须以 --- 开头，文件头里的 name 只能是小写字母、数字和单个连字符，并含 description（PIT-036）。目录里的参考资料、脚本等附带文件会在发版时自动带进新版本。</p>
+        <p class="muted">须以 --- 开头并含小写连字符 name 与 description（PIT-036）；附带参考文件发版时自动带入。</p>
         <div class="skill-tabs" id="p-skill-list"></div>
         <div class="section-head">
           <span id="p-skill-current">未选择技能</span>
@@ -380,18 +377,9 @@
       <section class="panel" id="p-releases-panel">
         <div class="section-head">
           <h2>版本快照</h2>
-          <span class="muted">首次发布会备份原版本为 v1。只能删除未被容器挂载的历史快照。</span>
+          <span class="muted">首次发布备份原版本为 v1；仅可删除未被容器挂载的历史快照</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>版本</th><th>状态</th><th>发布时间</th><th>操作者</th><th>说明</th><th>内容</th><th></th>
-              </tr>
-            </thead>
-            <tbody id="p-releases"></tbody>
-          </table>
-        </div>
+        <div class="release-list" id="p-releases"></div>
       </section>
     </section>
 
@@ -511,15 +499,22 @@
   <dialog id="model-picker-dialog" class="model-picker-dialog" aria-labelledby="mp-title">
     <div class="dialog-body">
       <div class="section-head">
-        <h2 id="mp-title">从上游勾选模型</h2>
+        <h2 id="mp-title">选择上游模型</h2>
         <span class="muted" id="mp-count"></span>
       </div>
-      <p class="muted">勾选的模型会加入列表（默认窗口 65536 / 最大输出 8192，已有模型的自定义参数保持不变）；未在上游列表里的手动模型不受影响。</p>
-      <input class="input" id="mp-search" type="search" placeholder="按模型 ID 或名称搜索" autocomplete="off">
+      <p class="muted">新加入的模型默认窗口 65536、最大输出 8192；已有与手动模型参数保持不变。</p>
+      <div class="mp-toolbar">
+        <input class="input" id="mp-search" type="search" placeholder="按模型 ID 或名称搜索" autocomplete="off">
+        <div class="actions">
+          <button class="btn btn-small" type="button" id="mp-select-all">全选当前</button>
+          <button class="btn btn-small" type="button" id="mp-clear">清空</button>
+          <button class="btn btn-small" type="button" id="mp-only-selected">仅看已选</button>
+        </div>
+      </div>
       <div class="model-picker-list" id="mp-list"></div>
       <div class="dialog-actions">
         <button class="btn" type="button" id="mp-cancel">取消</button>
-        <button class="btn btn-primary" type="button" id="mp-apply">应用到模型列表</button>
+        <button class="btn btn-primary" type="button" id="mp-apply">应用选择</button>
       </div>
     </div>
   </dialog>

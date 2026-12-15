@@ -110,34 +110,33 @@ const companionPanel = $("companion-panel");
 const badge = $("companion-badge");
 const detail = $("companion-detail");
 const pairBtn = $("companion-pair");
+const downloadGroup = $("companion-download-group");
 const downloadLink = $("companion-download");
+const downloadAltLink = $("companion-download-alt");
+const altPlatformBtn = $("companion-alt-platform");
+const downloadHint = $("companion-download-hint");
+const downloadFallback = $("companion-download-fallback");
 const revokeBtn = $("companion-revoke");
 const note = $("companion-note");
 const openBtn = $("companion-open");
 const bindBtn = $("companion-bind");
+const menuBindBtn = $("companion-menu-bind");
+const menuDownloadLink = $("companion-menu-download");
 const activation = $("activation");
 const code = $("activation-code");
 const help = $("activation-hint");
 const retryLink = $("activation-retry");
 let pending = null;
+let selectedDownloadPlatform = null;
 
-// Once paired, downloading and re-pairing wait behind "⋯"; before that both sit in the card.
-// The same two nodes move between the two places, so the chosen platform is kept.
 const primary = $("companion-primary");
-const intro = $("companion-intro");
-const packages = $("companion-packages");
-const downloadGroup = packages.parentElement;
-const instructions = $("companion-download-fallback");
 const more = $("companion-more");
 const options = $("companion-options");
 const menu = $("companion-menu");
-const downloads = $("companion-downloads");
-const advanced = $("companion-advanced");
 
 function toggleMenu(show) {
   more.setAttribute("aria-expanded", String(show));
   menu.hidden = !show;
-  if (!show) downloads.open = advanced.open = false;
 }
 more.addEventListener("click", () => toggleMenu(menu.hidden));
 document.addEventListener("click", event => {
@@ -170,6 +169,10 @@ const BUILTINS = {
   browser: { builtin: "playwright", browser: "chrome", caps: "devtools" },
 };
 const PLATFORM_NAMES = { windows: "Windows", linux: "Linux" };
+const INSTALL_HINTS = {
+  windows: "解压后双击 install.cmd 安装。",
+  linux: "解压后在该目录运行 sh install.sh 安装。",
+};
 
 function detectPlatform() {
   const hint = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
@@ -189,30 +192,25 @@ function renderCompanion(status) {
     const label = name.toLowerCase() === platform.toLowerCase() ? platform : `${name}（${platform}）`;
     detail.textContent = `设备：${label} · 最近连接 ${fmtTime(device.last_seen_at)}`;
   } else {
-    detail.textContent = "配对后，对话里就能使用你电脑上的文件和浏览器。";
+    detail.textContent = "配对后即可在对话里使用本机文件与浏览器（支持 Windows / Linux）。";
   }
   if (status.online && status.slots?.length) {
     detail.textContent += " · " + status.slots.map(slot => ({ fs: "本地文件", browser: "浏览器" })[slot] || slot).join("、");
   }
-  if (bindBtn.parentElement !== (status.paired ? menu : primary)) {
-    toggleMenu(false);
-    downloads.hidden = !status.paired;
-    if (status.paired) {
-      downloads.append(downloadGroup);
-      advanced.before(bindBtn);
-    } else {
-      primary.before(downloadGroup);
-      primary.append(bindBtn);
-    }
-  }
-  more.hidden = false;
-  primary.hidden = status.online;
-  intro.hidden = status.paired;
-  openBtn.hidden = !status.paired || status.online;
-  bindBtn.hidden = false;
-  bindBtn.textContent = status.paired ? "重新配对" : "配对并启动";
-  bindBtn.classList.toggle("btn-primary", !status.paired);
+
+  // Unpaired: show clean download + primary pair button, hide ⋯ menu.
+  // Paired: hide inline download clutter, expose flat 3-item ⋯ menu.
+  toggleMenu(false);
+  more.hidden = !status.paired;
   revokeBtn.hidden = !status.paired;
+  const hasDownload = Boolean(boot.companionDownloadUrl || (boot.companionPlatforms || []).length);
+  downloadGroup.hidden = status.paired || !hasDownload;
+  downloadFallback.hidden = status.paired || hasDownload;
+
+  primary.hidden = status.online;
+  openBtn.hidden = !status.paired || status.online;
+  bindBtn.hidden = status.paired;
+
   if (pending && status.online && (!pending.pair || device?.id !== pending.previous)) {
     resetActivation();
     note.textContent = "伴侣已连接。关闭本机伴侣窗口将断开连接。";
@@ -220,35 +218,63 @@ function renderCompanion(status) {
 }
 
 function setupDownloads() {
-  const selector = packages.querySelector("#companion-platform");
   if (boot.companionDownloadUrl) {
     downloadLink.href = boot.companionDownloadUrl;
-    packages.hidden = false;
-    instructions.hidden = true;
+    downloadLink.textContent = "下载本地伴侣";
+    downloadAltLink.hidden = true;
+    altPlatformBtn.hidden = true;
+    downloadHint.textContent = "";
+    menuDownloadLink.href = boot.companionDownloadUrl;
+    menuDownloadLink.textContent = "下载安装包";
+    menuDownloadLink.hidden = false;
     return;
   }
   const platforms = boot.companionPlatforms || [];
-  if (!platforms.length) return;
-  const detected = detectPlatform();
-  if (!platforms.includes(detected)) selector.add(new Option("选择平台", ""));
-  for (const name of platforms) selector.add(new Option(PLATFORM_NAMES[name], name));
-  selector.value = platforms.includes(detected) ? detected : "";
-  packages.hidden = selector.hidden = false;
-  function updateDownload() {
-    const platform = selector.value;
-    downloadLink.hidden = !platform;
-    if (!platform) {
-      instructions.textContent = "当前系统没有匹配的安装包，可选择其他平台下载。";
-      return;
-    }
-    downloadLink.href = "/api/me/companion/download/" + platform;
-    downloadLink.download = "companion-" + platform + ".zip";
-    instructions.textContent = platform === "windows"
-      ? "解压后双击 install.cmd 安装。"
-      : "解压后在该目录运行 sh install.sh 安装。";
+  if (!platforms.length) {
+    menuDownloadLink.hidden = true;
+    return;
   }
-  selector.addEventListener("change", updateDownload);
-  updateDownload();
+  const detected = detectPlatform();
+  const preferred = platforms.includes(detected) ? detected : null;
+  selectedDownloadPlatform = preferred || platforms[0];
+
+  function applyDownloadChoice() {
+    const p = selectedDownloadPlatform;
+    const name = PLATFORM_NAMES[p] || p;
+    downloadLink.href = `/api/me/companion/download/${p}`;
+    downloadLink.download = `companion-${p}.zip`;
+    downloadLink.textContent = `下载 ${name} 伴侣`;
+    downloadHint.textContent = INSTALL_HINTS[p] || "";
+
+    menuDownloadLink.href = downloadLink.href;
+    menuDownloadLink.download = downloadLink.download;
+    menuDownloadLink.textContent = `下载 ${name} 安装包`;
+    menuDownloadLink.hidden = false;
+
+    const other = platforms.find(item => item !== p);
+    if (preferred && other) {
+      downloadAltLink.hidden = true;
+      altPlatformBtn.textContent = `切换 ${PLATFORM_NAMES[other] || other} 版`;
+      altPlatformBtn.hidden = false;
+    } else if (!preferred && other) {
+      altPlatformBtn.hidden = true;
+      downloadAltLink.href = `/api/me/companion/download/${other}`;
+      downloadAltLink.download = `companion-${other}.zip`;
+      downloadAltLink.textContent = `下载 ${PLATFORM_NAMES[other] || other} 伴侣`;
+      downloadAltLink.hidden = false;
+    } else {
+      altPlatformBtn.hidden = true;
+      downloadAltLink.hidden = true;
+    }
+  }
+
+  altPlatformBtn.addEventListener("click", () => {
+    const other = platforms.find(item => item !== selectedDownloadPlatform);
+    if (!other) return;
+    selectedDownloadPlatform = other;
+    applyDownloadChoice();
+  });
+  applyDownloadChoice();
 }
 
 let companionStatus = { configured_slots: [] };
@@ -428,11 +454,12 @@ enterBtn.addEventListener("click", () => {
   launch();
 });
 retryBtn.addEventListener("click", launch);
-for (const button of [bindBtn, pairBtn, revokeBtn]) {
+for (const button of [menuBindBtn, menuDownloadLink, revokeBtn]) {
   button.addEventListener("click", () => toggleMenu(false));
 }
 openBtn.addEventListener("click", () => openCompanion(false));
 bindBtn.addEventListener("click", () => openCompanion(true));
+menuBindBtn.addEventListener("click", () => openCompanion(true));
 window.addEventListener("focus", () => { if (!entered) void loadCompanion(true); });
 pairBtn.addEventListener("click", pair);
 revokeBtn.addEventListener("click", revoke);

@@ -16,6 +16,7 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 
 from app.audit import record_audit
+from app.auth.tokens import extract_bearer
 from app.companion import (
     SUPPORTED_PLATFORMS,
     CompanionDeviceRecord,
@@ -35,16 +36,6 @@ _UNAUTHENTICATED = {"detail": "unauthenticated"}
 _MAX_PAIR_BODY_BYTES = 4096
 _TOUCH_INTERVAL_SECONDS = 30.0
 _HELLO_TIMEOUT_SECONDS = 10.0
-
-
-def _extract_bearer(raw_header: str | None) -> str | None:
-    if not raw_header:
-        return None
-    parts = raw_header.strip().split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return None
-    token = parts[1].strip()
-    return token or None
 
 
 def _companion_service(request_or_ws: Request | WebSocket) -> CompanionService | None:
@@ -112,7 +103,7 @@ async def activate_device(request: Request) -> Response:
     if identity is None or identity.user_id != grant.user_id:
         return json_error(403, "session expired")
     if grant.code is None:
-        device = await companion.verify_pairing_token(_extract_bearer(request.headers.get("authorization")))
+        device = await companion.verify_pairing_token(extract_bearer(request.headers.get("authorization")))
         if device is None or device.user_id != grant.user_id:
             return json_error(403, "pairing required")
         return JSONResponse({"status": "ok"}, headers=_NO_STORE)
@@ -237,7 +228,7 @@ async def companion_ws(websocket: WebSocket) -> None:
         )
         return
 
-    raw_token = _extract_bearer(websocket.headers.get("authorization"))
+    raw_token = extract_bearer(websocket.headers.get("authorization"))
     device = await companion.verify_pairing_token(raw_token)
     if device is None:
         await websocket.send_denial_response(
@@ -410,7 +401,7 @@ async def _verify_internal(
     if companion is None:
         return None, JSONResponse({"error": "companion unavailable"}, status_code=503, headers=_NO_STORE)
     source_ip = request.client.host if request.client is not None else None
-    bearer = _extract_bearer(request.headers.get("authorization"))
+    bearer = extract_bearer(request.headers.get("authorization"))
     runtime: RuntimeBackend | None = getattr(request.app.state, "runtime", None)
     ok, status_code, detail = await companion.verify_internal_request(
         user_id,

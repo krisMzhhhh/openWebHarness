@@ -1103,7 +1103,13 @@ def test_default_companion_slots_and_launching_hint(tmp_path: Path) -> None:
     launching_html = (
         REPO_ROOT / "gateway" / "app" / "templates" / "launching.html"
     ).read_text(encoding="utf-8")
-    for label in ("启动本地伴侣", "配对并启动", "手动配对并下载配置"):
+    for label in (
+        "启动本地伴侣",
+        "配对并启动",
+        "无法唤起？改为手动下载配置文件",
+        "companion-menu-bind",
+        "companion-revoke",
+    ):
         assert label in launching_html
 
 

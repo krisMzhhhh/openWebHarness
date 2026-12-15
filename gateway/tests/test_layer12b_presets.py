@@ -334,8 +334,21 @@ async def test_preset_publish_creates_immutable_releases_updates_hash_and_rolls_
             "model-picker-dialog",
             "p-skill-mode-preview",
             "p-plugin-details",
+            "mp-select-all",
+            "mp-clear",
+            "mp-only-selected",
+            "p-releases",
+            "p-readonly-panel",
         ):
             assert f'id="{elem_id}"' in page.text
+        assert 'class="readonly-bar" id="p-readonly-panel"' in page.text
+        assert 'class="release-list" id="p-releases"' in page.text
+
+        presets_js = (
+            Path(__file__).resolve().parents[1] / "app" / "static" / "admin_presets.js"
+        ).read_text(encoding="utf-8")
+        for marker in ("effort-chip", "model-picker-item", "release-card", "release-actions"):
+            assert marker in presets_js
 
         listing = (await client.get("/api/admin/presets")).json()["presets"]
         assert any(item["name"] == "default" and item["active_version"] is None for item in listing)

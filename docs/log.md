@@ -432,3 +432,11 @@ updated: 2026-12-08
 ## 2026-12-15 — 角色思考默认值与历史快照删除
 - [[12-门户焕新与统一管理后台层]] §3、§5 记录历史删除保护和分协议默认值。Windows 深路径复测后，移走残缺目录与删除快照共用短随机后缀。
 - 网关 476 通过、29 跳过、2 条依赖弃用警告。无头 Chrome 使用模拟接口核对档位切换、取消与确认删除、保留草稿。重启本机网关后健康检查正常，未登录请求返回 401，管理员 v1 至 v5 均保留，容器仍挂载 v5 `[实测值]`。
+
+
+## 2026-12-15 — 伴侣卡片与预设编辑器界面焕新及去重收口
+- **改动**（拆为两笔提交留在 `gb/06`）：
+  1. `62e9deb`：补全 `presets/store.py` 的 `_read_release_floor` 对空文件/损坏 `.last-deleted` 的容错（`publish` 与 `delete_release` 共用），并补充 `test_corrupted_release_floor_does_not_block_publish_or_delete`。
+  2. 消除最后处同名函数重复：抽取 `extract_bearer` 至 `gateway/app/auth/tokens.py`，`llm_proxy/service.py` 与 `routes/companion.py` 共用，清空 `test_structure.py` 的 `_KNOWN_DUPLICATES`（同步刷新 [[分层与解耦契约]] §3–§5）。
+  3. 界面焕新与精简（同步刷新 [[12-门户焕新与统一管理后台层]] §3–§4）：`/companion` 卡片按浏览器平台自动给主下载按钮并附内联切换、未配对隐藏 `⋯`、已配对 `⋯` 展开平铺三项菜单、手动配置降为唤起区兜底链接；管理后台预设页将顶部锁定字段收为单行 `.readonly-bar`、思考档位改为 `.effort-chip` 胶囊多选、模型探测弹窗改为 `.model-picker-item` 卡片并带全选/清空/仅看已选，历史快照 7 列表格改为 `.release-card` 时间线卡片。
+- **验证**（`[实测值]`）：`node --check`（`portal.js`、`admin_presets.js`）通过；针对性测试（`test_layer10_companion.py`、`test_layer12_admin_ui.py`、`test_layer12b_presets.py`、`test_layer13_ops.py`、`test_structure.py`、`test_import_order.py`）`105` 通过。
