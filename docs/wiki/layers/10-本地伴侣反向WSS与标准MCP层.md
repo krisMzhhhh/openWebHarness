@@ -48,7 +48,7 @@ code_paths:
   - companion/src/panic.mjs
   - companion/src/ws_client.mjs
   - companion/tests/companion.test.mjs
-updated: 2026-12-15
+updated: 2026-12-19
 ---
 
 # 第 10 层：本地伴侣反向 WSS 与标准开源 MCP 桥接（仅 Windows / Linux）
@@ -97,8 +97,8 @@ updated: 2026-12-15
 ## 5. 10c 工具策略：文件槽扩展与浏览器槽收口
 - 伴侣给每个内置槽位配一条工具策略（`companion/src/tool_policy.mjs`，由 `McpChild` 持有）：官方服务照常启动，伴侣只改写 `tools/list`，并拦下已停用工具和进程内工具的调用，其余调用原样转发。不新增槽位或常驻进程；自定义命令槽不套用。
 - **文件槽**沿用授权范围。查询实际目录用 `get_special_folders`，打开文档用 `open_file`，打开目录或定位文件用 `open_folder`，回收单个目标用 `delete_path`。停用重复的 `read_file`，读取文本用 `read_text_file`。
-- 打开、定位、回收需要本机确认（[[PIT-050-系统代显示的确认框在进程结束后残留并排队]]）。本机总预算 50 秒，确认最多 30 秒，回收最多 15 秒，早于网关 60 秒截止。断线取消待确认请求，已发出的操作先核实结果再决定是否重试。
-- 回收前校验根目录和系统、伴侣及用户特殊目录，确认后复核目标身份。Windows 通过 Shell 申请回收，在 `PreDeleteItem` 拒绝未标记为回收的操作。Linux 用 `gio trash`。两端均不提供永久删除回退。
+- 打开、定位、回收不弹本机确认框，由员工自行负责（[[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3）。仅打开支持的非执行文档和媒体。回收命令限时 45 秒，超时或停止后先核实原路径和回收站，不自动重试。
+- 回收前校验根目录和系统、伴侣及用户特殊目录，执行前复核目标身份。Windows 通过 Shell 申请回收，在 `PreDeleteItem` 拒绝未标记为回收的操作。Linux 用 `gio trash`。两端均不提供永久删除回退。
 - **`browser` 槽**停用 `browser_run_code_unsafe` 和随 `--caps devtools` 带来的 `11` 个调试工具（录屏、追踪、高亮、标注、续跑），动作录制的两个工具保留。理由见 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3。
 - 2026-12-15 Windows 工作空间返回文件 19 项、浏览器 26 项，临时文件和含文件的目录已通过新版回收流程 `[实测值]`。真实满回收站、文档默认应用与 Linux 桌面交互 `[待实测]`。详见 [[log]]。
 
@@ -120,7 +120,6 @@ updated: 2026-12-15
 - [[PIT-036-SKILL缺YAML文件头时DSH整份忽略模型永远看不到]] — `SKILL.md` 开头没有 YAML 文件头时，DSH 把整份技能忽略，模型永远看不到
 - [[PIT-039-仓库目录带低完整性标签时真机测试全部静默跳过]] — 仓库目录带「低完整性」标签时，真机测试全部静默跳过，Python 连不上 Docker
 - [[PIT-040-底层模块为拿常量去import上层包会形成循环导入]] — 底层模块为了拿一个常量去 import 上层的包，会形成循环导入，换一个入口才报 `ImportError`
-- [[PIT-050-系统代显示的确认框在进程结束后残留并排队]] — 用 `DefaultDesktopOnly` 弹的本机确认框由系统代为显示——进程结束后它不消失，后面的确认全排在它后面
 - [[PIT-013-Telemetry枚举非法]] — 旧镜像的 `DSH_TELEMETRY_MODE=OFF` 不在 DSH 枚举内
 - [[PIT-032-DockerDesktop上容器端口比进程先就绪]] — 在 Docker Desktop 上写真机测试时，容器端口比进程先就绪，内部网络发布不了端口
 - [[PIT-038-不带源码挂载文件启动时网关跑的是镜像里的旧代码]] — 不带 `docker-compose.source.yml` 启动时，网关跑的是镜像里的旧代码，改完重启也不生效

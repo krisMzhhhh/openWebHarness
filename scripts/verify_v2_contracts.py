@@ -104,10 +104,6 @@ COMPANION_OFFLINE_HINT = (
 )
 
 
-def now_ms() -> float:
-    return time.perf_counter() * 1000.0
-
-
 def short(value: Any, limit: int = 600) -> Any:
     """Bound a recorded value so the JSON report stays readable."""
     text = json.dumps(value, ensure_ascii=False)

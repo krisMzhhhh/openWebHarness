@@ -20,7 +20,6 @@ from app.auth.tokens import (
     derive_container_token,
     verify_container_token,
 )
-from app.config import LLM_TOKEN_ENV
 
 LLM_TOKEN_PREFIX = "owhl_v1."
 LLM_TOKEN_PURPOSE = "llm"

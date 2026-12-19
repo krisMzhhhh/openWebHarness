@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.auth.base import id_number_check_digit_ok, normalize_id_number
 from app.db.models import AuditLog, User
-from tests._identity_fixtures import account_fields, id_number_for
+from tests._identity_fixtures import account_fields
 from tests.test_reaper import ADMIN_PASSWORD, ORIGIN, AdminWithoutAccounts, Apps, apps, login, running
 
 NUMBER = "11010519491231002X"  # Published checksum example.

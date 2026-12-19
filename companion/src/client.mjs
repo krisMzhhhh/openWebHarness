@@ -90,7 +90,7 @@ export class CompanionClient {
       args: def.args || [],
       cwd: def.cwd || this.allowedRoot,
       env: def.env || process.env,
-      // Fresh for every (re)start: a policy may hold state such as a pending confirmation.
+      // Fresh for every (re)start: a policy owns the operations still running for one server.
       policy: def.createPolicy?.(),
     });
     child.on("notification", (msg) => this._sendEvent(slot, msg));
@@ -222,9 +222,6 @@ export class CompanionClient {
       });
 
       ws.on("close", (code, reason) => {
-        if (this.ws === ws) {
-          for (const child of this.children.values()) child.policy?.cancel?.();
-        }
         this._stopHeartbeatWatch();
         if (this.ws === ws) this.ws = null;
         if (PERMANENT_CLOSE_CODES.has(code)) {

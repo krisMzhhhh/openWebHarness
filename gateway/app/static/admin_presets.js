@@ -1,6 +1,6 @@
 // Role preset editor, release snapshots, and one-click rollback.
 import { parseSkillFrontmatter, renderMarkdown } from "./markdown.js";
-import { $, el, emptyRow, fmtTime, getJson, sendJson, showError, sleepIdleRole } from "./shared.js";
+import { $, el, fmtTime, getJson, sendJson, showError, sleepIdleRole } from "./shared.js";
 
 // [上游锁定值] DSH requires front-matter ``name`` to match this (PIT-036). Using the
 // same rule for newly created slugs guarantees the generated template is accepted.

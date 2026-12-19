@@ -26,7 +26,7 @@ from app.config import Settings
 from app.db import migrations
 from app.db.database import Database, create_database
 from app.db.migrations import LATEST_SCHEMA_VERSION, SchemaVersionError
-from app.db.models import AuditLog, CompanionDevice, ContainerRun, Role, User
+from app.db.models import CompanionDevice, ContainerRun, Role, User
 from app.llm_proxy import LLM_TOKEN_ENV
 from app.main import create_app
 from app.presets.injector import PresetInjector, compute_preset_hash, render_cordis_patch
@@ -38,15 +38,10 @@ from app.presets.schemas import (
     CompanionMcpSpec,
     ContainerLaunchSpec,
     MountSpec,
-    RolePreset,
 )
 from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import (
-    MANAGED_BY,
-    MANAGED_BY_LABEL,
     PRESET_HASH_LABEL,
-    ROLE_LABEL,
-    USER_LABEL,
     CapacityError,
     Endpoint,
     InMemoryStateStore,

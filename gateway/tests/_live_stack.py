@@ -173,10 +173,6 @@ def exec_in(client: docker.DockerClient, user_id: str, *command: str) -> bytes:
     return result.output.strip()
 
 
-def env_of(container: Any) -> dict[str, str]:
-    return dict(item.split("=", 1) for item in container.attrs["Config"]["Env"])
-
-
 def drop_volume(client: docker.DockerClient, user_id: str) -> None:
     try:
         volume = client.volumes.get(volume_name(user_id))

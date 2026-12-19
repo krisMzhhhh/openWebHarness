@@ -8,9 +8,6 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
-from sqlalchemy import text
-
 from app.audit import AuditStore
 from app.config import Settings
 from app.db.database import Database, create_database, to_naive_utc
@@ -18,7 +15,7 @@ from app.db.migrations import LATEST_SCHEMA_VERSION
 from app.db.models import AuditLog, ContainerRun, VolumeUsageCache
 from app.presets.schemas import ContainerLaunchSpec
 from app.redaction import redact_secrets
-from app.runtime.activity import ActivityTracker, IdleVerdict, SessionProbe
+from app.runtime.activity import ActivityTracker, SessionProbe
 from app.runtime.base import Endpoint, InMemoryStateStore, ManagedContainer, RuntimeBackend
 from app.runtime.duration import RunDurationStore
 from app.runtime.reaper import Reaper

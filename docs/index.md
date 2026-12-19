@@ -37,7 +37,7 @@ updated: 2026-12-14
 ## 踩坑记录（`wiki/pitfalls/`）
 按开发卡查找该层必读的坑。索引由 `python scripts/kb.py sync` 生成。
 <!-- kb:pit-table:start -->
-- [[索引-踩坑]]：全部坑笔记的坑表（40 篇）
+- [[索引-踩坑]]：全部坑笔记的坑表（39 篇）
 <!-- kb:pit-table:end -->
 
 ## 实测报告（`reports/`，写完不再改）

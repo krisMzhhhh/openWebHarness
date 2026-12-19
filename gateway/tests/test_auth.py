@@ -24,7 +24,6 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from app.auth.base import (
     AuthProvider,
     UserIdentity,
-    is_dns1123_label,
 )
 from app.auth.session import same_origin
 from app.auth.external_sso import ExternalSSOAuth

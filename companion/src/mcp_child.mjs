@@ -15,7 +15,7 @@ export class McpChild extends EventEmitter {
    *   cwd: string,
    *   env?: Record<string, string>,
    *   initTimeoutMs?: number,
-   *   policy?: {hidden?: Record<string, string>, descriptions?: Record<string, string>, tools?: object[], call?: Function, cancel?: Function, stop?: Function},
+   *   policy?: {hidden?: Record<string, string>, descriptions?: Record<string, string>, tools?: object[], call?: Function, stop?: Function},
    * }} options
    */
   constructor(options) {
@@ -219,7 +219,7 @@ export class McpChild extends EventEmitter {
   }
 
   _failAllPending(err) {
-    // A confirmation the policy is waiting on must not outlive this link.
+    // An operation the policy runs itself (not through the server) must not outlive this server.
     this.policy?.stop?.();
     for (const [id, entry] of this._pending.entries()) {
       this._pending.delete(id);

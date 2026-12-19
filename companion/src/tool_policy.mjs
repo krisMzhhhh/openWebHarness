@@ -1,7 +1,7 @@
 /**
  * What one stock server may offer the model on top of its own list. ``hidden`` names are
- * left out of ``tools/list`` and refused when called anyway; ``tools`` are answered here
- * by ``call(name, args)`` instead of by the server.
+ * left out of ``tools/list`` and refused when called anyway; ``descriptions`` replace the
+ * wording of kept tools; ``tools`` are answered here by ``call(name, args)`` instead of by the server.
  */
 export async function answer(policy, message, forward) {
   const { method, params, id } = message;

@@ -440,3 +440,22 @@ updated: 2026-12-08
   2. 消除最后处同名函数重复：抽取 `extract_bearer` 至 `gateway/app/auth/tokens.py`，`llm_proxy/service.py` 与 `routes/companion.py` 共用，清空 `test_structure.py` 的 `_KNOWN_DUPLICATES`（同步刷新 [[分层与解耦契约]] §3–§5）。
   3. 界面焕新与精简（同步刷新 [[12-门户焕新与统一管理后台层]] §3–§4）：`/companion` 卡片按浏览器平台自动给主下载按钮并附内联切换、未配对隐藏 `⋯`、已配对 `⋯` 展开平铺三项菜单、手动配置降为唤起区兜底链接；管理后台预设页将顶部锁定字段收为单行 `.readonly-bar`、思考档位改为 `.effort-chip` 胶囊多选、模型探测弹窗改为 `.model-picker-item` 卡片并带全选/清空/仅看已选，历史快照 7 列表格改为 `.release-card` 时间线卡片。
 - **验证**（`[实测值]`）：`node --check`（`portal.js`、`admin_presets.js`）通过；针对性测试（`test_layer10_companion.py`、`test_layer12_admin_ui.py`、`test_layer12b_presets.py`、`test_layer13_ops.py`、`test_structure.py`、`test_import_order.py`）`105` 通过。
+
+
+## 2026-12-15 — 伴侣删除本机确认，清走无人引用的代码和旧构建目录
+- **决定**：用户要求伴侣不再弹任何确认，权限由员工自己负责。[[10-本地伴侣反向WSS与标准MCP层]] §5 与 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3 已改写；[[PIT-050-系统代显示的确认框在进程结束后残留并排队]] 标为不再适用，留给以后想加弹框的人。
+- **改动**：`companion/src/fs_tools.mjs` 删除 `confirmAction`（Windows `user32!MessageBox` 与 Linux zenity）、`approve` 注入点、同一时刻只许一项的占用锁、确认后的目标复核和 `50` 秒总预算；`client.mjs` 去掉断线时取消待确认请求的钩子；`mcp_child.mjs` 的 `stop` 保留，网页「停止」仍能中断进行中的操作。工具说明、角色技能 `SKILL.md`、`companion/README.md` 同步。保留的两样不是确认：`open_file` 只开受支持的文档和媒体；删除只进回收站，并拒绝系统、伴侣、用户主目录、桌面、文档、下载目录及其上级目录。
+- **清理**（行为不变，全量测试兜底）：删掉全仓库没有调用方的 `8` 个 Python 函数（应用内 `SessionStore.from_settings`、`CompanionBridge.get_session`、`get_database`、`is_dsh_auth_set_cookie`、`is_dns1123_label` 连同它的正则，最后一个调用方在 `ff5cdf8` 消失；脚本与真机脚手架里的 `get_container_ip`、`now_ms`、`env_of`）、`19` 个无用 import、前端 `shared.js` 里无人引用的 `isoToLocal` 和 `admin_presets.js` 的无用 import。[[分层与解耦契约]] §4 的 `app.state` 处数按 `code_xray.py` 更正为 `152`，§5 基线刷新为 `13,195` 行、`684` 个函数。`companion/dist/` 里五个旧构建目录（合计 `1.8` GB）删除，只留与已发布包对应的 `no-confirm-1215`。
+- **验证**（`[实测值]`）：`node --test companion/tests/companion.test.mjs` `19` 通过；经 `McpChild` 复测工具清单仍为文件 `19` 项、浏览器 `26` 项，工具数组 JSON 合计 `35,252` 个字符；网关离线 `477` 通过、`29` 跳过；`kb.py lint` `0` 错 `0` 警。Windows 与 Linux 下载包 `16:59` 从 `a559826` 加本次改动重新打包并发布到 `data/downloads/`，包内清单 `17` 项校验和逐项一致，与上一版相比只换了 `README.md`、`manifest.json` 和 `5` 个源码文件。
+- **还没做**：真实模型在无确认下的表现未测（[[10-本地伴侣反向WSS与标准MCP层]] §3 的 `[待实测]` 项）。仓库默认角色的技能改在手改目录里，下次启动工作空间即生效；管理员角色已发布的快照 `v5` 仍带旧句子「需要本机确认」，要本人在管理后台把那一句改掉并「保存并发布新版本」。
+
+
+## 2026-12-15 — 文件槽去掉最后两道保护：删除不拒绝任何位置，打开不限类型
+- **决定**：用户在上一条汇报后要求把保留的两道也去掉，即删除上的“只进回收站、受保护目录”和打开上的“只开文档类文件”。已写进 [[ADR-005-本地伴侣反向WSS与标准MCP桥接]] §3 与 [[10-本地伴侣反向WSS与标准MCP层]] §5。
+- **改动**：`companion/src/fs_tools.mjs` 删除 `checkDeletion`、`protectedTrees`、文档类型白名单和 Linux 上的可执行检查。`delete_path` 在授权范围内不拒绝任何位置，包括盘根和系统目录。删除交给系统：Windows 改调 `Microsoft.VisualBasic.FileIO.FileSystem`（`OnlyErrorDialogs` 加 `SendToRecycleBin`），能进回收站的进回收站，没有回收站的盘上直接删除且不询问；Linux 先 `gio trash`，用不了就 `fs.rm`。为此写的 `Recycle.cs` 连同 `package.mjs` 里为它加的 `.cs` 过滤一并删除。删除上限由 `15` 秒放到 `45` 秒，原来的 `15` 秒是给确认框留的预算。`open_file` 对任何类型都用默认程序打开，打不开时给一句可读的错误。链接与目录联接仍只删链接本身。角色技能、`companion/README.md`、`status.md` 同步。
+- **验证**（`[实测值]`）：伴侣测试 `20` 通过，新增一项在真磁盘上删目录联接（链接消失，指向的文件还在）。Windows 真实桌面：文件和含内容的文件夹约 `0.4` 秒进回收站；被别的进程占用的文件 `1.4` 秒内报“未能完整删除”，文件还在；临时映射的无回收站盘上，文件被直接删除；每一步前后用 `EnumWindows` 清点对话框，都是零。WSL2 Ubuntu（无桌面会话，`gio 2.88.0`）：`gio trash` 用不了时回退为直接删除；整套伴侣测试在 Linux 下 `18` 通过、`1` 项失败，那一项把 `C:\` 交给 POSIX 的 `path` 解析，是测试自身的平台假设，与本次改动无关。模型看到的仍是文件 `19` 项、浏览器 `26` 项，工具数组 JSON 合计 `35,267` 个字符。网关离线 `477` 通过、`29` 跳过。Windows 与 Linux 下载包 `18:42` 重新打包发布，包内清单 `16` 项校验和逐项一致，与上一版相比只换了 `README.md`、`manifest.json`、`src/fs_tools.mjs` 并去掉了 `Recycle.cs`。
+- **还没做**：回收站已满或文件超出回收站容量时的行为，按系统标志的语义是直接删除 `[待实测]`；真实 Linux 桌面上 `gio trash` 进桌面回收站 `[待实测]`；真实模型表现未测。探针在本人回收站里留下 `4` 个名为 `owh-probe-*` 的小测试项，清空回收站即可。
+
+## 2026-12-19 — 伴侣保留无弹框交互，恢复回收和打开限制
+- 当前实现取代 12 月 15 日放开所有限制的试验。员工自行负责，伴侣不弹本机确认框。恢复受保护目录、执行前目标复核、文档和媒体类型限制，禁止回收失败后永久删除。见 [[10-本地伴侣反向WSS与标准MCP层]] §5。
+- Windows 伴侣 20 项通过，网关 477 项通过、29 项跳过、2 条依赖弃用警告 `[实测值]`。多根目录测试按平台选取路径，Linux 复测 `[待实测]`。本次未发布下载包或改动管理员快照。

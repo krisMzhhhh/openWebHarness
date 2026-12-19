@@ -13,8 +13,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 
-_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
-
 
 @dataclass(frozen=True, slots=True)
 class UserIdentity:
@@ -146,11 +144,6 @@ class SelfRegistrationProvider(ABC):
         for a field that is missing or too long. ``is_disabled`` is how "wait for an
         administrator" is expressed: a disabled account cannot log in.
         """
-
-
-def is_dns1123_label(value: str, *, max_len: int = 59) -> bool:
-    """True when ``value`` is a single DNS-1123 label within ``max_len``."""
-    return 1 <= len(value) <= max_len and _LABEL.fullmatch(value) is not None
 
 
 # The longest value each profile column holds; the columns are declared to match.

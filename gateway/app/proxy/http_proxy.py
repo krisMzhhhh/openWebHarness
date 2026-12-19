@@ -122,11 +122,6 @@ def effective_browser_host(settings: Settings, headers: Headers, endpoint: Endpo
     return endpoint.authority
 
 
-def is_dsh_auth_set_cookie(header_value: str) -> bool:
-    """True when a ``Set-Cookie`` header belongs to DSH's internal auth cookie."""
-    return is_blocked_set_cookie(header_value)
-
-
 def is_blocked_set_cookie(header_value: str, blocked_names: Iterable[str] = ()) -> bool:
     """True when ``Set-Cookie`` targets DSH auth cookies or a protected portal cookie."""
     first = header_value.split(";", 1)[0]

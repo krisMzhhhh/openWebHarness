@@ -19,7 +19,6 @@ import http.client
 import json
 import os
 import re
-import shutil
 import socket
 import ssl
 import struct
@@ -185,14 +184,6 @@ def get_host_port(container_name: str, container_port: int = 3080) -> int:
     # e.g. 127.0.0.1:55123
     line = proc.stdout.strip().splitlines()[0]
     return int(line.rsplit(":", 1)[1])
-
-
-def get_container_ip(container_name: str) -> str:
-    proc = run_cmd(
-        ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container_name],
-        check=True,
-    )
-    return proc.stdout.strip()
 
 
 def wait_for_favicon(port: int, timeout_s: float = 60.0) -> float:

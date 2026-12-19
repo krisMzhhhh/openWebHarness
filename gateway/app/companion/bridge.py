@@ -117,9 +117,6 @@ class CompanionBridge:
         session = self._sessions.get(user_id)
         return session is not None and not session.panicked
 
-    def get_session(self, user_id: str) -> CompanionSession | None:
-        return self._sessions.get(user_id)
-
     def online_slots(self, user_id: str) -> tuple[str, ...]:
         session = self._sessions.get(user_id)
         if session is None or session.panicked:

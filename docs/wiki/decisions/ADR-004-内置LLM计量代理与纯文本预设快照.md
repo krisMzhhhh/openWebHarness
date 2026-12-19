@@ -39,7 +39,7 @@ updated: 2026-12-14
      - **员工自建的个人 MCP** 留在个人卷的 `profiles/web/cordis.patch.yml`（`mcp-manager` 条目），由 DSH 的 `settings/update` 写入，即时生效、重启保留；
      - **平台公共 MCP 与每用户的伴侣 MCP** 由网关用现成渲染器（`gateway/app/presets/injector.py` 的 `_Dumper`）按用户各渲染一份只读补丁，写成 `insert` 静态 `dsh-mcp-client` 行（`serverName` / `transport: streamable-http` / `url` / `headers`），每行带 `startupTimeoutMs`（规划 `4000` `[规划配置值]`）；令牌不落字面量，写成 `Authorization: !!js "'Bearer ' + process.env.OPENHARNESS_COMPANION_TOKEN"` 从容器环境变量取；
      - **`mcp-manager` 不写进平台补丁**：补丁一独占它的 `config`，个人条目就全部失效、写入被拒，与补丁等值的写入还会把个人行覆盖掉（[[PIT-028-补丁独占条目时设置写入覆盖个人行]]）；静态行与个人层互不干扰，工具照样到达模型。
-     
+
      所以不在 `entrypoint.sh` 里合并 YAML：启用市场时，平台补丁的 `plugin-market` 段带 `!!js` 标签（`disabled: !!js "!ctx.get('profileContext')"`），网关渲染已验证它原样保留 `[实测值]`，而容器内的两个 YAML 库一个静默丢标签、一个直接报错（[[PIT-027-容器内YAML往返丢js标签]]）。三条约束：静态行必须写 `startupTimeoutMs`，否则启动被慢端点拖住（[[PIT-022-静态MCP行缺startupTimeoutMs拖住启动]]）；`serverName` 全局唯一，平台条目与员工个人条目重名时平台胜出；这个版本的原生界面没有添加 MCP 的入口（[[PIT-029-原生界面没有MCP配置入口]]）。
      - **已拍板（2026-12-06，用户确认）**：① 上述落位定案；② 平台静态行的 `serverName` 与行 `id` 统一加前缀——平台公共 MCP 用 `platform-`、伴侣用 `companion-`（如 `serverName: platform-corp-kb`、`id: mcp-platform-corp-kb`），与员工个人条目天然不重名；③ 每条静态行强制写 `startupTimeoutMs`，由渲染器保证而不是靠人工记得；④ 二期不做员工自建个人 MCP 的门户页面，只保留底层能力（`mcp-manager` 留在个人层，随时可接）；开放自助 URL 还要额外审 SSRF 与凭据边界，等有明确刚需再评估。
   4. **插件源可选**。未部署 Verdaccio 的角色无需指向不存在的地址。两个字段独立控制补丁段，见 [[01-03-底座认证与预设注入层]] 和 [[PIT-010-插件市场未挂载]]。

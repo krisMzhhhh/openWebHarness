@@ -497,14 +497,15 @@ test("buildSlotsConfig defaults to Chrome persistent profile and supports CDP/ex
     assert.equal(noCaps.browser.args.includes("--caps"), false);
 
     // Several roots reach the file server as separate arguments, in the order given.
+    const roots = process.platform === "win32" ? ["C:\\", "D:\\", tmp] : ["/", "/mnt", tmp];
     const allDrives = buildSlotsConfig({
       allowedRoot: tmp,
-      fsRoots: ["C:\\", "D:\\", tmp],
+      fsRoots: roots,
       fsBin,
       playwrightBin: pwBin,
       noBrowser: true,
     });
-    assert.deepEqual(allDrives.fs.args, [fsBin, "C:\\", "D:\\", tmp]);
+    assert.deepEqual(allDrives.fs.args, [fsBin, ...roots]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
@@ -682,37 +683,42 @@ test("buildPortableBundle refuses to cross-build without a runtime unless told t
   }
 });
 
-test("recycle guards reject protected roots before approval and cancel on disconnect", async t => {
+test("a Stop aborts a delete that is already running", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-roots-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const documents = path.join(root, "redirected", "documents");
-  fs.mkdirSync(documents, { recursive: true });
-  const file = path.join(documents, "a.txt");
+  const file = path.join(root, "a.txt");
   fs.writeFileSync(file, "test");
-  let prompts = 0;
   let started;
   const waiting = new Promise(resolve => { started = resolve; });
   const policy = fileTools([root], {
-    folders: async () => ({ documents }),
-    approve: async (_, signal) => {
-      prompts++;
+    perform: async (_action, _target, _mode, signal) => {
       started();
-      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
-      return true;
+      await new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
-    perform: async () => assert.fail("cancelled operation ran"),
   });
-  for (const target of [root, path.dirname(documents), documents]) {
-    await assert.rejects(policy.call("delete_path", { path: target }), /不能删除/);
-  }
-  assert.equal(prompts, 0);
   const pending = policy.call("delete_path", { path: file });
   await waiting;
-  await assert.rejects(policy.call("delete_path", { path: file }), /等待确认/);
-  policy.cancel();
+  policy.stop();
   await assert.rejects(pending, /abort/i);
-  assert.ok(fs.existsSync(file));
-  assert.deepEqual(await policy.call("get_special_folders", {}), { documents: fs.realpathSync.native(documents) });
+});
+
+test("recycle guards protect authorized roots, special folders and changed targets", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-protected-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const documents = path.join(root, "redirected", "documents");
+  fs.mkdirSync(documents, { recursive: true });
+  const policy = fileTools([root], {
+    folders: async () => ({ documents }),
+    perform: async () => assert.fail("unexpected recycle"),
+  });
+  for (const target of [root, path.dirname(documents), documents]) {
+    await assert.rejects(policy.call("delete_path", { path: target }), /目录/);
+  }
+  const changed = fileTools([root], {
+    folders: async () => { fs.renameSync(documents, documents + "-old"); fs.mkdirSync(documents); return {}; },
+    perform: async () => assert.fail("target changed"),
+  });
+  await assert.rejects(changed.call("delete_path", { path: documents }), /目标已变化/);
 });
 
 test("tool policy filters every page, keeps schemas and only appends extensions once", async () => {
@@ -726,7 +732,7 @@ test("tool policy filters every page, keeps schemas and only appends extensions 
   assert.match(page.result.tools[0].description, /UTF-8/);
 });
 
-test("file tools enforce scope, local confirmation and cancellation", async t => {
+test("file tools enforce scope and type, then run without asking", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owh-files-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "report.docx");
@@ -734,10 +740,8 @@ test("file tools enforce scope, local confirmation and cancellation", async t =>
   const script = path.join(root, "report.cmd");
   fs.writeFileSync(script, "");
   const calls = [];
-  let allow = false;
   const policy = fileTools([root], {
     folders: async () => ({ desktop: root, documents: os.tmpdir() }),
-    approve: async () => allow,
     perform: async (...args) => calls.push(args),
   });
   const stock = () => assert.fail("reached the stock server");
@@ -749,15 +753,13 @@ test("file tools enforce scope, local confirmation and cancellation", async t =>
   };
   const call = ask(policy);
   assert.deepEqual(await call("get_special_folders", {}), { desktop: fs.realpathSync.native(root) });
-  await assert.rejects(call("open_file", { path: file }), /拒绝/);
-  allow = true;
-  await assert.rejects(call("open_file", { path: script }), /非执行/);
   await assert.rejects(call("open_folder", { path: os.tmpdir() }), /授权/);
   await assert.rejects(call("open_file", { path: "relative.txt" }), /绝对/);
   await assert.rejects(call("open_file", { path: file, command: "bad" }), /参数/);
   assert.equal(calls.length, 0);
   await call("open_folder", { path: root });
   await call("open_file", { path: file });
+  await assert.rejects(call("open_file", { path: script }), /非执行/);
   await call("open_folder", { path: file });
   assert.deepEqual(calls.map(([action, , mode]) => [action, mode]),
     [["open_folder", ""], ["open_file", ""], ["open_folder", "locate"]]);
@@ -775,17 +777,15 @@ test("file tools enforce scope, local confirmation and cancellation", async t =>
 
   // A drive root is never deleted, whatever the allowed range is.
   const drive = path.parse(root).root;
-  const wholeDisk = fileTools([drive], { approve: async () => true, perform: async () => assert.fail("performed") });
+  const wholeDisk = fileTools([drive], { perform: async () => assert.fail("performed") });
   await assert.rejects(ask(wholeDisk)("delete_path", { path: drive }), /根目录/);
-
-  const pending = call("open_file", { path: file });
-  policy.stop();
-  await assert.rejects(pending);
 
   const listed = await answer(policy, { method: "tools/list", id: 3 },
     () => ({ jsonrpc: "2.0", id: 3, result: { tools: [{ name: "read_file" }, { name: "write_file" }] } }));
   assert.deepEqual(listed.result.tools.map(tool => tool.name),
     ["write_file", "open_file", "open_folder", "delete_path", "get_special_folders"]);
+  // The employee, not a dialog, decides: no tool may promise that the computer will ask first.
+  assert.ok(listed.result.tools.every(tool => !/确认/.test(tool.description)));
   const retired = await answer(policy, { method: "tools/call", id: 4, params: { name: "read_file" } }, stock);
   assert.match(retired.result.content[0].text, /read_text_file/);
 });

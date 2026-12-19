@@ -84,29 +84,6 @@ async function specialFolders(signal) {
   return folders;
 }
 
-async function confirmAction(message, signal) {
-  try {
-    if (windows) {
-      // 0x40124 = top-most, "No" as the default button, question icon, Yes/No; 6 is "Yes".
-      // A top-most box of this process stays above the browser the employee sits in and goes away when
-      // the process is stopped. The system-drawn one ("DefaultDesktopOnly") outlives the process, and
-      // the next request then waits behind it until someone dismisses it.
-      const script = "Add-Type -Namespace W -Name U -MemberDefinition '" +
-        '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int MessageBox(IntPtr h, string m, string c, uint t);' +
-        "'; $answer=[W.U]::MessageBox([IntPtr]::Zero,$env:OWH_FILE_CONFIRM,'OpenWebHarness',0x40124); " +
-        "if ($answer -ne 6) {exit 1}";
-      await execute(powershell(), ["-NoProfile", "-Command", script],
-        { env: { ...process.env, OWH_FILE_CONFIRM: message }, windowsHide: false, signal, timeout: 30000 });
-    } else {
-      await execute("/usr/bin/zenity", ["--question", "--no-markup", "--default-cancel",
-        "--title=OpenWebHarness", "--text=" + message], { signal, timeout: 30000 });
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function launch(program, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, { detached: true, stdio: "ignore", shell: false });
@@ -118,7 +95,7 @@ function launch(program, args) {
 /** ``mode`` is ``locate`` (select the file in its folder instead of opening it) or ``recycle``. */
 async function dispatch(action, target, mode, signal) {
   if (mode === "recycle") {
-    const timeout = 15000;
+    const timeout = 45000;
     try {
       if (windows) {
         const script = "$ErrorActionPreference='Stop'; Add-Type -Path $env:OWH_RECYCLE; [RecycleOnly]::Send($env:OWH_DELETE)";
@@ -139,9 +116,14 @@ async function dispatch(action, target, mode, signal) {
   }
   if (windows) {
     if (action === "open_file") {
-      return execute(powershell(), ["-NoProfile", "-NonInteractive", "-Command",
-        "$ErrorActionPreference='Stop'; Start-Process -FilePath $env:OWH_DOCUMENT"],
-        { env: { ...process.env, OWH_DOCUMENT: target }, windowsHide: true, timeout: 8000, signal });
+      try {
+        return await execute(powershell(), ["-NoProfile", "-NonInteractive", "-Command",
+          "$ErrorActionPreference='Stop'; Start-Process -FilePath $env:OWH_DOCUMENT"],
+          { env: { ...process.env, OWH_DOCUMENT: target }, windowsHide: true, timeout: 8000, signal });
+      } catch (err) {
+        signal?.throwIfAborted();
+        throw new Error("系统没有用默认程序打开它：可能没有关联程序，或被系统拦截");
+      }
     }
     return launch(path.join(process.env.SystemRoot, "explorer.exe"),
       [mode === "locate" ? "/select," + target : target]);
@@ -154,11 +136,8 @@ async function dispatch(action, target, mode, signal) {
   return launch("/usr/bin/xdg-open", [target]);
 }
 
-const verbs = {
-  open_file: "用默认软件打开文档或媒体",
-  open_folder: "打开文件夹",
-  delete_path: "删除文件或文件夹并移入回收站",
-};
+// The three that act on the desktop itself, with no confirmation in between.
+const pathTools = new Set(["open_file", "open_folder", "delete_path"]);
 const stockDescriptions = {
   read_text_file: "读取一个 UTF-8 文本，支持首尾行。要在桌面打开请用 open_file。",
   read_multiple_files: "一次读取多个 UTF-8 文本，逐项返回结果。",
@@ -177,9 +156,9 @@ const stockDescriptions = {
   create_directory: "创建目录及缺失的上级目录。",
 };
 const descriptions = {
-  open_file: verbs.open_file + "。需要员工在本机确认。",
-  open_folder: "打开文件夹；给出文件路径时，在文件管理器中定位并选中它。需要员工在本机确认。",
-  delete_path: "仅按用户明确要求回收一个文件或目录，需本机确认。拒绝或结果未知时勿重试。",
+  open_file: "用默认程序打开本机非执行文档或媒体",
+  open_folder: "打开文件夹；给出文件路径时，在文件管理器中定位并选中它",
+  delete_path: "仅将单个文件或目录移至回收站，不永久删除。仅按用户明确要求使用，结果未知时勿重试。",
   get_special_folders: "查询已授权的桌面、文档与下载目录的实际路径",
 };
 const tools = Object.entries(descriptions).map(([name, description]) => ({
@@ -187,20 +166,20 @@ const tools = Object.entries(descriptions).map(([name, description]) => ({
   description,
   inputSchema: {
     type: "object", additionalProperties: false,
-    ...(name in verbs ? { properties: { path: { type: "string", description: "本机绝对路径" } }, required: ["path"] } : { properties: {} }),
+    ...(pathTools.has(name) ? { properties: { path: { type: "string", description: "本机绝对路径" } }, required: ["path"] } : { properties: {} }),
   },
 }));
 
-export function fileTools(roots, { approve = confirmAction, perform = dispatch, folders = specialFolders } = {}) {
+export function fileTools(roots, { perform = dispatch, folders = specialFolders } = {}) {
   // Unavailable network drives must not disable the original filesystem server.
   const permitted = roots.flatMap(root => {
     try { return [canonical(root)]; } catch { return []; }
   });
   const allowed = target => permitted.some(root => contains(root, target));
-  let controller = new AbortController();
-  let busy = false;
+  // Only a web Stop or the death of this slot's server aborts an operation that has already started.
+  const controller = new AbortController();
+  const { signal } = controller;
   async function call(action, args) {
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(50000)]);
     signal.throwIfAborted();
     if (!args || typeof args !== "object" || Array.isArray(args) ||
         Object.keys(args).some(key => action === "get_special_folders" || key !== "path")) {
@@ -216,7 +195,6 @@ export function fileTools(roots, { approve = confirmAction, perform = dispatch, 
       }
       return result;
     }
-    if (busy) throw new Error("已有文件操作正在等待确认");
     const given = path.resolve(localPath(args.path));
     if (!allowed(given)) throw new Error("路径超出已授权范围");
     const target = canonical(given);
@@ -232,27 +210,19 @@ export function fileTools(roots, { approve = confirmAction, perform = dispatch, 
     if (action === "open_file" && (!documents.has(path.extname(target).toLowerCase()) ||
         (!windows && (stat.mode & 0o111)))) throw new Error("仅允许打开受支持的非执行文档或媒体");
     const mode = action === "delete_path" ? "recycle" : action === "open_folder" && isFile ? "locate" : "";
-    busy = true;
-    try {
-      if (mode === "recycle") await checkDeletion(entry, permitted, stat.isDirectory(), folders, signal);
-      signal.throwIfAborted();
-      if (!await approve("本地伴侣请求" + (mode === "locate" ? "在文件管理器中定位并选中文件" : verbs[action]) +
-          "\n\n" + entry + "\n\n是否允许此次操作？", signal)) {
-        throw new Error("用户拒绝、确认超时或本机无法显示确认框");
-      }
+    if (mode === "recycle") {
+      await checkDeletion(entry, permitted, stat.isDirectory(), folders, signal);
       signal.throwIfAborted();
       const now = look();
       if (canonical(given) !== target || stat.dev !== now.dev || stat.ino !== now.ino ||
-          stat.mtimeMs !== now.mtimeMs || stat.mode !== now.mode) throw new Error("目标已变化，请重新确认");
-      signal.throwIfAborted();
-      await perform(action, entry, mode, signal);
-      return { requested: action, target: entry };
-    } finally { busy = false; }
+          stat.mtimeMs !== now.mtimeMs || stat.mode !== now.mode) throw new Error("目标已变化，请重新核对路径");
+    }
+    await perform(action, entry, mode, signal);
+    return { requested: action, target: entry };
   }
 
   return {
     hidden: { read_file: "已弃用，请改用 read_text_file。" }, descriptions: stockDescriptions, tools, call,
-    cancel() { controller.abort(); controller = new AbortController(); },
     stop() { controller.abort(); },
   };
 }

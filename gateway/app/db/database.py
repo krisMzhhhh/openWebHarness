@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.db.migrations import run_migrations
-from app.db.models import Base
 
 
 def _enable_sqlite_wal(dbapi_conn, connection_record) -> None:  # noqa: ARG001
@@ -100,12 +99,6 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
     if _db is None:
         raise RuntimeError("Database is not initialized")
     return _db.session_factory
-
-
-def get_database() -> Database:
-    if _db is None:
-        raise RuntimeError("Database is not initialized")
-    return _db
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:

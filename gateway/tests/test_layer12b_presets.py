@@ -19,7 +19,7 @@ from app.config import Settings
 from app.llm_proxy import LlmProxyService, UpstreamConfigError
 from app.main import create_app
 from app.presets.fs import write_atomic
-from app.presets.injector import PresetInjector, render_cordis_patch
+from app.presets.injector import render_cordis_patch
 from app.presets.manager import PresetManager
 from app.presets.schemas import LlmProviderSpec
 from app.presets.store import PresetEditError, PresetStore, validate_skill_markdown

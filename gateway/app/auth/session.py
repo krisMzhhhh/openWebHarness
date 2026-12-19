@@ -43,10 +43,6 @@ class SessionStore:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._items: dict[str, tuple[str, datetime]] = {}
 
-    @classmethod
-    def from_settings(cls, settings: Settings) -> SessionStore:
-        return cls(timedelta(days=settings.session_ttl_days))
-
     def issue(self, user_id: str) -> str:
         self._purge_expired()
         token = secrets.token_urlsafe(32)
